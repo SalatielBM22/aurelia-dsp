@@ -6,6 +6,8 @@
 
 use core::f64::consts::PI;
 
+use crate::simd::{flush_denormal, flush_denormal_f64};
+
 pub const BS2B_DEFAULT_CLEVEL: u32 = 700 | (45 << 16);
 pub const BS2B_CMOY_CLEVEL: u32 = 700 | (60 << 16);
 pub const BS2B_JMEIER_CLEVEL: u32 = 650 | (95 << 16);
@@ -75,12 +77,16 @@ impl Bs2bCrossfeed {
     pub fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32]) {
         let n = left.len().min(right.len());
         for i in 0..n {
-            let l = left[i] as f64;
-            let r = right[i] as f64;
-            self.lo[0] = self.a0_lo * l + self.b1_lo * self.lo[0];
-            self.lo[1] = self.a0_lo * r + self.b1_lo * self.lo[1];
-            self.hi[0] = self.a0_hi * l + self.a1_hi * self.asis[0] + self.b1_hi * self.hi[0];
-            self.hi[1] = self.a0_hi * r + self.a1_hi * self.asis[1] + self.b1_hi * self.hi[1];
+            let l = f64::from(flush_denormal(left[i]));
+            let r = f64::from(flush_denormal(right[i]));
+            self.lo[0] = flush_denormal_f64(self.a0_lo * l + self.b1_lo * self.lo[0]);
+            self.lo[1] = flush_denormal_f64(self.a0_lo * r + self.b1_lo * self.lo[1]);
+            self.hi[0] = flush_denormal_f64(
+                self.a0_hi * l + self.a1_hi * self.asis[0] + self.b1_hi * self.hi[0],
+            );
+            self.hi[1] = flush_denormal_f64(
+                self.a0_hi * r + self.a1_hi * self.asis[1] + self.b1_hi * self.hi[1],
+            );
             self.asis[0] = l;
             self.asis[1] = r;
             left[i] = ((self.hi[0] + self.lo[1]) * self.gain) as f32;
