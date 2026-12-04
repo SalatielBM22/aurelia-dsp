@@ -353,13 +353,18 @@ impl TptSvfStereo {
         let a_amp = libm::pow(10.0, gain_db / 40.0);
 
         let g0 = libm::tan(PI * fc / fs);
+        if mode == EqMode::Allpass1 {
+            // One TPT one-pole, H = 2 LP - 1; only `a1` (= g / (1 + g)) is used.
+            self.a1 = (g0 / (1.0 + g0)) as f32;
+            return;
+        }
         let (g, k, m0, m1, m2) = match mode {
             EqMode::Lowpass => (g0, 1.0 / q, 0.0, 0.0, 1.0),
             EqMode::Highpass => (g0, 1.0 / q, 1.0, -1.0 / q, -1.0),
             EqMode::BandpassSkirt => (g0, 1.0 / q, 0.0, 1.0, 0.0),
             EqMode::BandpassPeak => (g0, 1.0 / q, 0.0, 1.0 / q, 0.0),
             EqMode::Notch => (g0, 1.0 / q, 1.0, -1.0 / q, 0.0),
-            EqMode::Allpass | EqMode::Allpass1 => (g0, 1.0 / q, 1.0, -2.0 / q, 0.0),
+            EqMode::Allpass => (g0, 1.0 / q, 1.0, -2.0 / q, 0.0),
             EqMode::Peak => {
                 let k = 1.0 / (q * a_amp);
                 (g0, k, 1.0, k * (a_amp * a_amp - 1.0), 0.0)
@@ -392,7 +397,7 @@ impl TptSvfStereo {
                     inv * (1.0 - a_amp * a_amp),
                 )
             }
-            EqMode::Bypass => (0.0, 1.0, 1.0, 0.0, 0.0),
+            EqMode::Allpass1 | EqMode::Bypass => (0.0, 1.0, 1.0, 0.0, 0.0),
         };
 
         let a1 = 1.0 / (1.0 + g * (g + k));
@@ -417,6 +422,18 @@ impl TptSvfStereo {
     pub fn process_sample(&mut self, xl: f32, xr: f32) -> (f32, f32) {
         if self.mode == EqMode::Bypass {
             return (xl, xr);
+        }
+        if self.mode == EqMode::Allpass1 {
+            let one_pole = |x: f32, g: f32, state: &mut f32| {
+                let v = (x - *state) * g;
+                let lp = v + *state;
+                *state = flush_denormal(lp + v);
+                2.0 * lp - x
+            };
+            return (
+                one_pole(xl, self.a1, &mut self.ic1eq_l),
+                one_pole(xr, self.a1, &mut self.ic1eq_r),
+            );
         }
         let v3_l = xl - self.ic2eq_l;
         let v1_l = self.a1 * self.ic1eq_l + self.a2 * v3_l;

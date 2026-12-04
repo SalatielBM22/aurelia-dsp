@@ -17,7 +17,7 @@ pub mod swap;
 pub use eq_fir::{
     ArbitraryPhaseSpec, EqPhaseMode, FirWindow, WlsError, WlsResourceEstimate, WlsSolution,
     analytical_dht_fft_len, design_eq_arbitrary_phase_fir, design_eq_linear_phase_fir,
-    design_eq_minimum_phase_fir, design_eq_wls_fir, design_truepeak_4x_spectral_polyphase,
+    design_eq_minimum_phase_fir, design_eq_wls_fir,
     estimate_wls_resources, fit_wls_type1_qr, spectral_factorize_minphase,
 };
 #[cfg(feature = "faust")]

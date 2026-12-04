@@ -15,7 +15,7 @@ use aurelia_core::{
 use aurelia_host::{
     ArbitraryPhaseSpec, AtomicCoreParams, FaustBackend, FaustLiveNode, FirWindow, ZldspFftBackend,
     analytical_dht_fft_len, design_eq_arbitrary_phase_fir, design_eq_linear_phase_fir,
-    design_eq_minimum_phase_fir, design_eq_wls_fir, design_truepeak_4x_spectral_polyphase,
+    design_eq_minimum_phase_fir, design_eq_wls_fir,
 };
 use rtconv_simd::SimdBackend;
 
@@ -36,11 +36,7 @@ fn main() {
     let fs = 48_000.0;
     println!("=== AureliaDSP Verification & ARM64 NEON Benchmark ===");
 
-    let (spectral_poly, sf_res) =
-        design_truepeak_4x_spectral_polyphase().expect("spectral factorization failed");
-    assert!(sf_res < 1e-10);
     let mut lim = TruePeakLimiter::new(fs);
-    lim.set_polyphase_bank(spectral_poly);
     lim.configure(fs, -1.0, 50.0, 3.0);
     let n = 8192;
     let mut tp_l: Vec<f32> = (0..n)
@@ -50,13 +46,12 @@ fn main() {
         })
         .collect();
     let mut tp_r = tp_l.clone();
-    let in_tp_db = TruePeakLimiter::measure_true_peak_db_with(&tp_l, &spectral_poly);
+    let in_tp_db = TruePeakLimiter::measure_true_peak_db(&tp_l);
     lim.process_in_place(&mut tp_l, &mut tp_r, 1.0);
-    let out_tp_db =
-        TruePeakLimiter::measure_true_peak_db_with(&tp_l[lim.latency_samples()..], &spectral_poly);
+    let out_tp_db = TruePeakLimiter::measure_true_peak_db(&tp_l[lim.latency_samples()..]);
     println!(
-        "[PASS] TruePeakLimiter (Orchard-Willson 4x Spectral MinPhase, res={:.2e}): in={:+.2} dBTP -> out={:+.2} dBTP (lat {} smp)",
-        sf_res, in_tp_db, out_tp_db, lim.latency_samples(),
+        "[PASS] TruePeakLimiter (ITU-R BS.1770-5 4x): in={:+.2} dBTP -> out={:+.2} dBTP (lat {} smp)",
+        in_tp_db, out_tp_db, lim.latency_samples(),
     );
     assert!(out_tp_db <= -0.95);
 
@@ -228,7 +223,6 @@ fn main() {
     core.crossfeed.configure(fs, Bs2bPreset::JMeier);
     core.widener.configure(fs, 1.25, 120.0);
     core.reverb.set_params(1.6, 6000.0, 0.2);
-    core.limiter.set_polyphase_bank(spectral_poly);
     core.limiter.configure(fs, -1.0, 60.0, 2.5);
 
     let atomic_params = AtomicCoreParams::new(CoreParams {
@@ -273,7 +267,7 @@ fn main() {
     assert!(l.iter().all(|v| v.is_finite()));
     assert!(r.iter().all(|v| v.is_finite()));
     println!(
-        "[PASS] Full AureliaDSP Zero-Alloc Chain (AureliaEq + ArbitraryPhase Hybrid NUPC + Faust {} + Spectral TruePeak + FDN + Dither): {:.2} ms for 1.0s audio ({:.2}% CPU, {:.1}x RT)",
+        "[PASS] Full AureliaDSP Zero-Alloc Chain (AureliaEq + ArbitraryPhase Hybrid NUPC + Faust {} + TruePeak + FDN + Dither): {:.2} ms for 1.0s audio ({:.2}% CPU, {:.1}x RT)",
         faust_backend_name, ms, ms / 10.0, 1000.0 / ms
     );
 }
