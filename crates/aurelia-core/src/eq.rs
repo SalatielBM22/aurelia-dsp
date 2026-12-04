@@ -8,7 +8,7 @@
 
 use core::f64::consts::PI;
 
-use crate::simd::{flush_denormal, q31_add, q31_mul};
+use crate::simd::{flush_denormal, flush_denormal_f64};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EqMode {
@@ -104,15 +104,16 @@ impl Default for EqBand {
 #[derive(Clone, Copy, Debug)]
 pub struct RbjBiquadStereo {
     mode: EqMode,
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
-    s1_l: f32,
-    s2_l: f32,
-    s1_r: f32,
-    s2_r: f32,
+    // f64: in f32 a 20 Hz bell at 192 kHz lands 4 dB off target with noise at -35 dB.
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    s1_l: f64,
+    s2_l: f64,
+    s1_r: f64,
+    s2_r: f64,
 }
 
 impl Default for RbjBiquadStereo {
@@ -238,11 +239,11 @@ impl RbjBiquadStereo {
         };
 
         let inv_a0 = 1.0 / a0;
-        self.b0 = (b0 * inv_a0) as f32;
-        self.b1 = (b1 * inv_a0) as f32;
-        self.b2 = (b2 * inv_a0) as f32;
-        self.a1 = (a1 * inv_a0) as f32;
-        self.a2 = (a2 * inv_a0) as f32;
+        self.b0 = b0 * inv_a0;
+        self.b1 = b1 * inv_a0;
+        self.b2 = b2 * inv_a0;
+        self.a1 = a1 * inv_a0;
+        self.a2 = a2 * inv_a0;
     }
 
     pub fn response_at(&self, fs: f64, f_hz: f64) -> (f64, f64) {
@@ -255,10 +256,10 @@ impl RbjBiquadStereo {
         let c2 = c1 * c1 - s1 * s1;
         let s2 = 2.0 * c1 * s1;
 
-        let nr = (self.b0 as f64) + (self.b1 as f64) * c1 + (self.b2 as f64) * c2;
-        let ni = (self.b1 as f64) * s1 + (self.b2 as f64) * s2;
-        let dr = 1.0 + (self.a1 as f64) * c1 + (self.a2 as f64) * c2;
-        let di = (self.a1 as f64) * s1 + (self.a2 as f64) * s2;
+        let nr = self.b0 + self.b1 * c1 + self.b2 * c2;
+        let ni = self.b1 * s1 + self.b2 * s2;
+        let dr = 1.0 + self.a1 * c1 + self.a2 * c2;
+        let di = self.a1 * s1 + self.a2 * s2;
         let d2 = (dr * dr + di * di).max(1e-24);
         ((nr * dr + ni * di) / d2, (ni * dr - nr * di) / d2)
     }
@@ -280,14 +281,15 @@ impl RbjBiquadStereo {
         if self.mode == EqMode::Bypass {
             return (xl, xr);
         }
-        let yl = flush_denormal(self.b0 * xl + self.s1_l);
-        self.s1_l = flush_denormal(self.b1 * xl - self.a1 * yl + self.s2_l);
-        self.s2_l = flush_denormal(self.b2 * xl - self.a2 * yl);
+        let (xl, xr) = (f64::from(xl), f64::from(xr));
+        let yl = flush_denormal_f64(self.b0 * xl + self.s1_l);
+        self.s1_l = flush_denormal_f64(self.b1 * xl - self.a1 * yl + self.s2_l);
+        self.s2_l = flush_denormal_f64(self.b2 * xl - self.a2 * yl);
 
-        let yr = flush_denormal(self.b0 * xr + self.s1_r);
-        self.s1_r = flush_denormal(self.b1 * xr - self.a1 * yr + self.s2_r);
-        self.s2_r = flush_denormal(self.b2 * xr - self.a2 * yr);
-        (yl, yr)
+        let yr = flush_denormal_f64(self.b0 * xr + self.s1_r);
+        self.s1_r = flush_denormal_f64(self.b1 * xr - self.a1 * yr + self.s2_r);
+        self.s2_r = flush_denormal_f64(self.b2 * xr - self.a2 * yr);
+        (yl as f32, yr as f32)
     }
 
     pub fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32]) {
@@ -543,16 +545,21 @@ impl ParametricEqBank {
                             _ => FilterOrder::Order6,
                         };
                         let sections = bessel_ord.sos_count();
+                        // Prewarp once at the cutoff, then place every section relative to it;
+                        // warping each section on its own moves the -3 dB point near Nyquist.
+                        let fs_c = fs.max(8_000.0);
+                        let warped = libm::tan(PI * b.freq_hz.clamp(10.0, fs_c * 0.49) / fs_c);
                         for k in 0..sections {
                             if idx >= MAX_EQ_BANDS {
                                 break;
                             }
                             let (f_scale, q_k) = bessel_ord.bessel_section(k);
-                            let fc_k = if b.mode == EqMode::Lowpass {
-                                b.freq_hz * f_scale
+                            let warped_k = if b.mode == EqMode::Lowpass {
+                                warped * f_scale
                             } else {
-                                b.freq_hz / f_scale
+                                warped / f_scale
                             };
+                            let fc_k = libm::atan(warped_k) * fs_c / PI;
                             self.bands[idx].set_params(fs, b.mode, fc_k, q_k, 0.0);
                             idx += 1;
                         }
@@ -609,6 +616,9 @@ impl ParametricEqBank {
     }
 }
 
+/// Saturating Q1.31 Direct Form I biquad. Coefficients share one binary point, chosen so the
+/// largest fits in `i32` (the role of CMSIS-DSP `postShift`); the accumulator is `i128` because
+/// five full-scale products do not fit in `i64`.
 #[derive(Clone, Copy, Default)]
 pub struct BiquadQ31 {
     b0: i32,
@@ -616,6 +626,7 @@ pub struct BiquadQ31 {
     b2: i32,
     a1: i32,
     a2: i32,
+    frac_bits: u32,
     x1: i32,
     x2: i32,
     y1: i32,
@@ -624,16 +635,24 @@ pub struct BiquadQ31 {
 
 impl BiquadQ31 {
     pub fn from_f64_coeffs(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Self {
-        let to_q30 = |v: f64| -> i32 {
-            (libm::round(v * 1_073_741_824.0) as i64)
+        let largest = [b0, b1, b2, a1, a2]
+            .iter()
+            .fold(0.0f64, |m, &v| m.max(libm::fabs(v)));
+        let mut frac_bits = 30u32;
+        while frac_bits > 0 && largest * (1u64 << frac_bits) as f64 > i32::MAX as f64 {
+            frac_bits -= 1;
+        }
+        let quantize = |v: f64| -> i32 {
+            (libm::round(v * (1u64 << frac_bits) as f64) as i64)
                 .clamp(i32::MIN as i64, i32::MAX as i64) as i32
         };
         Self {
-            b0: to_q30(b0),
-            b1: to_q30(b1),
-            b2: to_q30(b2),
-            a1: to_q30(-a1),
-            a2: to_q30(-a2),
+            b0: quantize(b0),
+            b1: quantize(b1),
+            b2: quantize(b2),
+            a1: quantize(-a1),
+            a2: quantize(-a2),
+            frac_bits,
             x1: 0,
             x2: 0,
             y1: 0,
@@ -643,18 +662,18 @@ impl BiquadQ31 {
 
     #[inline]
     pub fn process_sample(&mut self, x: i32) -> i32 {
-        let mut acc: i64 = 0;
-        acc += (self.b0 as i64) * (x as i64);
-        acc += (self.b1 as i64) * (self.x1 as i64);
-        acc += (self.b2 as i64) * (self.x2 as i64);
-        acc += (self.a1 as i64) * (self.y1 as i64);
-        acc += (self.a2 as i64) * (self.y2 as i64);
-        let y = ((acc + (1i64 << 29)) >> 30).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        let mul = |c: i32, v: i32| i128::from(i64::from(c) * i64::from(v));
+        let acc = mul(self.b0, x)
+            + mul(self.b1, self.x1)
+            + mul(self.b2, self.x2)
+            + mul(self.a1, self.y1)
+            + mul(self.a2, self.y2);
+        let half = (1i128 << self.frac_bits) >> 1;
+        let y = ((acc + half) >> self.frac_bits).clamp(i32::MIN.into(), i32::MAX.into()) as i32;
         self.x2 = self.x1;
         self.x1 = x;
         self.y2 = self.y1;
         self.y1 = y;
-        let _ = (q31_mul, q31_add);
         y
     }
 }

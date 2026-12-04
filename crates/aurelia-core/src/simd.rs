@@ -25,6 +25,15 @@ pub fn flush_denormal(x: f32) -> f32 {
 }
 
 #[inline]
+pub fn flush_denormal_f64(x: f64) -> f64 {
+    if !x.is_finite() || libm::fabs(x) < DENORMAL_GUARD as f64 {
+        0.0
+    } else {
+        x
+    }
+}
+
+#[inline]
 pub fn db_to_lin(db: f32) -> f32 {
     libm::powf(10.0, db * 0.05)
 }
