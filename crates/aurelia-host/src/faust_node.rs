@@ -1,0 +1,125 @@
+// SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
+// SPDX-FileCopyrightText: GRAME-CNCM / faust-rs contributors (LGPL-2.1-or-later)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Real-time Faust Live DSP node powered by `grame-cncm/faust-rs` (`Backend::Cranelift` JIT
+//! or `Backend::Interp` bytecode VM), implementing `aurelia_core::LiveDspNode`.
+//!
+//! Compiles Faust `.dsp` code off the audio thread; pre-allocates scratch buffers on creation
+//! so `process_in_place()` performs zero heap allocations on the real-time audio thread.
+
+use aurelia_core::LiveDspNode;
+pub use faust::{Backend as FaustBackend, CompileOptions, Dsp as FaustDsp, Error as FaustError, Factory as FaustFactory, Param as FaustParam};
+
+/// Stereo real-time Faust processor plugging directly into `aurelia_core::LiveDspNode`.
+pub struct FaustLiveNode {
+    dsp: FaustDsp,
+    in_l: Vec<f32>,
+    in_r: Vec<f32>,
+    out_l: Vec<f32>,
+    out_r: Vec<f32>,
+    max_block: usize,
+}
+
+impl FaustLiveNode {
+    pub fn from_source(
+        name: &str,
+        source: &str,
+        sample_rate: f64,
+        max_block: usize,
+        backend: FaustBackend,
+    ) -> Result<Self, FaustError> {
+        let options = CompileOptions {
+            backend,
+            ..Default::default()
+        };
+        let factory = FaustFactory::from_source(name, source, &options)?;
+        let dsp = factory.create_dsp_instance(sample_rate.round() as i32)?;
+        let cap = max_block.max(64);
+        Ok(Self {
+            dsp,
+            in_l: vec![0.0; cap],
+            in_r: vec![0.0; cap],
+            out_l: vec![0.0; cap],
+            out_r: vec![0.0; cap],
+            max_block: cap,
+        })
+    }
+
+    pub fn set_param(&mut self, name: &str, value: f64) -> Result<(), FaustError> {
+        self.dsp.set_param_value(name, value)
+    }
+
+    pub fn get_param(&self, name: &str) -> Result<f64, FaustError> {
+        self.dsp.get_param_value(name)
+    }
+
+    pub fn params(&self) -> impl Iterator<Item = &FaustParam> {
+        self.dsp.params()
+    }
+
+    pub fn num_inputs(&self) -> usize {
+        self.dsp.get_num_inputs()
+    }
+
+    pub fn num_outputs(&self) -> usize {
+        self.dsp.get_num_outputs()
+    }
+}
+
+impl LiveDspNode for FaustLiveNode {
+    fn set_sample_rate(&mut self, fs: f64) {
+        self.dsp.init(fs.round() as i32);
+    }
+
+    fn reset(&mut self) {
+        self.dsp.instance_clear();
+    }
+
+    fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let total = left.len().min(right.len());
+        let n_in = self.dsp.get_num_inputs();
+        let n_out = self.dsp.get_num_outputs();
+        if total == 0 || n_out == 0 {
+            return;
+        }
+        let mut off = 0;
+        while off < total {
+            let chunk = (total - off).min(self.max_block);
+            self.in_l[..chunk].copy_from_slice(&left[off..off + chunk]);
+            self.in_r[..chunk].copy_from_slice(&right[off..off + chunk]);
+
+            let res = match (n_in, n_out) {
+                (2, 2) => self.dsp.compute(
+                    chunk,
+                    &[&self.in_l[..chunk], &self.in_r[..chunk]],
+                    &mut [&mut self.out_l[..chunk], &mut self.out_r[..chunk]],
+                ),
+                (1, 1) => {
+                    let r = self
+                        .dsp
+                        .compute(chunk, &[&self.in_l[..chunk]], &mut [&mut self.out_l[..chunk]]);
+                    self.out_r[..chunk].copy_from_slice(&self.out_l[..chunk]);
+                    r
+                }
+                (0, 2) => self.dsp.compute(
+                    chunk,
+                    &[],
+                    &mut [&mut self.out_l[..chunk], &mut self.out_r[..chunk]],
+                ),
+                (0, 1) => {
+                    let r = self.dsp.compute(chunk, &[], &mut [&mut self.out_l[..chunk]]);
+                    self.out_r[..chunk].copy_from_slice(&self.out_l[..chunk]);
+                    r
+                }
+                _ => Ok(()),
+            };
+
+            if res.is_ok() {
+                left[off..off + chunk].copy_from_slice(&self.out_l[..chunk]);
+                right[off..off + chunk].copy_from_slice(&self.out_r[..chunk]);
+            }
+            off += chunk;
+        }
+    }
+}
