@@ -72,6 +72,14 @@ pub type StereoConvolverPair<'a, 'b, F> = (
     &'a mut [f32],
 );
 
+fn scrub(left: &mut [f32], right: &mut [f32]) {
+    for x in left.iter_mut().chain(right) {
+        if !x.is_finite() {
+            *x = 0.0;
+        }
+    }
+}
+
 pub struct AureliaCore<'a> {
     pub params: CoreParams,
     pub analog: AnalogSaturator,
@@ -132,6 +140,8 @@ impl<'a> AureliaCore<'a> {
         }
         let l = &mut left[..n];
         let r = &mut right[..n];
+        // Neither the host nor a live script may push NaN or infinity into the filters or the DAC.
+        scrub(l, r);
 
         if self.params.analog_enabled {
             self.analog.process_in_place(l, r);
@@ -160,6 +170,7 @@ impl<'a> AureliaCore<'a> {
             && let Some(node) = live_node.as_mut()
         {
             node.process_in_place(l, r);
+            scrub(l, r);
         }
         if self.params.crossfeed_enabled {
             self.crossfeed.process_in_place(l, r);

@@ -42,8 +42,11 @@ impl AnalogSaturator {
             as f32;
     }
 
-    /// Sets drive (`0..=12 dB`) and even-harmonic warmth (`0.0..=1.0`).
+    /// Sets drive (`0..=12 dB`) and even-harmonic warmth (`0.0..=1.0`). NaN or infinity is ignored.
     pub fn set_params(&mut self, drive_db: f32, warmth: f32) {
+        if !(drive_db.is_finite() && warmth.is_finite()) {
+            return;
+        }
         self.drive = db_to_lin(drive_db.clamp(0.0, 12.0));
         self.inv_drive = 1.0 / self.drive;
         self.warmth = warmth.clamp(0.0, 1.0);
@@ -107,7 +110,11 @@ impl StereoWidener {
         w
     }
 
+    /// A call with a non-finite argument is ignored.
     pub fn configure(&mut self, fs: f64, width: f32, bass_mono_hz: f64) {
+        if !(fs.is_finite() && width.is_finite() && bass_mono_hz.is_finite()) {
+            return;
+        }
         self.width = width.clamp(0.0, 2.0);
         self.bass_mono_hz = bass_mono_hz.clamp(40.0, 400.0);
         for (svf, mode) in self
