@@ -72,6 +72,14 @@ pub type StereoConvolverPair<'a, 'b, F> = (
     &'a mut [f32],
 );
 
+fn scrub(left: &mut [f32], right: &mut [f32]) {
+    for x in left.iter_mut().chain(right) {
+        if !x.is_finite() {
+            *x = 0.0;
+        }
+    }
+}
+
 pub struct AureliaCore<'a> {
     pub params: CoreParams,
     pub analog: AnalogSaturator,
@@ -86,10 +94,13 @@ pub struct AureliaCore<'a> {
 impl<'a> AureliaCore<'a> {
     pub fn prepare(fs: f64, reverb_workspace: &'a mut [f32]) -> Option<Self> {
         let reverb = FdnReverb::prepare(fs, reverb_workspace)?;
+        // Shapers are designed for one rate each; anywhere else they put the noise in the wrong band.
         let dither_profile = if libm::fabs(fs - 44_100.0) < 0.5 {
             DitherProfile::Gesemann441
-        } else {
+        } else if libm::fabs(fs - 48_000.0) < 0.5 {
             DitherProfile::Gesemann48
+        } else {
+            DitherProfile::FlatTpdf
         };
         Some(Self {
             params: CoreParams::default(),
@@ -129,6 +140,8 @@ impl<'a> AureliaCore<'a> {
         }
         let l = &mut left[..n];
         let r = &mut right[..n];
+        // Neither the host nor a live script may push NaN or infinity into the filters or the DAC.
+        scrub(l, r);
 
         if self.params.analog_enabled {
             self.analog.process_in_place(l, r);
@@ -138,18 +151,26 @@ impl<'a> AureliaCore<'a> {
         }
         if self.params.convolver_enabled
             && let Some((conv_l, conv_r, tmp_l, tmp_r)) = convolver_lr.as_mut()
-            && tmp_l.len() >= n
-            && tmp_r.len() >= n
+            && !tmp_l.is_empty()
+            && !tmp_r.is_empty()
         {
-            let _ = conv_l.process_block(l, &mut tmp_l[..n]);
-            let _ = conv_r.process_block(r, &mut tmp_r[..n]);
-            l.copy_from_slice(&tmp_l[..n]);
-            r.copy_from_slice(&tmp_r[..n]);
+            let step = tmp_l.len().min(tmp_r.len());
+            for (cl, cr) in l.chunks_mut(step).zip(r.chunks_mut(step)) {
+                let m = cl.len();
+                // On error the dry signal is kept rather than stale scratch contents.
+                if conv_l.process_block(cl, &mut tmp_l[..m]).is_ok() {
+                    cl.copy_from_slice(&tmp_l[..m]);
+                }
+                if conv_r.process_block(cr, &mut tmp_r[..m]).is_ok() {
+                    cr.copy_from_slice(&tmp_r[..m]);
+                }
+            }
         }
         if self.params.live_enabled
             && let Some(node) = live_node.as_mut()
         {
             node.process_in_place(l, r);
+            scrub(l, r);
         }
         if self.params.crossfeed_enabled {
             self.crossfeed.process_in_place(l, r);
@@ -178,28 +199,39 @@ impl<'a> AureliaCore<'a> {
         right_q31: &mut [i32],
         scratch_l: &mut [f32],
         scratch_r: &mut [f32],
-        convolver_lr: Option<StereoConvolverPair<'_, '_, F>>,
-        live_node: Option<&mut L>,
+        mut convolver_lr: Option<StereoConvolverPair<'_, '_, F>>,
+        mut live_node: Option<&mut L>,
     ) where
         F: rtconv_simd::FftBackend,
         L: LiveDspNode,
     {
-        let n = left_q31
-            .len()
-            .min(right_q31.len())
-            .min(scratch_l.len())
-            .min(scratch_r.len());
-        if n == 0 {
+        let n = left_q31.len().min(right_q31.len());
+        let step = scratch_l.len().min(scratch_r.len());
+        if n == 0 || step == 0 {
             return;
         }
-        for i in 0..n {
-            scratch_l[i] = q31_to_f32(left_q31[i]);
-            scratch_r[i] = q31_to_f32(right_q31[i]);
-        }
-        self.process_f32_planar(&mut scratch_l[..n], &mut scratch_r[..n], convolver_lr, live_node);
-        for i in 0..n {
-            left_q31[i] = f32_to_q31(scratch_l[i]);
-            right_q31[i] = f32_to_q31(scratch_r[i]);
+        for (cl, cr) in left_q31[..n]
+            .chunks_mut(step)
+            .zip(right_q31[..n].chunks_mut(step))
+        {
+            let m = cl.len();
+            for i in 0..m {
+                scratch_l[i] = q31_to_f32(cl[i]);
+                scratch_r[i] = q31_to_f32(cr[i]);
+            }
+            let conv = convolver_lr
+                .as_mut()
+                .map(|(a, b, c, d)| (&mut **a, &mut **b, &mut **c, &mut **d));
+            self.process_f32_planar(
+                &mut scratch_l[..m],
+                &mut scratch_r[..m],
+                conv,
+                live_node.as_deref_mut(),
+            );
+            for i in 0..m {
+                cl[i] = f32_to_q31(scratch_l[i]);
+                cr[i] = f32_to_q31(scratch_r[i]);
+            }
         }
     }
 }

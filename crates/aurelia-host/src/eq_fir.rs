@@ -5,7 +5,8 @@
 
 //! **AureliaEq** FIR Synthesis Engine (`#![forbid(unsafe_code)]`):
 //! Type-I WLS Householder QR, Power/Fractional Kaiser window, analytically-sized `f64` DHT,
-//! Arbitrary Phase synthesis, and Orchard-Willson / Cholesky Spectral Factorization.
+//! Arbitrary Phase synthesis (group-delay blend), and Orchard-Willson / Cholesky Spectral
+//! Factorization.
 
 use core::f64::consts::PI;
 use std::fmt;
@@ -135,6 +136,12 @@ pub fn analytical_dht_fft_len(ir_len: usize) -> usize {
         .clamp(512, 32768)
 }
 
+/// Window for responses whose energy is not centred in the IR: flat over the first three
+/// quarters of the way from the main energy (`r = 0`) to an edge (`r = 1`), tapered after.
+fn edge_taper(window: FirWindow, r: f64) -> f64 {
+    window.eval(((r - 0.75) / 0.25).clamp(0.0, 1.0))
+}
+
 const QR_DIAG_RATIO_LIMIT: f64 = 1e-12;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,7 +185,7 @@ pub struct WlsSolution {
 }
 
 pub fn estimate_wls_resources(grid_points: usize, taps: usize) -> Option<WlsResourceEstimate> {
-    if taps < 3 || taps % 2 == 0 || grid_points == 0 {
+    if taps < 3 || taps.is_multiple_of(2) || grid_points == 0 {
         return None;
     }
     let half_cols = (taps - 1) / 2 + 1;
@@ -217,12 +224,22 @@ pub fn fit_wls_type1_qr(
     max_bytes_allowed: Option<f64>,
     max_flops_allowed: Option<f64>,
 ) -> Result<WlsSolution, WlsError> {
-    if taps < 3 || taps % 2 == 0 {
+    if taps < 3 || taps.is_multiple_of(2) {
         return Err(WlsError::InvalidInput("taps must be odd >= 3".to_owned()));
     }
     let rows = omega.len();
     if rows == 0 || desired.len() != rows || sqrt_w.len() != rows {
         return Err(WlsError::InvalidInput("mismatched input lengths".to_owned()));
+    }
+    if omega.iter().chain(desired).chain(sqrt_w).any(|v| !v.is_finite()) {
+        return Err(WlsError::InvalidInput(
+            "omega, desired, and sqrt_w must be finite".to_owned(),
+        ));
+    }
+    if sqrt_w.iter().any(|&w| w < 0.0) {
+        return Err(WlsError::InvalidInput(
+            "sqrt_w weights must be non-negative".to_owned(),
+        ));
     }
     let m = (taps - 1) / 2;
     let cols = m + 1;
@@ -232,7 +249,7 @@ pub fn fit_wls_type1_qr(
     let est = estimate_wls_resources(rows, taps)
         .ok_or_else(|| WlsError::ResourceLimitExceeded("estimate overflow".to_owned()))?;
     if let Some(lim) = max_bytes_allowed
-        && (est.total_bytes as f64) > lim
+        && (!(lim.is_finite() && lim > 0.0) || (est.total_bytes as f64) > lim)
     {
         return Err(WlsError::ResourceLimitExceeded(format!(
             "{} bytes > {:.0}",
@@ -240,7 +257,7 @@ pub fn fit_wls_type1_qr(
         )));
     }
     if let Some(lim) = max_flops_allowed
-        && (est.estimated_flops as f64) > lim
+        && (!(lim.is_finite() && lim > 0.0) || (est.estimated_flops as f64) > lim)
     {
         return Err(WlsError::ResourceLimitExceeded(format!(
             "{} FLOPs > {:.0}",
@@ -305,6 +322,11 @@ pub fn fit_wls_type1_qr(
     let mut min_diag = f64::INFINITY;
     for k in 0..cols {
         let d = a[k * rows + k].abs();
+        if !d.is_finite() {
+            return Err(WlsError::NumericalFailure(
+                "non-finite diagonal after QR".to_owned(),
+            ));
+        }
         max_diag = max_diag.max(d);
         min_diag = min_diag.min(d);
     }
@@ -320,6 +342,11 @@ pub fn fit_wls_type1_qr(
             sum -= a[j * rows + i] * h_half[j];
         }
         h_half[i] = sum / a[i * rows + i];
+        if !h_half[i].is_finite() {
+            return Err(WlsError::NumericalFailure(
+                "non-finite tap during back-substitution".to_owned(),
+            ));
+        }
     }
 
     let residual_sq: f64 = rhs[cols..rows].iter().map(|&r| r * r).sum();
@@ -429,9 +456,7 @@ fn compute_f64_dht_spectrum(fs: f64, bands: &[EqBand], fft_len: usize) -> (Vec<f
 
     fft_radix2_f64(&mut re, &mut im, false);
     let mut phi_min = vec![0.0_f64; half_fft + 1];
-    for k in 1..half_fft {
-        phi_min[k] = im[k];
-    }
+    phi_min[1..half_fft].copy_from_slice(&im[1..half_fft]);
     (mags, phi_min)
 }
 
@@ -463,8 +488,7 @@ pub fn design_eq_minimum_phase_fir(
     let denom = (ir_len - 1).max(1) as f64;
     let mut ir = vec![0.0_f32; ir_len];
     for (i, out) in ir.iter_mut().enumerate() {
-        let u = (i as f64) / denom;
-        *out = (re[i] * window.eval(u)) as f32;
+        *out = (re[i] * edge_taper(window, (i as f64) / denom)) as f32;
     }
     ir
 }
@@ -502,20 +526,38 @@ pub fn design_eq_arbitrary_phase_fir(
     let log_split = spec.split_hz.max(1.0).log2();
     let half_bw = (spec.transition_octaves.max(0.1)) * 0.5;
     let tau = spec.linear_delay_samples.clamp(0.0, (ir_len - 1) as f64);
+    let alpha: Vec<f64> = (0..=half_fft)
+        .map(|k| {
+            let f_hz = (k as f64) * fs / (fft_len as f64);
+            let x = ((f_hz.max(1.0).log2() - log_split) / half_bw).clamp(-1.0, 1.0);
+            0.5 * (1.0 + (PI * 0.5 * x).sin())
+        })
+        .collect();
+
+    // Blend group delay, not phase (the sm-fir-compiler Arbitrary Phase definition):
+    // integrate (1 - alpha) * d(phi_min) down from Nyquist. Blending phase directly adds a
+    // spurious phi_min * d(alpha)/dw delay across the transition.
+    let mut phi_blend = vec![0.0_f64; half_fft + 1];
+    for k in (0..half_fft).rev() {
+        let weight = 1.0 - 0.5 * (alpha[k] + alpha[k + 1]);
+        phi_blend[k] = phi_blend[k + 1] - weight * (phi_min[k + 1] - phi_min[k]);
+    }
+    // A real FIR needs a multiple of pi at DC; the correction is a constant delay <= 0.5 sample.
+    let excess_dc = phi_blend[0] - PI * (phi_blend[0] / PI).round();
+    for (k, phi) in phi_blend.iter_mut().enumerate() {
+        *phi -= excess_dc * (1.0 - (k as f64) / (half_fft as f64));
+    }
 
     let mut re = vec![0.0_f64; fft_len];
     let mut im = vec![0.0_f64; fft_len];
-    re[0] = mags[0];
-    re[half_fft] = mags[half_fft] * (if (tau.round() as usize) % 2 == 0 { 1.0 } else { -1.0 });
+    re[0] = mags[0] * phi_blend[0].cos();
+    re[half_fft] = mags[half_fft] * (if (tau.round() as usize).is_multiple_of(2) { 1.0 } else { -1.0 });
 
     for k in 1..half_fft {
         let f_hz = (k as f64) * fs / (fft_len as f64);
         let w = 2.0 * PI * f_hz / fs;
-        let x = ((f_hz.max(1.0).log2() - log_split) / half_bw).clamp(-1.0, 1.0);
-        let alpha = 0.5 * (1.0 + (PI * 0.5 * x).sin());
-        let phi_lin = -w * tau;
         let extra = excess_phase_rad.map_or(0.0, |f| f(f_hz));
-        let phi_causal = phi_lin + (1.0 - alpha) * phi_min[k] + extra;
+        let phi_causal = -w * tau + phi_blend[k] + extra;
         let (s, c) = phi_causal.sin_cos();
         re[k] = mags[k] * c;
         im[k] = mags[k] * s;
@@ -525,12 +567,11 @@ pub fn design_eq_arbitrary_phase_fir(
 
     fft_radix2_f64(&mut re, &mut im, true);
 
-    let center = tau;
-    let half_span = ((ir_len - 1) as f64) * 0.5;
     let mut ir = vec![0.0_f32; ir_len];
     for (i, out) in ir.iter_mut().enumerate() {
-        let u = ((i as f64) - center) / half_span.max(1.0);
-        *out = (re[i] * window.eval(u)) as f32;
+        let offset = (i as f64) - tau;
+        let span = if offset < 0.0 { tau } else { (ir_len - 1) as f64 - tau };
+        *out = (re[i] * edge_taper(window, offset.abs() / span.max(1.0))) as f32;
     }
     ir
 }
@@ -579,52 +620,42 @@ fn solve_linear_system(a: &mut [f64], b: &mut [f64], n: usize) -> Option<Vec<f64
     Some(x)
 }
 
+/// Minimum-phase `h` whose autocorrelation is `r[0..n]`, by Newton iteration on the
+/// Orchard-Willson equations. Returns `h` and its worst residual, or `None` when `r` has no real
+/// factor or `max_iters` was too few.
 pub fn spectral_factorize_minphase(r: &[f64], max_iters: usize) -> Option<(Vec<f64>, f64)> {
     let n = r.len();
-    if n == 0 || r[0] <= 0.0 {
+    if n == 0 || !r.iter().all(|v| v.is_finite()) || r[0] <= 0.0 {
         return None;
     }
 
-    let mut l_mat = vec![0.0_f64; n * n];
-    for i in 0..n {
-        for j in 0..=i {
-            let mut sum = r[i - j];
-            for k in 0..j {
-                sum -= l_mat[i * n + k] * l_mat[j * n + k];
-            }
-            if i == j {
-                if sum <= 0.0 {
-                    return None;
-                }
-                l_mat[i * n + j] = sum.sqrt();
-            } else {
-                l_mat[i * n + j] = sum / l_mat[j * n + j];
-            }
-        }
-    }
+    // Wilson (1969): from a minimum-phase start every Newton iterate stays minimum phase. A
+    // Cholesky row of the n x n Toeplitz matrix is not such a start for every `r`.
     let mut h = vec![0.0_f64; n];
-    for k in 0..n {
-        h[k] = l_mat[(n - 1) * n + (n - 1 - k)];
-    }
+    h[0] = r[0].sqrt();
 
     let mut jac = vec![0.0_f64; n * n];
     let mut res = vec![0.0_f64; n];
-    let mut max_err = f64::INFINITY;
+    let mut iter = 0;
 
-    for _iter in 0..max_iters.max(1) {
-        max_err = 0.0;
+    loop {
+        let mut max_err = 0.0_f64;
         for k in 0..n {
             let mut acc = 0.0;
             for j in 0..(n - k) {
                 acc += h[j] * h[j + k];
             }
             let e = r[k] - acc;
+            if !e.is_finite() {
+                return None;
+            }
             res[k] = e;
             max_err = max_err.max(e.abs());
         }
-        if max_err < 1e-13 * r[0] {
-            break;
+        if max_err < 1e-13 * r[0] || iter >= max_iters {
+            return (max_err < 1e-9 * r[0]).then_some((h, max_err));
         }
+        iter += 1;
         jac.fill(0.0);
         for k in 0..n {
             for m in 0..n {
@@ -643,69 +674,4 @@ pub fn spectral_factorize_minphase(r: &[f64], max_iters: usize) -> Option<(Vec<f
             h[m] += delta[m];
         }
     }
-
-    if h[0] < 0.0 {
-        for v in &mut h {
-            *v = -*v;
-        }
-    }
-    Some((h, max_err))
-}
-
-pub fn design_truepeak_4x_spectral_polyphase() -> Option<([[f32; 12]; 4], f64)> {
-    let proto_taps = 95usize;
-    let grid = 513usize;
-    let mut omega = Vec::with_capacity(grid);
-    let mut desired = Vec::with_capacity(grid);
-    let mut sqrt_w = Vec::with_capacity(grid);
-    for i in 0..grid {
-        let w = PI * (i as f64) / ((grid - 1) as f64);
-        omega.push(w);
-        if w <= 0.22 * PI {
-            desired.push(1.0);
-            sqrt_w.push(2.0);
-        } else if w >= 0.28 * PI {
-            desired.push(0.0);
-            sqrt_w.push(8.0);
-        } else {
-            let t = (w - 0.22 * PI) / (0.06 * PI);
-            desired.push(0.5 * (1.0 + (PI * t).cos()));
-            sqrt_w.push(0.05);
-        }
-    }
-    let sol = fit_wls_type1_qr(&omega, &desired, &sqrt_w, proto_taps, None, None).ok()?;
-    let m = (proto_taps - 1) / 2;
-
-    let mut min_resp = f64::INFINITY;
-    for i in 0..1024 {
-        let w = PI * (i as f64) / 1023.0;
-        let mut val = sol.coefficients[m];
-        for k in 1..=m {
-            val += 2.0 * sol.coefficients[m + k] * ((k as f64) * w).cos();
-        }
-        if val < min_resp {
-            min_resp = val;
-        }
-    }
-    let lift = if min_resp < 1e-5 { -min_resp + 1e-5 } else { 0.0 };
-    let mut r = vec![0.0_f64; m + 1];
-    r[0] = sol.coefficients[m] + lift;
-    for k in 1..=m {
-        r[k] = sol.coefficients[m + k];
-    }
-
-    let (mut h, residual) = spectral_factorize_minphase(&r, 15)?;
-    let sum: f64 = h.iter().sum();
-    let gain = 4.0 / sum;
-    for v in &mut h {
-        *v *= gain;
-    }
-
-    let mut poly = [[0.0_f32; 12]; 4];
-    for p in 0..4 {
-        for t in 0..12 {
-            poly[p][t] = h[t * 4 + p] as f32;
-        }
-    }
-    Some((poly, residual))
 }
