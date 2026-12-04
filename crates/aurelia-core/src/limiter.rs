@@ -3,87 +3,39 @@
 // SPDX-FileCopyrightText: 2021 Geraint Luff / Signalsmith Audio Ltd. (PeakHold O(1) & BoxFilter lookahead smoothing, MIT)
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Zero-allocation ITU-R BS.1770-4 True-Peak Lookahead Brickwall Limiter (`#![no_std]`, `#![forbid(unsafe_code)]`).
-//!
-//! Combines:
-//! 1. **ITU-R BS.1770-4 4× Polyphase FIR True-Peak Detector** (4 phases × 12 taps = 48 taps)
-//!    catching inter-sample peaks with exact ceiling compliance (e.g. `-1.00 dBTP`), inspired by
-//!    `bogware/damp` (`src/audio_analyzer/peak.h`).
-//! 2. **O(1) Sliding-Window Peak Hold** (fixed-capacity ring buffer, zero heap) adapted from
-//!    Signalsmith DSP's `PeakHold`.
-//! 3. **Transparent Lookahead Gain Envelope** (delay-aligned audio ring buffer + smooth attack
-//!    moving-average + exponential release), guaranteeing `|true_peak(out)| <= ceiling` without
-//!    hard-clipping artifacts.
+//! Zero-allocation 4× True-Peak Lookahead Brickwall Limiter (`#![no_std]`, `#![forbid(unsafe_code)]`).
+//! Supports both default ITU-R BS.1770-4 Annex 2 and Orchard-Willson spectrally-factored minimum-phase 4× polyphase banks.
 
 use crate::simd::{db_to_lin, flush_denormal};
 
-/// Maximum lookahead window in samples (power of two; 256 samples ≈ 5.33 ms @ 48 kHz).
 pub const MAX_LOOKAHEAD: usize = 256;
 
-/// ITU-R BS.1770-4 Annex 2 4× oversampling polyphase FIR coefficients (4 phases × 12 taps).
-/// Gain-normalized for 4× interpolation (each phase sums to ~1.0).
 const BS1770_4X_POLYPHASE: [[f32; 12]; 4] = [
     [
-        0.001_708_984_4,
-        -0.029_174_805,
-        -0.018_920_898,
-        -0.008_300_781,
-        0.037_475_586,
-        0.999_999_94,
-        0.037_475_586,
-        -0.008_300_781,
-        -0.018_920_898,
-        -0.029_174_805,
-        0.001_708_984_4,
-        0.0,
+        0.001_708_984_4, -0.029_174_805, -0.018_920_898, -0.008_300_781,
+        0.037_475_586, 0.999_999_94, 0.037_475_586, -0.008_300_781,
+        -0.018_920_898, -0.029_174_805, 0.001_708_984_4, 0.0,
     ],
     [
-        -0.011_962_891,
-        -0.009_277_344,
-        0.010_986_328,
-        -0.031_127_93,
-        0.130_493_16,
-        0.892_211_9,
-        -0.172_973_63,
-        0.075_317_38,
-        -0.033_813_477,
-        0.012_451_172,
-        -0.003_295_898_4,
-        0.000_488_281_25,
+        -0.011_962_891, -0.009_277_344, 0.010_986_328, -0.031_127_93,
+        0.130_493_16, 0.892_211_9, -0.172_973_63, 0.075_317_38,
+        -0.033_813_477, 0.012_451_172, -0.003_295_898_4, 0.000_488_281_25,
     ],
     [
-        -0.004_638_672,
-        0.015_747_07,
-        -0.038_940_43,
-        0.097_167_97,
-        -0.242_675_78,
-        0.635_864_26,
-        0.635_864_26,
-        -0.242_675_78,
-        0.097_167_97,
-        -0.038_940_43,
-        0.015_747_07,
-        -0.004_638_672,
+        -0.004_638_672, 0.015_747_07, -0.038_940_43, 0.097_167_97,
+        -0.242_675_78, 0.635_864_26, 0.635_864_26, -0.242_675_78,
+        0.097_167_97, -0.038_940_43, 0.015_747_07, -0.004_638_672,
     ],
     [
-        0.000_488_281_25,
-        -0.003_295_898_4,
-        0.012_451_172,
-        -0.033_813_477,
-        0.075_317_38,
-        -0.172_973_63,
-        0.892_211_9,
-        0.130_493_16,
-        -0.031_127_93,
-        0.010_986_328,
-        -0.009_277_344,
-        -0.011_962_891,
+        0.000_488_281_25, -0.003_295_898_4, 0.012_451_172, -0.033_813_477,
+        0.075_317_38, -0.172_973_63, 0.892_211_9, 0.130_493_16,
+        -0.031_127_93, 0.010_986_328, -0.009_277_344, -0.011_962_891,
     ],
 ];
 
-/// Fixed-size ITU-R BS.1770 4× polyphase true-peak detector (mono, zero-alloc).
 #[derive(Clone, Copy)]
 struct TruePeakDetector4x {
+    polyphase: [[f32; 12]; 4],
     hist: [f32; 12],
     pos: usize,
 }
@@ -91,6 +43,7 @@ struct TruePeakDetector4x {
 impl Default for TruePeakDetector4x {
     fn default() -> Self {
         Self {
+            polyphase: BS1770_4X_POLYPHASE,
             hist: [0.0; 12],
             pos: 0,
         }
@@ -98,6 +51,12 @@ impl Default for TruePeakDetector4x {
 }
 
 impl TruePeakDetector4x {
+    #[inline]
+    fn set_polyphase(&mut self, polyphase: [[f32; 12]; 4]) {
+        self.polyphase = polyphase;
+        self.reset();
+    }
+
     #[inline]
     fn reset(&mut self) {
         self.hist = [0.0; 12];
@@ -108,7 +67,7 @@ impl TruePeakDetector4x {
     fn process(&mut self, x: f32) -> f32 {
         self.hist[self.pos] = x;
         let mut peak = libm::fabsf(x);
-        for phase in &BS1770_4X_POLYPHASE {
+        for phase in &self.polyphase {
             let mut acc = 0.0f32;
             let mut idx = self.pos;
             for &coeff in phase {
@@ -125,7 +84,6 @@ impl TruePeakDetector4x {
     }
 }
 
-/// Fixed-capacity O(1) sliding-window maximum (adapted from Signalsmith DSP `PeakHold`, MIT).
 #[derive(Clone, Copy)]
 struct StaticPeakHold {
     buf: [f32; MAX_LOOKAHEAD],
@@ -164,7 +122,6 @@ impl StaticPeakHold {
     }
 }
 
-/// Zero-allocation Stereo True-Peak Lookahead Limiter.
 pub struct TruePeakLimiter {
     fs: f64,
     ceiling_db: f32,
@@ -184,7 +141,6 @@ pub struct TruePeakLimiter {
 }
 
 impl TruePeakLimiter {
-    /// Creates a new `TruePeakLimiter` with `-1.0 dBTP` ceiling, `50 ms` release, and `2.5 ms` lookahead.
     pub fn new(fs: f64) -> Self {
         let mut lim = Self {
             fs: fs.max(8_000.0),
@@ -207,14 +163,17 @@ impl TruePeakLimiter {
         lim
     }
 
-    /// Configures sample rate, true-peak ceiling (`dBTP`), release (`ms`), and lookahead (`ms`).
+    pub fn set_polyphase_bank(&mut self, polyphase: [[f32; 12]; 4]) {
+        self.tp_l.set_polyphase(polyphase);
+        self.tp_r.set_polyphase(polyphase);
+    }
+
     pub fn configure(&mut self, fs: f64, ceiling_db: f32, release_ms: f32, lookahead_ms: f32) {
         self.fs = fs.max(8_000.0);
         self.ceiling_db = ceiling_db.clamp(-24.0, 0.0);
         self.ceiling_lin = db_to_lin(self.ceiling_db - 0.06);
         self.release_ms = release_ms.clamp(5.0, 2000.0);
-        self.release_coef =
-            libm::expf(-1000.0 / (self.release_ms * (self.fs as f32)));
+        self.release_coef = libm::expf(-1000.0 / (self.release_ms * (self.fs as f32)));
 
         let la = (libm::roundf((lookahead_ms.clamp(0.5, 5.0) * (self.fs as f32)) / 1000.0) as usize)
             .clamp(16, MAX_LOOKAHEAD);
@@ -301,7 +260,12 @@ impl TruePeakLimiter {
     }
 
     pub fn measure_true_peak_db(signal: &[f32]) -> f32 {
+        Self::measure_true_peak_db_with(signal, &BS1770_4X_POLYPHASE)
+    }
+
+    pub fn measure_true_peak_db_with(signal: &[f32], polyphase: &[[f32; 12]; 4]) -> f32 {
         let mut det = TruePeakDetector4x::default();
+        det.set_polyphase(*polyphase);
         let mut peak = 0.0f32;
         for &s in signal {
             let p = det.process(s);

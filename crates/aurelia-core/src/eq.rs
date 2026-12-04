@@ -1,42 +1,49 @@
 // SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
 // SPDX-FileCopyrightText: Jatin Chowdhury / Chowdhury DSP (chowdsp_utils TPT/SVF topology, BSD-3-Clause)
-// SPDX-FileCopyrightText: 2016-2026 Dan Casarin / KFR (Butterworth Nth-order SOS cascade concept, GPL-2.0-or-later)
+// SPDX-FileCopyrightText: 2016-2026 Dan Casarin / KFR (Butterworth Nth-order SOS pole placement, GPL-2.0-or-later)
+// SPDX-FileCopyrightText: Robert Bristow-Johnson (Audio EQ Cookbook biquad formulas, public domain)
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! FabFilter Pro-Q style Parametric EQ Engine (`#![no_std]`, zero-alloc, `#![forbid(unsafe_code)]`).
-//!
-//! - **Zavalishin TPT/SVF** (Cytomic / `chowdsp_utils`): unconditionally stable under real-time modulation.
-//! - **Up to 12th-order (72 dB/oct) Minimum-Phase IIR** (`Order2`..=`Order12`) realized as cascaded
-//!   Butterworth Second-Order Sections (SOS) via exact pole angles `theta_k = (2k+1) * pi / (2N)`.
-//! - **Saturating Q1.31 Biquad** (`BiquadQ31`) for 32-bit fixed-point audio paths.
+//! **AureliaEq** Parametric & Crossover IIR Engine (`#![no_std]`, zero-alloc, `#![forbid(unsafe_code)]`).
 
 use core::f64::consts::PI;
 
 use crate::simd::{flush_denormal, q31_add, q31_mul};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SvfMode {
+pub enum EqMode {
     Bypass,
     Lowpass,
     Highpass,
-    Bandpass,
+    BandpassSkirt,
+    BandpassPeak,
     Notch,
+    Allpass,
+    Allpass1,
     Peak,
     LowShelf,
     HighShelf,
-    Allpass,
+    TiltShelf,
 }
 
-/// Filter slope/order for LowCut / HighCut bands (up to 12th order = 72 dB/oct, 6 cascaded SOS).
+pub type SvfMode = EqMode;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterFamily {
+    Butterworth,
+    LinkwitzRiley,
+    Bessel,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum FilterOrder {
-    Order2 = 2,   // 12 dB/oct (1 SOS)
-    Order4 = 4,   // 24 dB/oct (2 SOS)
-    Order6 = 6,   // 36 dB/oct (3 SOS)
-    Order8 = 8,   // 48 dB/oct (4 SOS)
-    Order10 = 10, // 60 dB/oct (5 SOS)
-    Order12 = 12, // 72 dB/oct (6 SOS)
+    Order2 = 2,
+    Order4 = 4,
+    Order6 = 6,
+    Order8 = 8,
+    Order10 = 10,
+    Order12 = 12,
 }
 
 impl FilterOrder {
@@ -45,32 +52,47 @@ impl FilterOrder {
         (self as usize) / 2
     }
 
-    /// Exact Butterworth Q factor for section `k` (`0..sos_count()`) of an even `N`-th order filter.
     #[inline]
     pub fn butterworth_q(self, k: usize) -> f64 {
         let n = self as usize as f64;
         let angle = ((2 * k + 1) as f64) * PI / (2.0 * n);
         0.5 / libm::cos(angle)
     }
+
+    #[inline]
+    pub fn bessel_section(self, k: usize) -> (f64, f64) {
+        match self {
+            Self::Order2 => (1.27201965, 0.57735027),
+            Self::Order4 => match k {
+                0 => (1.43017156, 0.52193458),
+                _ => (1.60335752, 0.80553828),
+            },
+            _ => match k {
+                0 => (1.60391913, 0.51031782),
+                1 => (1.68916827, 0.61119455),
+                _ => (1.90470761, 1.02331396),
+            },
+        }
+    }
 }
 
-/// High-level FabFilter Pro-Q style parametric band specification (shared by IIR and FIR designers).
 #[derive(Clone, Copy, Debug)]
-pub struct ProQBand {
+pub struct EqBand {
     pub enabled: bool,
-    pub mode: SvfMode,
+    pub mode: EqMode,
+    pub family: FilterFamily,
     pub freq_hz: f64,
     pub q: f64,
     pub gain_db: f64,
-    /// Used for `Lowpass` / `Highpass` (up to 12th order = 72 dB/oct). Ignored for 2nd-order Bell/Shelf.
     pub order: FilterOrder,
 }
 
-impl Default for ProQBand {
+impl Default for EqBand {
     fn default() -> Self {
         Self {
             enabled: false,
-            mode: SvfMode::Peak,
+            mode: EqMode::Peak,
+            family: FilterFamily::Butterworth,
             freq_hz: 1000.0,
             q: 0.70710678,
             gain_db: 0.0,
@@ -79,10 +101,211 @@ impl Default for ProQBand {
     }
 }
 
-/// Stereo 2nd-order TPT / Zero-Delay-Feedback State Variable Filter (Cytomic / Zavalishin).
+#[derive(Clone, Copy, Debug)]
+pub struct RbjBiquadStereo {
+    mode: EqMode,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    s1_l: f32,
+    s2_l: f32,
+    s1_r: f32,
+    s2_r: f32,
+}
+
+impl Default for RbjBiquadStereo {
+    fn default() -> Self {
+        Self {
+            mode: EqMode::Bypass,
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            s1_l: 0.0,
+            s2_l: 0.0,
+            s1_r: 0.0,
+            s2_r: 0.0,
+        }
+    }
+}
+
+impl RbjBiquadStereo {
+    pub fn set_params(&mut self, fs: f64, mode: EqMode, freq_hz: f64, q: f64, gain_db: f64) {
+        self.mode = mode;
+        if mode == EqMode::Bypass {
+            self.b0 = 1.0;
+            self.b1 = 0.0;
+            self.b2 = 0.0;
+            self.a1 = 0.0;
+            self.a2 = 0.0;
+            return;
+        }
+        let fs = fs.max(8_000.0);
+        let fc = freq_hz.clamp(10.0, fs * 0.49);
+        let q = q.clamp(0.1, 24.0);
+        let w0 = 2.0 * PI * fc / fs;
+        let cos_w0 = libm::cos(w0);
+        let sin_w0 = libm::sin(w0);
+        let alpha = sin_w0 / (2.0 * q);
+        let a_amp = libm::pow(10.0, gain_db / 40.0);
+
+        let (b0, b1, b2, a0, a1, a2) = match mode {
+            EqMode::Lowpass => (
+                (1.0 - cos_w0) * 0.5,
+                1.0 - cos_w0,
+                (1.0 - cos_w0) * 0.5,
+                1.0 + alpha,
+                -2.0 * cos_w0,
+                1.0 - alpha,
+            ),
+            EqMode::Highpass => (
+                (1.0 + cos_w0) * 0.5,
+                -(1.0 + cos_w0),
+                (1.0 + cos_w0) * 0.5,
+                1.0 + alpha,
+                -2.0 * cos_w0,
+                1.0 - alpha,
+            ),
+            EqMode::BandpassSkirt => (
+                sin_w0 * 0.5,
+                0.0,
+                -sin_w0 * 0.5,
+                1.0 + alpha,
+                -2.0 * cos_w0,
+                1.0 - alpha,
+            ),
+            EqMode::BandpassPeak => (alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * cos_w0, 1.0 - alpha),
+            EqMode::Notch => (1.0, -2.0 * cos_w0, 1.0, 1.0 + alpha, -2.0 * cos_w0, 1.0 - alpha),
+            EqMode::Allpass => (
+                1.0 - alpha,
+                -2.0 * cos_w0,
+                1.0 + alpha,
+                1.0 + alpha,
+                -2.0 * cos_w0,
+                1.0 - alpha,
+            ),
+            EqMode::Allpass1 => {
+                let t = libm::tan(PI * fc / fs);
+                let c = (t - 1.0) / (t + 1.0);
+                (c, 1.0, 0.0, 1.0, c, 0.0)
+            }
+            EqMode::Peak => (
+                1.0 + alpha * a_amp,
+                -2.0 * cos_w0,
+                1.0 - alpha * a_amp,
+                1.0 + alpha / a_amp,
+                -2.0 * cos_w0,
+                1.0 - alpha / a_amp,
+            ),
+            EqMode::LowShelf => {
+                let two_sqrt_a_alpha = 2.0 * libm::sqrt(a_amp) * alpha;
+                (
+                    a_amp * ((a_amp + 1.0) - (a_amp - 1.0) * cos_w0 + two_sqrt_a_alpha),
+                    2.0 * a_amp * ((a_amp - 1.0) - (a_amp + 1.0) * cos_w0),
+                    a_amp * ((a_amp + 1.0) - (a_amp - 1.0) * cos_w0 - two_sqrt_a_alpha),
+                    (a_amp + 1.0) + (a_amp - 1.0) * cos_w0 + two_sqrt_a_alpha,
+                    -2.0 * ((a_amp - 1.0) + (a_amp + 1.0) * cos_w0),
+                    (a_amp + 1.0) + (a_amp - 1.0) * cos_w0 - two_sqrt_a_alpha,
+                )
+            }
+            EqMode::HighShelf => {
+                let two_sqrt_a_alpha = 2.0 * libm::sqrt(a_amp) * alpha;
+                (
+                    a_amp * ((a_amp + 1.0) + (a_amp - 1.0) * cos_w0 + two_sqrt_a_alpha),
+                    -2.0 * a_amp * ((a_amp - 1.0) + (a_amp + 1.0) * cos_w0),
+                    a_amp * ((a_amp + 1.0) + (a_amp - 1.0) * cos_w0 - two_sqrt_a_alpha),
+                    (a_amp + 1.0) - (a_amp - 1.0) * cos_w0 + two_sqrt_a_alpha,
+                    2.0 * ((a_amp - 1.0) - (a_amp + 1.0) * cos_w0),
+                    (a_amp + 1.0) - (a_amp - 1.0) * cos_w0 - two_sqrt_a_alpha,
+                )
+            }
+            EqMode::TiltShelf => {
+                let two_sqrt_a_alpha = 2.0 * libm::sqrt(a_amp) * alpha;
+                let inv_a = 1.0 / a_amp;
+                (
+                    inv_a * a_amp * ((a_amp + 1.0) + (a_amp - 1.0) * cos_w0 + two_sqrt_a_alpha),
+                    inv_a * (-2.0 * a_amp * ((a_amp - 1.0) + (a_amp + 1.0) * cos_w0)),
+                    inv_a * a_amp * ((a_amp + 1.0) + (a_amp - 1.0) * cos_w0 - two_sqrt_a_alpha),
+                    (a_amp + 1.0) - (a_amp - 1.0) * cos_w0 + two_sqrt_a_alpha,
+                    2.0 * ((a_amp - 1.0) - (a_amp + 1.0) * cos_w0),
+                    (a_amp + 1.0) - (a_amp - 1.0) * cos_w0 - two_sqrt_a_alpha,
+                )
+            }
+            EqMode::Bypass => (1.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+        };
+
+        let inv_a0 = 1.0 / a0;
+        self.b0 = (b0 * inv_a0) as f32;
+        self.b1 = (b1 * inv_a0) as f32;
+        self.b2 = (b2 * inv_a0) as f32;
+        self.a1 = (a1 * inv_a0) as f32;
+        self.a2 = (a2 * inv_a0) as f32;
+    }
+
+    pub fn response_at(&self, fs: f64, f_hz: f64) -> (f64, f64) {
+        if self.mode == EqMode::Bypass {
+            return (1.0, 0.0);
+        }
+        let w = 2.0 * PI * (f_hz / fs);
+        let c1 = libm::cos(w);
+        let s1 = -libm::sin(w);
+        let c2 = c1 * c1 - s1 * s1;
+        let s2 = 2.0 * c1 * s1;
+
+        let nr = (self.b0 as f64) + (self.b1 as f64) * c1 + (self.b2 as f64) * c2;
+        let ni = (self.b1 as f64) * s1 + (self.b2 as f64) * s2;
+        let dr = 1.0 + (self.a1 as f64) * c1 + (self.a2 as f64) * c2;
+        let di = (self.a1 as f64) * s1 + (self.a2 as f64) * s2;
+        let d2 = (dr * dr + di * di).max(1e-24);
+        ((nr * dr + ni * di) / d2, (ni * dr - nr * di) / d2)
+    }
+
+    pub fn mag_squared_at(&self, fs: f64, f_hz: f64) -> f64 {
+        let (re, im) = self.response_at(fs, f_hz);
+        re * re + im * im
+    }
+
+    pub fn reset(&mut self) {
+        self.s1_l = 0.0;
+        self.s2_l = 0.0;
+        self.s1_r = 0.0;
+        self.s2_r = 0.0;
+    }
+
+    #[inline]
+    pub fn process_sample(&mut self, xl: f32, xr: f32) -> (f32, f32) {
+        if self.mode == EqMode::Bypass {
+            return (xl, xr);
+        }
+        let yl = flush_denormal(self.b0 * xl + self.s1_l);
+        self.s1_l = flush_denormal(self.b1 * xl - self.a1 * yl + self.s2_l);
+        self.s2_l = flush_denormal(self.b2 * xl - self.a2 * yl);
+
+        let yr = flush_denormal(self.b0 * xr + self.s1_r);
+        self.s1_r = flush_denormal(self.b1 * xr - self.a1 * yr + self.s2_r);
+        self.s2_r = flush_denormal(self.b2 * xr - self.a2 * yr);
+        (yl, yr)
+    }
+
+    pub fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32]) {
+        if self.mode == EqMode::Bypass {
+            return;
+        }
+        let n = left.len().min(right.len());
+        for i in 0..n {
+            let (yl, yr) = self.process_sample(left[i], right[i]);
+            left[i] = yl;
+            right[i] = yr;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TptSvfStereo {
-    mode: SvfMode,
+    mode: EqMode,
     a1: f32,
     a2: f32,
     a3: f32,
@@ -98,7 +321,7 @@ pub struct TptSvfStereo {
 impl Default for TptSvfStereo {
     fn default() -> Self {
         Self {
-            mode: SvfMode::Bypass,
+            mode: EqMode::Bypass,
             a1: 0.0,
             a2: 0.0,
             a3: 0.0,
@@ -114,10 +337,9 @@ impl Default for TptSvfStereo {
 }
 
 impl TptSvfStereo {
-    /// Updates filter coefficients without clearing integrator states (glitch-free modulation).
-    pub fn set_params(&mut self, fs: f64, mode: SvfMode, freq_hz: f64, q: f64, gain_db: f64) {
+    pub fn set_params(&mut self, fs: f64, mode: EqMode, freq_hz: f64, q: f64, gain_db: f64) {
         self.mode = mode;
-        if mode == SvfMode::Bypass {
+        if mode == EqMode::Bypass {
             self.m0 = 1.0;
             self.m1 = 0.0;
             self.m2 = 0.0;
@@ -130,21 +352,22 @@ impl TptSvfStereo {
 
         let g0 = libm::tan(PI * fc / fs);
         let (g, k, m0, m1, m2) = match mode {
-            SvfMode::Lowpass => (g0, 1.0 / q, 0.0, 0.0, 1.0),
-            SvfMode::Highpass => (g0, 1.0 / q, 1.0, -1.0 / q, -1.0),
-            SvfMode::Bandpass => (g0, 1.0 / q, 0.0, 1.0, 0.0),
-            SvfMode::Notch => (g0, 1.0 / q, 1.0, -1.0 / q, 0.0),
-            SvfMode::Allpass => (g0, 1.0 / q, 1.0, -2.0 / q, 0.0),
-            SvfMode::Peak => {
+            EqMode::Lowpass => (g0, 1.0 / q, 0.0, 0.0, 1.0),
+            EqMode::Highpass => (g0, 1.0 / q, 1.0, -1.0 / q, -1.0),
+            EqMode::BandpassSkirt => (g0, 1.0 / q, 0.0, 1.0, 0.0),
+            EqMode::BandpassPeak => (g0, 1.0 / q, 0.0, 1.0 / q, 0.0),
+            EqMode::Notch => (g0, 1.0 / q, 1.0, -1.0 / q, 0.0),
+            EqMode::Allpass | EqMode::Allpass1 => (g0, 1.0 / q, 1.0, -2.0 / q, 0.0),
+            EqMode::Peak => {
                 let k = 1.0 / (q * a_amp);
                 (g0, k, 1.0, k * (a_amp * a_amp - 1.0), 0.0)
             }
-            SvfMode::LowShelf => {
+            EqMode::LowShelf => {
                 let g = g0 / libm::sqrt(a_amp);
                 let k = 1.0 / q;
                 (g, k, 1.0, k * (a_amp - 1.0), a_amp * a_amp - 1.0)
             }
-            SvfMode::HighShelf => {
+            EqMode::HighShelf => {
                 let g = g0 * libm::sqrt(a_amp);
                 let k = 1.0 / q;
                 (
@@ -155,7 +378,19 @@ impl TptSvfStereo {
                     1.0 - a_amp * a_amp,
                 )
             }
-            SvfMode::Bypass => (0.0, 1.0, 1.0, 0.0, 0.0),
+            EqMode::TiltShelf => {
+                let g = g0 * libm::sqrt(a_amp);
+                let k = 1.0 / q;
+                let inv = 1.0 / a_amp;
+                (
+                    g,
+                    k,
+                    a_amp,
+                    k * (1.0 - a_amp),
+                    inv * (1.0 - a_amp * a_amp),
+                )
+            }
+            EqMode::Bypass => (0.0, 1.0, 1.0, 0.0, 0.0),
         };
 
         let a1 = 1.0 / (1.0 + g * (g + k));
@@ -169,43 +404,6 @@ impl TptSvfStereo {
         self.m2 = m2 as f32;
     }
 
-    /// Evaluates the exact squared magnitude `|H(e^{j*w})|^2` of this TPT/SVF section at frequency `f_hz`.
-    /// Used by the Linear-Phase and Minimum-Phase FIR designers so FIR matches IIR magnitude exactly.
-    pub fn mag_squared_at(&self, fs: f64, f_hz: f64) -> f64 {
-        if self.mode == SvfMode::Bypass {
-            return 1.0;
-        }
-        let w = 2.0 * PI * (f_hz / fs);
-        let t = libm::tan((w * 0.5).clamp(0.0, PI * 0.4999));
-        let a1 = self.a1 as f64;
-        let a2 = self.a2 as f64;
-        let a3 = self.a3 as f64;
-        let m0 = self.m0 as f64;
-        let m1 = self.m1 as f64;
-        let m2 = self.m2 as f64;
-        let _ = t;
-        let g = a2 / a1.max(1e-12);
-        let k = (1.0 / a1.max(1e-12) - 1.0 - g * g) / g.max(1e-12);
-        let denom_0 = 1.0 + g * (g + k);
-        let da1 = (2.0 * (g * g - 1.0)) / denom_0;
-        let da2 = (1.0 - g * k + g * g) / denom_0;
-        let b0 = m0 + m1 * a2 + m2 * a3;
-        let b1 = m0 * da1 + 2.0 * m2 * a3;
-        let b2 = m0 * da2 - m1 * a2 + m2 * a3;
-
-        let c1 = libm::cos(w);
-        let s1 = -libm::sin(w);
-        let c2 = c1 * c1 - s1 * s1;
-        let s2 = 2.0 * c1 * s1;
-
-        let num_re = b0 + b1 * c1 + b2 * c2;
-        let num_im = b1 * s1 + b2 * s2;
-        let den_re = 1.0 + da1 * c1 + da2 * c2;
-        let den_im = da1 * s1 + da2 * s2;
-        let den2 = (den_re * den_re + den_im * den_im).max(1e-24);
-        (num_re * num_re + num_im * num_im) / den2
-    }
-
     pub fn reset(&mut self) {
         self.ic1eq_l = 0.0;
         self.ic2eq_l = 0.0;
@@ -215,7 +413,7 @@ impl TptSvfStereo {
 
     #[inline]
     pub fn process_sample(&mut self, xl: f32, xr: f32) -> (f32, f32) {
-        if self.mode == SvfMode::Bypass {
+        if self.mode == EqMode::Bypass {
             return (xl, xr);
         }
         let v3_l = xl - self.ic2eq_l;
@@ -235,7 +433,7 @@ impl TptSvfStereo {
     }
 
     pub fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32]) {
-        if self.mode == SvfMode::Bypass {
+        if self.mode == EqMode::Bypass {
             return;
         }
         let n = left.len().min(right.len());
@@ -247,12 +445,11 @@ impl TptSvfStereo {
     }
 }
 
-/// Maximum number of cascaded 2nd-order TPT/SVF sections (64 sections = e.g. 24 bells + 6× 12th-order cuts).
 pub const MAX_EQ_BANDS: usize = 64;
 
 #[derive(Clone, Copy)]
 pub struct ParametricEqBank {
-    bands: [TptSvfStereo; MAX_EQ_BANDS],
+    bands: [RbjBiquadStereo; MAX_EQ_BANDS],
     active_bands: usize,
 }
 
@@ -265,18 +462,17 @@ impl Default for ParametricEqBank {
 impl ParametricEqBank {
     pub const fn new() -> Self {
         Self {
-            bands: [TptSvfStereo {
-                mode: SvfMode::Bypass,
+            bands: [RbjBiquadStereo {
+                mode: EqMode::Bypass,
+                b0: 1.0,
+                b1: 0.0,
+                b2: 0.0,
                 a1: 0.0,
                 a2: 0.0,
-                a3: 0.0,
-                m0: 1.0,
-                m1: 0.0,
-                m2: 0.0,
-                ic1eq_l: 0.0,
-                ic2eq_l: 0.0,
-                ic1eq_r: 0.0,
-                ic2eq_r: 0.0,
+                s1_l: 0.0,
+                s2_l: 0.0,
+                s1_r: 0.0,
+                s2_r: 0.0,
             }; MAX_EQ_BANDS],
             active_bands: 0,
         }
@@ -286,43 +482,82 @@ impl ParametricEqBank {
         &mut self,
         index: usize,
         fs: f64,
-        mode: SvfMode,
+        mode: EqMode,
         freq_hz: f64,
         q: f64,
         gain_db: f64,
     ) {
         if index < MAX_EQ_BANDS {
             self.bands[index].set_params(fs, mode, freq_hz, q, gain_db);
-            if mode != SvfMode::Bypass && index + 1 > self.active_bands {
+            if mode != EqMode::Bypass && index + 1 > self.active_bands {
                 self.active_bands = index + 1;
             }
         }
     }
 
-    /// Compiles a slice of high-level [`ProQBand`]s (including up to 12th-order Butterworth LowCut/HighCut)
-    /// into cascaded zero-latency TPT/SVF sections. Returns the total number of active SOS sections.
-    pub fn configure_proq(&mut self, fs: f64, proq_bands: &[ProQBand]) -> usize {
+    pub fn configure_bands(&mut self, fs: f64, eq_bands: &[EqBand]) -> usize {
         let mut idx = 0usize;
-        for b in proq_bands {
-            if !b.enabled || b.mode == SvfMode::Bypass {
+        for b in eq_bands {
+            if !b.enabled || b.mode == EqMode::Bypass {
                 continue;
             }
             match b.mode {
-                SvfMode::Lowpass | SvfMode::Highpass => {
-                    let sections = b.order.sos_count();
-                    for k in 0..sections {
-                        if idx >= MAX_EQ_BANDS {
-                            break;
+                EqMode::Lowpass | EqMode::Highpass => match b.family {
+                    FilterFamily::Butterworth => {
+                        let sections = b.order.sos_count();
+                        for k in 0..sections {
+                            if idx >= MAX_EQ_BANDS {
+                                break;
+                            }
+                            let q_k = if sections == 1 {
+                                b.q
+                            } else {
+                                b.order.butterworth_q(k)
+                            };
+                            self.bands[idx].set_params(fs, b.mode, b.freq_hz, q_k, 0.0);
+                            idx += 1;
                         }
-                        let q_k = if sections == 1 {
-                            b.q
-                        } else {
-                            b.order.butterworth_q(k)
-                        };
-                        self.bands[idx].set_params(fs, b.mode, b.freq_hz, q_k, 0.0);
-                        idx += 1;
                     }
-                }
+                    FilterFamily::LinkwitzRiley => {
+                        let half_order = match b.order {
+                            FilterOrder::Order2 | FilterOrder::Order4 => FilterOrder::Order2,
+                            FilterOrder::Order6 | FilterOrder::Order8 => FilterOrder::Order4,
+                            FilterOrder::Order10 | FilterOrder::Order12 => FilterOrder::Order6,
+                        };
+                        let half_sos = half_order.sos_count();
+                        for _pass in 0..2 {
+                            for k in 0..half_sos {
+                                if idx >= MAX_EQ_BANDS {
+                                    break;
+                                }
+                                let q_k = half_order.butterworth_q(k);
+                                self.bands[idx].set_params(fs, b.mode, b.freq_hz, q_k, 0.0);
+                                idx += 1;
+                            }
+                        }
+                    }
+                    FilterFamily::Bessel => {
+                        let bessel_ord = match b.order {
+                            FilterOrder::Order2 => FilterOrder::Order2,
+                            FilterOrder::Order4 => FilterOrder::Order4,
+                            _ => FilterOrder::Order6,
+                        };
+                        let sections = bessel_ord.sos_count();
+                        for k in 0..sections {
+                            if idx >= MAX_EQ_BANDS {
+                                break;
+                            }
+                            let (f_scale, q_k) = bessel_ord.bessel_section(k);
+                            let fc_k = if b.mode == EqMode::Lowpass {
+                                b.freq_hz * f_scale
+                            } else {
+                                b.freq_hz / f_scale
+                            };
+                            self.bands[idx].set_params(fs, b.mode, fc_k, q_k, 0.0);
+                            idx += 1;
+                        }
+                    }
+                },
                 _ => {
                     if idx < MAX_EQ_BANDS {
                         self.bands[idx].set_params(fs, b.mode, b.freq_hz, b.q, b.gain_db);
@@ -332,19 +567,28 @@ impl ParametricEqBank {
             }
         }
         for s in &mut self.bands[idx..MAX_EQ_BANDS] {
-            s.set_params(fs, SvfMode::Bypass, 1000.0, 0.707, 0.0);
+            s.set_params(fs, EqMode::Bypass, 1000.0, 0.707, 0.0);
         }
         self.active_bands = idx;
         idx
     }
 
-    /// Evaluates the exact combined magnitude `|H(f)|` of all active SOS sections at `f_hz`.
-    pub fn combined_magnitude_at(&self, fs: f64, f_hz: f64) -> f64 {
-        let mut mag2 = 1.0f64;
+    pub fn combined_response_at(&self, fs: f64, f_hz: f64) -> (f64, f64) {
+        let mut re = 1.0f64;
+        let mut im = 0.0f64;
         for s in &self.bands[..self.active_bands] {
-            mag2 *= s.mag_squared_at(fs, f_hz);
+            let (sr, si) = s.response_at(fs, f_hz);
+            let nr = re * sr - im * si;
+            let ni = re * si + im * sr;
+            re = nr;
+            im = ni;
         }
-        libm::sqrt(mag2.max(0.0))
+        (re, im)
+    }
+
+    pub fn combined_magnitude_at(&self, fs: f64, f_hz: f64) -> f64 {
+        let (re, im) = self.combined_response_at(fs, f_hz);
+        libm::sqrt((re * re + im * im).max(0.0))
     }
 
     #[inline]
@@ -365,7 +609,6 @@ impl ParametricEqBank {
     }
 }
 
-/// Saturating Q1.31 Direct-Form-I Biquad (`i32` state, `i64` accumulator, Q2.30 coeffs).
 #[derive(Clone, Copy, Default)]
 pub struct BiquadQ31 {
     b0: i32,
