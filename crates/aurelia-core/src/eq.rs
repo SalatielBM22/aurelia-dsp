@@ -94,7 +94,7 @@ impl Default for EqBand {
             mode: EqMode::Peak,
             family: FilterFamily::Butterworth,
             freq_hz: 1000.0,
-            q: 0.70710678,
+            q: core::f64::consts::FRAC_1_SQRT_2,
             gain_db: 0.0,
             order: FilterOrder::Order2,
         }

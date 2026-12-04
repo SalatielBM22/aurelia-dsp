@@ -64,6 +64,14 @@ impl Default for CoreParams {
     }
 }
 
+/// Stereo Hybrid Direct+NUPC convolver pair with caller-owned scratch slices.
+pub type StereoConvolverPair<'a, 'b, F> = (
+    &'a mut HybridNupcConvolver<'b, F>,
+    &'a mut HybridNupcConvolver<'b, F>,
+    &'a mut [f32],
+    &'a mut [f32],
+);
+
 pub struct AureliaCore<'a> {
     pub params: CoreParams,
     pub analog: AnalogSaturator,
@@ -109,12 +117,7 @@ impl<'a> AureliaCore<'a> {
         &mut self,
         left: &mut [f32],
         right: &mut [f32],
-        mut convolver_lr: Option<(
-            &mut HybridNupcConvolver<'_, F>,
-            &mut HybridNupcConvolver<'_, F>,
-            &mut [f32],
-            &mut [f32],
-        )>,
+        mut convolver_lr: Option<StereoConvolverPair<'_, '_, F>>,
         mut live_node: Option<&mut L>,
     ) where
         F: rtconv_simd::FftBackend,
@@ -175,12 +178,7 @@ impl<'a> AureliaCore<'a> {
         right_q31: &mut [i32],
         scratch_l: &mut [f32],
         scratch_r: &mut [f32],
-        convolver_lr: Option<(
-            &mut HybridNupcConvolver<'_, F>,
-            &mut HybridNupcConvolver<'_, F>,
-            &mut [f32],
-            &mut [f32],
-        )>,
+        convolver_lr: Option<StereoConvolverPair<'_, '_, F>>,
         live_node: Option<&mut L>,
     ) where
         F: rtconv_simd::FftBackend,

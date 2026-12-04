@@ -85,11 +85,11 @@ pub fn scale_in_place(level: Level, buf: &mut [f32], gain: f32) {
 #[inline(always)]
 fn scale_impl<S: Simd>(simd: S, buf: &mut [f32], gain: f32) {
     let g = <f32x4<S> as SimdBase<S>>::splat(simd, gain);
-    let mut chunks = buf.chunks_exact_mut(4);
-    for c in &mut chunks {
+    let (chunks, rem) = buf.as_chunks_mut::<4>();
+    for c in chunks {
         (f32x4::from_slice(simd, c) * g).store_slice(c);
     }
-    for x in chunks.into_remainder() {
+    for x in rem {
         *x *= gain;
     }
 }

@@ -109,10 +109,20 @@ impl StereoWidener {
     pub fn configure(&mut self, fs: f64, width: f32, bass_mono_hz: f64) {
         self.width = width.clamp(0.0, 2.0);
         self.bass_mono_hz = bass_mono_hz.clamp(40.0, 400.0);
-        self.low_svf
-            .set_params(fs, SvfMode::Lowpass, self.bass_mono_hz, 0.7071, 0.0);
-        self.high_svf
-            .set_params(fs, SvfMode::Highpass, self.bass_mono_hz, 0.7071, 0.0);
+        self.low_svf.set_params(
+            fs,
+            SvfMode::Lowpass,
+            self.bass_mono_hz,
+            core::f64::consts::FRAC_1_SQRT_2,
+            0.0,
+        );
+        self.high_svf.set_params(
+            fs,
+            SvfMode::Highpass,
+            self.bass_mono_hz,
+            core::f64::consts::FRAC_1_SQRT_2,
+            0.0,
+        );
     }
 
     pub fn reset(&mut self) {
