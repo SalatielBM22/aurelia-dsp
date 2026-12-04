@@ -1,0 +1,96 @@
+# SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+name: aurelia-ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aurelia-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  hygiene-and-provenance:
+    name: SPDX headers, #![forbid(unsafe_code)], and trademark hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Verify SPDX headers on all Rust source files
+        run: |
+          missing=0
+          while IFS= read -r f; do
+            if ! head -n 5 "$f" | grep -q "SPDX-License-Identifier:"; then
+              echo "MISSING SPDX header: $f"
+              missing=1
+            fi
+          done < <(find crates -name '*.rs' | sort)
+          exit $missing
+      - name: Verify #![forbid(unsafe_code)] in all crate roots
+        run: |
+          for root in crates/aurelia-core/src/lib.rs crates/aurelia-host/src/lib.rs crates/aurelia-cli/src/main.rs; do
+            grep -q '#!\[forbid(unsafe_code)\]' "$root" || { echo "Missing forbid(unsafe_code) in $root"; exit 1; }
+          done
+      - name: Verify zero third-party trademark names
+        run: |
+          if grep -rn -i "fabfilter\|pro-q\|proq" crates/ README.md THIRD_PARTY.md Cargo.toml; then
+            echo "Found forbidden third-party trademark reference"
+            exit 1
+          fi
+
+  aurelia-core-nostd:
+    name: aurelia-core (#![no_std], bare-metal ARM64/Cortex-M, clippy, DSP tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install Rust toolchain and bare-metal targets
+        run: |
+          rustup toolchain install stable --profile minimal \
+            --component clippy --component rustfmt \
+            --target aarch64-unknown-none \
+            --target thumbv7em-none-eabihf
+          rustup default stable
+      - name: Prepare isolated aurelia-core workspace
+        run: |
+          mkdir -p /tmp/core-ci/crates
+          cp -r crates/aurelia-core /tmp/core-ci/crates/aurelia-core
+          cat << 'EOF' > /tmp/core-ci/Cargo.toml
+          [workspace]
+          resolver = "3"
+          members = ["crates/aurelia-core"]
+
+          [workspace.package]
+          version = "0.1.0"
+          edition = "2024"
+          license = "AGPL-3.0-or-later"
+          authors = ["Salatiel Mangabeira Barbosa (SM Acoustics)"]
+
+          [workspace.dependencies]
+          fearless_simd = { version = "1.3.0", default-features = false, features = ["libm", "force_support_fallback"] }
+          rtconv-simd = { git = "https://github.com/SM-Acoustics/rtconv-simd", default-features = false, features = ["nonuniform"] }
+          libm = "0.2"
+          EOF
+      - name: Check #![no_std] host and bare-metal targets (ARM64 + Cortex-M7F)
+        working-directory: /tmp/core-ci
+        run: |
+          cargo check -p aurelia-core --no-default-features
+          cargo check -p aurelia-core --no-default-features --target aarch64-unknown-none
+          cargo check -p aurelia-core --no-default-features --target thumbv7em-none-eabihf
+      - name: Clippy (-D warnings) and DSP unit/integration tests
+        working-directory: /tmp/core-ci
+        run: |
+          cargo clippy -p aurelia-core --no-default-features -- -D warnings
+          cargo clippy -p aurelia-core --features std --all-targets -- -D warnings
+          cargo test -p aurelia-core --features std -- --nocapture
