@@ -1,0 +1,142 @@
+// SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
+// SPDX-FileCopyrightText: Chris Johnson / Airwindows (soft saturation & bass shaping concepts, MIT)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Zero-allocation Analog Tube/Tape Saturator, Psychoacoustic Bass Enhancer, and
+//! Bass-Safe M/S Stereo Widener (`#![no_std]`, `#![forbid(unsafe_code)]`).
+
+use crate::eq::{SvfMode, TptSvfStereo};
+use crate::simd::{db_to_lin, flush_denormal};
+
+/// Asymmetric soft-clipping tube/tape saturator with integrated DC blocker.
+#[derive(Clone, Copy)]
+pub struct AnalogSaturator {
+    drive: f32,
+    inv_drive: f32,
+    warmth: f32,
+    dc_r: f32,
+    dc_x1_l: f32,
+    dc_y1_l: f32,
+    dc_x1_r: f32,
+    dc_y1_r: f32,
+}
+
+impl AnalogSaturator {
+    pub fn new(fs: f64) -> Self {
+        let mut s = Self {
+            drive: 1.0,
+            inv_drive: 1.0,
+            warmth: 0.2,
+            dc_r: 0.995,
+            dc_x1_l: 0.0,
+            dc_y1_l: 0.0,
+            dc_x1_r: 0.0,
+            dc_y1_r: 0.0,
+        };
+        s.set_sample_rate(fs);
+        s
+    }
+
+    pub fn set_sample_rate(&mut self, fs: f64) {
+        self.dc_r = (1.0 - (2.0 * core::f64::consts::PI * 10.0 / fs.max(8_000.0))).clamp(0.9, 0.9999)
+            as f32;
+    }
+
+    /// Sets drive (`0..=12 dB`) and even-harmonic warmth (`0.0..=1.0`).
+    pub fn set_params(&mut self, drive_db: f32, warmth: f32) {
+        self.drive = db_to_lin(drive_db.clamp(0.0, 12.0));
+        self.inv_drive = 1.0 / self.drive;
+        self.warmth = warmth.clamp(0.0, 1.0);
+    }
+
+    pub fn reset(&mut self) {
+        self.dc_x1_l = 0.0;
+        self.dc_y1_l = 0.0;
+        self.dc_x1_r = 0.0;
+        self.dc_y1_r = 0.0;
+    }
+
+    #[inline]
+    fn shape(&self, x: f32) -> f32 {
+        let driven = x * self.drive;
+        // Smooth asymmetric saturation: odd harmonics via tanh + even harmonics via x^2
+        let odd = libm::tanhf(driven);
+        let even = self.warmth * 0.15 * (driven * driven) / (1.0 + libm::fabsf(driven));
+        (odd + even) * self.inv_drive
+    }
+
+    pub fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let n = left.len().min(right.len());
+        let r = self.dc_r;
+        for i in 0..n {
+            let sl = self.shape(left[i]);
+            let yl = flush_denormal(sl - self.dc_x1_l + r * self.dc_y1_l);
+            self.dc_x1_l = sl;
+            self.dc_y1_l = yl;
+            left[i] = yl;
+
+            let sr = self.shape(right[i]);
+            let yr = flush_denormal(sr - self.dc_x1_r + r * self.dc_y1_r);
+            self.dc_x1_r = sr;
+            self.dc_y1_r = yr;
+            right[i] = yr;
+        }
+    }
+}
+
+/// Bass-safe M/S Stereo Widener: keeps lows below `bass_mono_hz` phase-coherent/mono
+/// while widening mids & highs via `width` (`0.0` = mono, `1.0` = unity, `2.0` = wide).
+#[derive(Clone, Copy)]
+pub struct StereoWidener {
+    width: f32,
+    bass_mono_hz: f64,
+    low_svf: TptSvfStereo,
+    high_svf: TptSvfStereo,
+}
+
+impl StereoWidener {
+    pub fn new(fs: f64) -> Self {
+        let mut w = Self {
+            width: 1.0,
+            bass_mono_hz: 120.0,
+            low_svf: TptSvfStereo::default(),
+            high_svf: TptSvfStereo::default(),
+        };
+        w.configure(fs, 1.0, 120.0);
+        w
+    }
+
+    pub fn configure(&mut self, fs: f64, width: f32, bass_mono_hz: f64) {
+        self.width = width.clamp(0.0, 2.0);
+        self.bass_mono_hz = bass_mono_hz.clamp(40.0, 400.0);
+        self.low_svf
+            .set_params(fs, SvfMode::Lowpass, self.bass_mono_hz, 0.7071, 0.0);
+        self.high_svf
+            .set_params(fs, SvfMode::Highpass, self.bass_mono_hz, 0.7071, 0.0);
+    }
+
+    pub fn reset(&mut self) {
+        self.low_svf.reset();
+        self.high_svf.reset();
+    }
+
+    pub fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let n = left.len().min(right.len());
+        let w = self.width;
+        for i in 0..n {
+            let xl = left[i];
+            let xr = right[i];
+            let (ll, lr) = self.low_svf.process_sample(xl, xr);
+            let (hl, hr) = self.high_svf.process_sample(xl, xr);
+
+            // Mono-sum low band for tight, phase-coherent bass
+            let low_mid = (ll + lr) * 0.5;
+            // M/S width on high band
+            let mid = (hl + hr) * 0.5;
+            let side = (hl - hr) * 0.5 * w;
+
+            left[i] = low_mid + mid + side;
+            right[i] = low_mid + mid - side;
+        }
+    }
+}

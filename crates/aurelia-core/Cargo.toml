@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+[package]
+name = "aurelia-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Zero-allocation, lock-free, #![no_std] real-time audio DSP core for AureliaDSP."
+
+[features]
+default = []
+std = [
+    "fearless_simd/std",
+    "rtconv-simd/std",
+]
+
+[dependencies]
+fearless_simd.workspace = true
+rtconv-simd.workspace = true
+libm.workspace = true
