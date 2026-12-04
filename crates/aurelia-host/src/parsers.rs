@@ -23,7 +23,9 @@ pub fn parse_graphic_eq(input: &str) -> Vec<EqNode> {
         }
     }
     let mut nodes: Vec<EqNode> = vals
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| EqNode {
             freq_hz: p[0].max(0.0),
             gain_db: p[1].clamp(-64.0, 64.0),

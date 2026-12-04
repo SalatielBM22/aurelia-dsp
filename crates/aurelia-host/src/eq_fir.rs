@@ -185,7 +185,7 @@ pub struct WlsSolution {
 }
 
 pub fn estimate_wls_resources(grid_points: usize, taps: usize) -> Option<WlsResourceEstimate> {
-    if taps < 3 || taps % 2 == 0 || grid_points == 0 {
+    if taps < 3 || taps.is_multiple_of(2) || grid_points == 0 {
         return None;
     }
     let half_cols = (taps - 1) / 2 + 1;
@@ -224,7 +224,7 @@ pub fn fit_wls_type1_qr(
     max_bytes_allowed: Option<f64>,
     max_flops_allowed: Option<f64>,
 ) -> Result<WlsSolution, WlsError> {
-    if taps < 3 || taps % 2 == 0 {
+    if taps < 3 || taps.is_multiple_of(2) {
         return Err(WlsError::InvalidInput("taps must be odd >= 3".to_owned()));
     }
     let rows = omega.len();
@@ -456,9 +456,7 @@ fn compute_f64_dht_spectrum(fs: f64, bands: &[EqBand], fft_len: usize) -> (Vec<f
 
     fft_radix2_f64(&mut re, &mut im, false);
     let mut phi_min = vec![0.0_f64; half_fft + 1];
-    for k in 1..half_fft {
-        phi_min[k] = im[k];
-    }
+    phi_min[1..half_fft].copy_from_slice(&im[1..half_fft]);
     (mags, phi_min)
 }
 
@@ -553,7 +551,7 @@ pub fn design_eq_arbitrary_phase_fir(
     let mut re = vec![0.0_f64; fft_len];
     let mut im = vec![0.0_f64; fft_len];
     re[0] = mags[0] * phi_blend[0].cos();
-    re[half_fft] = mags[half_fft] * (if (tau.round() as usize) % 2 == 0 { 1.0 } else { -1.0 });
+    re[half_fft] = mags[half_fft] * (if (tau.round() as usize).is_multiple_of(2) { 1.0 } else { -1.0 });
 
     for k in 1..half_fft {
         let f_hz = (k as f64) * fs / (fft_len as f64);
@@ -622,52 +620,42 @@ fn solve_linear_system(a: &mut [f64], b: &mut [f64], n: usize) -> Option<Vec<f64
     Some(x)
 }
 
+/// Minimum-phase `h` whose autocorrelation is `r[0..n]`, by Newton iteration on the
+/// Orchard-Willson equations. Returns `h` and its worst residual, or `None` when `r` has no real
+/// factor or `max_iters` was too few.
 pub fn spectral_factorize_minphase(r: &[f64], max_iters: usize) -> Option<(Vec<f64>, f64)> {
     let n = r.len();
-    if n == 0 || r[0] <= 0.0 {
+    if n == 0 || !r.iter().all(|v| v.is_finite()) || r[0] <= 0.0 {
         return None;
     }
 
-    let mut l_mat = vec![0.0_f64; n * n];
-    for i in 0..n {
-        for j in 0..=i {
-            let mut sum = r[i - j];
-            for k in 0..j {
-                sum -= l_mat[i * n + k] * l_mat[j * n + k];
-            }
-            if i == j {
-                if sum <= 0.0 {
-                    return None;
-                }
-                l_mat[i * n + j] = sum.sqrt();
-            } else {
-                l_mat[i * n + j] = sum / l_mat[j * n + j];
-            }
-        }
-    }
+    // Wilson (1969): from a minimum-phase start every Newton iterate stays minimum phase. A
+    // Cholesky row of the n x n Toeplitz matrix is not such a start for every `r`.
     let mut h = vec![0.0_f64; n];
-    for k in 0..n {
-        h[k] = l_mat[(n - 1) * n + (n - 1 - k)];
-    }
+    h[0] = r[0].sqrt();
 
     let mut jac = vec![0.0_f64; n * n];
     let mut res = vec![0.0_f64; n];
-    let mut max_err = f64::INFINITY;
+    let mut iter = 0;
 
-    for _iter in 0..max_iters.max(1) {
-        max_err = 0.0;
+    loop {
+        let mut max_err = 0.0_f64;
         for k in 0..n {
             let mut acc = 0.0;
             for j in 0..(n - k) {
                 acc += h[j] * h[j + k];
             }
             let e = r[k] - acc;
+            if !e.is_finite() {
+                return None;
+            }
             res[k] = e;
             max_err = max_err.max(e.abs());
         }
-        if max_err < 1e-13 * r[0] {
-            break;
+        if max_err < 1e-13 * r[0] || iter >= max_iters {
+            return (max_err < 1e-9 * r[0]).then_some((h, max_err));
         }
+        iter += 1;
         jac.fill(0.0);
         for k in 0..n {
             for m in 0..n {
@@ -686,11 +674,4 @@ pub fn spectral_factorize_minphase(r: &[f64], max_iters: usize) -> Option<(Vec<f
             h[m] += delta[m];
         }
     }
-
-    if h[0] < 0.0 {
-        for v in &mut h {
-            *v = -*v;
-        }
-    }
-    Some((h, max_err))
 }

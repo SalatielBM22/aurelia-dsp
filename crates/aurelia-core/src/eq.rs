@@ -133,8 +133,17 @@ impl Default for RbjBiquadStereo {
     }
 }
 
+/// A NaN survives `clamp`, so parameter sets carrying one are refused as a whole.
+fn all_finite(values: &[f64]) -> bool {
+    values.iter().all(|v| v.is_finite())
+}
+
 impl RbjBiquadStereo {
+    /// A call with a non-finite argument is ignored.
     pub fn set_params(&mut self, fs: f64, mode: EqMode, freq_hz: f64, q: f64, gain_db: f64) {
+        if mode != EqMode::Bypass && !all_finite(&[fs, freq_hz, q, gain_db]) {
+            return;
+        }
         self.mode = mode;
         if mode == EqMode::Bypass {
             self.b0 = 1.0;
@@ -339,7 +348,11 @@ impl Default for TptSvfStereo {
 }
 
 impl TptSvfStereo {
+    /// A call with a non-finite argument is ignored.
     pub fn set_params(&mut self, fs: f64, mode: EqMode, freq_hz: f64, q: f64, gain_db: f64) {
+        if mode != EqMode::Bypass && !all_finite(&[fs, freq_hz, q, gain_db]) {
+            return;
+        }
         self.mode = mode;
         if mode == EqMode::Bypass {
             self.m0 = 1.0;
@@ -515,9 +528,12 @@ impl ParametricEqBank {
     }
 
     pub fn configure_bands(&mut self, fs: f64, eq_bands: &[EqBand]) -> usize {
+        if !fs.is_finite() {
+            return self.active_bands;
+        }
         let mut idx = 0usize;
         for b in eq_bands {
-            if !b.enabled || b.mode == EqMode::Bypass {
+            if !b.enabled || b.mode == EqMode::Bypass || !all_finite(&[b.freq_hz, b.q, b.gain_db]) {
                 continue;
             }
             match b.mode {
@@ -634,8 +650,9 @@ impl ParametricEqBank {
 }
 
 /// Saturating Q1.31 Direct Form I biquad. Coefficients share one binary point, chosen so the
-/// largest fits in `i32` (the role of CMSIS-DSP `postShift`); the accumulator is `i128` because
-/// five full-scale products do not fit in `i64`.
+/// largest fits in `i32` (the role of CMSIS-DSP `postShift`). Outputs are fed back as Q1.63 (the
+/// CMSIS-DSP "32x64" form): feeding back rounded Q1.31 left zero-input limit cycles at -89 dBFS
+/// for 20 Hz sections. The accumulator is `i128`.
 #[derive(Clone, Copy, Default)]
 pub struct BiquadQ31 {
     b0: i32,
@@ -646,8 +663,8 @@ pub struct BiquadQ31 {
     frac_bits: u32,
     x1: i32,
     x2: i32,
-    y1: i32,
-    y2: i32,
+    y1: i64,
+    y2: i64,
 }
 
 impl BiquadQ31 {
@@ -679,18 +696,20 @@ impl BiquadQ31 {
 
     #[inline]
     pub fn process_sample(&mut self, x: i32) -> i32 {
-        let mul = |c: i32, v: i32| i128::from(i64::from(c) * i64::from(v));
-        let acc = mul(self.b0, x)
-            + mul(self.b1, self.x1)
-            + mul(self.b2, self.x2)
-            + mul(self.a1, self.y1)
-            + mul(self.a2, self.y2);
+        let forward = |c: i32, v: i32| i128::from(i64::from(c) * i64::from(v));
+        // c * y with y in Q1.63, as two 32 x 32 products.
+        let back = |c: i32, y: i64| {
+            (i128::from(i64::from(c) * (y >> 32)) << 32) + i128::from(i64::from(c) * (y & 0xffff_ffff))
+        };
+        let numerator = forward(self.b0, x) + forward(self.b1, self.x1) + forward(self.b2, self.x2);
+        let acc = (numerator << 32) + back(self.a1, self.y1) + back(self.a2, self.y2);
         let half = (1i128 << self.frac_bits) >> 1;
-        let y = ((acc + half) >> self.frac_bits).clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+        let y = ((acc + half) >> self.frac_bits)
+            .clamp(i128::from(i32::MIN) << 32, i128::from(i32::MAX) << 32) as i64;
         self.x2 = self.x1;
         self.x1 = x;
         self.y2 = self.y1;
         self.y1 = y;
-        y
+        ((y + (1 << 31)) >> 32) as i32
     }
 }

@@ -9,6 +9,10 @@
 use crate::simd::{db_to_lin, flush_denormal};
 
 pub const MAX_LOOKAHEAD: usize = 256;
+/// Below this the gain ramp is too short next to the 12-sample interpolator to hold the ceiling.
+const MIN_LOOKAHEAD: usize = 24;
+/// Samples the gain must stay down for one detector window to leave the delay line.
+const DETECTOR_SPAN: usize = 11;
 
 /// ITU-R BS.1770-5 Annex 2 interpolator, verbatim (4 phases x 12 taps).
 #[allow(clippy::excessive_precision)]
@@ -88,7 +92,7 @@ impl TruePeakDetector4x {
 
 #[derive(Clone, Copy)]
 struct StaticPeakHold {
-    buf: [f32; MAX_LOOKAHEAD],
+    buf: [f32; MAX_LOOKAHEAD + 1],
     head: usize,
     len: usize,
 }
@@ -96,14 +100,14 @@ struct StaticPeakHold {
 impl StaticPeakHold {
     fn new(len: usize) -> Self {
         Self {
-            buf: [0.0; MAX_LOOKAHEAD],
+            buf: [0.0; MAX_LOOKAHEAD + 1],
             head: 0,
-            len: len.clamp(1, MAX_LOOKAHEAD),
+            len: len.clamp(1, MAX_LOOKAHEAD + 1),
         }
     }
 
     fn reset(&mut self) {
-        self.buf = [0.0; MAX_LOOKAHEAD];
+        self.buf = [0.0; MAX_LOOKAHEAD + 1];
         self.head = 0;
     }
 
@@ -138,7 +142,10 @@ pub struct TruePeakLimiter {
     delay_pos: usize,
     peak_hold: StaticPeakHold,
     env_gain: f32,
-    attack_coef: f32,
+    ramp: [f32; MAX_LOOKAHEAD],
+    ramp_pos: usize,
+    ramp_len: usize,
+    ramp_sum: f64,
     gain_reduction_db: f32,
 }
 
@@ -150,18 +157,21 @@ impl TruePeakLimiter {
             ceiling_lin: db_to_lin(-1.0),
             release_ms: 50.0,
             release_coef: 0.999,
-            lookahead_samples: 120,
+            lookahead_samples: MIN_LOOKAHEAD,
             tp_l: TruePeakDetector4x::default(),
             tp_r: TruePeakDetector4x::default(),
             delay_l: [0.0; MAX_LOOKAHEAD],
             delay_r: [0.0; MAX_LOOKAHEAD],
             delay_pos: 0,
-            peak_hold: StaticPeakHold::new(120),
+            peak_hold: StaticPeakHold::new(MIN_LOOKAHEAD + 1),
             env_gain: 1.0,
-            attack_coef: 0.95,
+            ramp: [1.0; MAX_LOOKAHEAD],
+            ramp_pos: 0,
+            ramp_len: MIN_LOOKAHEAD - (DETECTOR_SPAN - 1),
+            ramp_sum: (MIN_LOOKAHEAD - (DETECTOR_SPAN - 1)) as f64,
             gain_reduction_db: 0.0,
         };
-        lim.configure(fs, -1.0, 50.0, 2.5);
+        lim.configure(lim.fs, -1.0, 50.0, 2.5);
         lim
     }
 
@@ -172,7 +182,11 @@ impl TruePeakLimiter {
         self.tp_r.set_polyphase(polyphase);
     }
 
+    /// A call with any non-finite argument is ignored: a NaN ceiling would switch limiting off.
     pub fn configure(&mut self, fs: f64, ceiling_db: f32, release_ms: f32, lookahead_ms: f32) {
+        if !(fs.is_finite() && [ceiling_db, release_ms, lookahead_ms].iter().all(|v| v.is_finite())) {
+            return;
+        }
         self.fs = fs.max(8_000.0);
         self.ceiling_db = ceiling_db.clamp(-24.0, 0.0);
         self.ceiling_lin = db_to_lin(self.ceiling_db - 0.06);
@@ -180,10 +194,10 @@ impl TruePeakLimiter {
         self.release_coef = libm::expf(-1000.0 / (self.release_ms * (self.fs as f32)));
 
         let la = (libm::roundf((lookahead_ms.clamp(0.5, 5.0) * (self.fs as f32)) / 1000.0) as usize)
-            .clamp(16, MAX_LOOKAHEAD);
+            .clamp(MIN_LOOKAHEAD, MAX_LOOKAHEAD);
         self.lookahead_samples = la;
-        self.attack_coef = libm::expf(-8.0 / (la as f32));
-        self.peak_hold = StaticPeakHold::new(la);
+        self.ramp_len = la - (DETECTOR_SPAN - 1);
+        self.peak_hold = StaticPeakHold::new(la + 1);
         self.reset();
     }
 
@@ -210,6 +224,9 @@ impl TruePeakLimiter {
         self.delay_pos = 0;
         self.peak_hold.reset();
         self.env_gain = 1.0;
+        self.ramp = [1.0; MAX_LOOKAHEAD];
+        self.ramp_pos = 0;
+        self.ramp_sum = self.ramp_len as f64;
         self.gain_reduction_db = 0.0;
     }
 
@@ -218,6 +235,7 @@ impl TruePeakLimiter {
         let n = left.len().min(right.len());
         let la = self.lookahead_samples;
         let ceil = self.ceiling_lin;
+        let mut gain = (self.ramp_sum / self.ramp_len as f64) as f32;
 
         for i in 0..n {
             let xl = flush_denormal(left[i] * post_gain);
@@ -234,6 +252,9 @@ impl TruePeakLimiter {
                 self.delay_pos = 0;
             }
 
+            // Gain smoothing as in Signalsmith's limiter: hold the requirement over the whole
+            // lookahead, follow it down at once and back up with the release, then average. The
+            // ramp finishes `DETECTOR_SPAN` samples before the peak leaves the delay line.
             let window_peak = self.peak_hold.push_and_max(tp);
             let required_gain = if window_peak > ceil {
                 ceil / window_peak
@@ -241,26 +262,26 @@ impl TruePeakLimiter {
                 1.0
             };
 
-            if required_gain < self.env_gain {
-                self.env_gain =
-                    required_gain + self.attack_coef * (self.env_gain - required_gain);
+            self.env_gain = if required_gain < self.env_gain {
+                required_gain
             } else {
-                self.env_gain =
-                    required_gain + self.release_coef * (self.env_gain - required_gain);
-            }
-
-            let delayed_peak = libm::fabsf(dl).max(libm::fabsf(dr));
-            let safe_gain = if delayed_peak * self.env_gain > ceil && delayed_peak > 1e-12 {
-                (ceil / delayed_peak).min(self.env_gain)
-            } else {
-                self.env_gain
+                required_gain + self.release_coef * (self.env_gain - required_gain)
             };
 
-            left[i] = flush_denormal(dl * safe_gain);
-            right[i] = flush_denormal(dr * safe_gain);
+            // Exact in f64: every term is an f32 gain, so the running sum does not drift.
+            self.ramp_sum += f64::from(self.env_gain) - f64::from(self.ramp[self.ramp_pos]);
+            self.ramp[self.ramp_pos] = self.env_gain;
+            self.ramp_pos += 1;
+            if self.ramp_pos >= self.ramp_len {
+                self.ramp_pos = 0;
+            }
+            gain = (self.ramp_sum / self.ramp_len as f64) as f32;
+
+            left[i] = flush_denormal(dl * gain);
+            right[i] = flush_denormal(dr * gain);
         }
 
-        self.gain_reduction_db = 20.0 * libm::log10f(self.env_gain.max(1e-6));
+        self.gain_reduction_db = 20.0 * libm::log10f(gain.max(1e-6));
     }
 
     pub fn measure_true_peak_db(signal: &[f32]) -> f32 {
