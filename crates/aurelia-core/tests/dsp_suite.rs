@@ -587,3 +587,21 @@ fn core_uses_flat_tpdf_when_no_shaper_matches_the_sample_rate() {
         .sqrt();
     assert!((rms - 0.5).abs() < 0.03, "96 kHz dither rms {rms:.3} LSB");
 }
+
+#[test]
+fn svf_first_order_allpass_matches_the_rbj_biquad() {
+    for freq in [50.0, 1000.0, 15_000.0] {
+        let mut biquad = aurelia_core::eq::RbjBiquadStereo::default();
+        let mut svf = aurelia_core::TptSvfStereo::default();
+        biquad.set_params(48_000.0, EqMode::Allpass1, freq, 0.707, 0.0);
+        svf.set_params(48_000.0, EqMode::Allpass1, freq, 0.707, 0.0);
+        for i in 0..4096 {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            let (a, b) = (biquad.process_sample(x, -x), svf.process_sample(x, -x));
+            assert!(
+                (a.0 - b.0).abs() < 1e-5 && (a.1 - b.1).abs() < 1e-5,
+                "{freq} Hz sample {i}: biquad {a:?} svf {b:?}"
+            );
+        }
+    }
+}
