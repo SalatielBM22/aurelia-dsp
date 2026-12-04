@@ -3,13 +3,6 @@
 
 //! `aurelia-core`: Zero-allocation, lock-free, `#![no_std]`, `#![forbid(unsafe_code)]`
 //! real-time audio DSP core for **AureliaDSP**.
-//!
-//! ## Core Real-Time Guarantees
-//! - `#![no_std]` and **no `alloc` crate**: zero heap allocations or deallocations anywhere.
-//! - `#![forbid(unsafe_code)]`: 100% safe Rust.
-//! - Zero mutexes, zero syscalls, zero blocking paths on the audio thread.
-//! - Dual numeric support: `f32` with `DENORMAL_GUARD = 2^-63` and saturating `i32` (Q1.31).
-//! - Best-of-breed open-source DSP primitives with full SPDX provenance (see `THIRD_PARTY.md`).
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -29,7 +22,8 @@ pub use convolver::{DEFAULT_HEAD_LEN, HybridNupcConvolver, HybridNupcMemoryReq, 
 pub use crossfeed::{Bs2bCrossfeed, Bs2bPreset};
 pub use dither::{DitherProfile, StereoDither};
 pub use eq::{
-    BiquadQ31, FilterOrder, MAX_EQ_BANDS, ParametricEqBank, ProQBand, SvfMode, TptSvfStereo,
+    BiquadQ31, EqBand, EqMode, FilterFamily, FilterOrder, MAX_EQ_BANDS, ParametricEqBank,
+    RbjBiquadStereo, SvfMode, TptSvfStereo,
 };
 pub use limiter::{MAX_LOOKAHEAD, TruePeakLimiter};
 pub use live::{BypassLiveNode, LiveDspNode};
@@ -39,7 +33,6 @@ pub use simd::{
     lin_to_db, q31_add, q31_mul, q31_to_f32,
 };
 
-/// Real-time effect enable flags and gain controls (Copy, suitable for atomic triple-buffer swap).
 #[derive(Clone, Copy, Debug)]
 pub struct CoreParams {
     pub analog_enabled: bool,
@@ -71,7 +64,6 @@ impl Default for CoreParams {
     }
 }
 
-/// Complete zero-allocation stereo AureliaDSP chain operating inside caller-owned buffers.
 pub struct AureliaCore<'a> {
     pub params: CoreParams,
     pub analog: AnalogSaturator,
@@ -84,7 +76,6 @@ pub struct AureliaCore<'a> {
 }
 
 impl<'a> AureliaCore<'a> {
-    /// Initializes `AureliaCore` using caller-supplied `reverb_workspace` (`>= fdn_workspace_len(fs)`).
     pub fn prepare(fs: f64, reverb_workspace: &'a mut [f32]) -> Option<Self> {
         let reverb = FdnReverb::prepare(fs, reverb_workspace)?;
         let dither_profile = if libm::fabs(fs - 44_100.0) < 0.5 {
@@ -114,8 +105,6 @@ impl<'a> AureliaCore<'a> {
         self.dither.reset();
     }
 
-    /// Processes planar stereo `f32` audio in-place with an optional `LiveDspNode` (e.g. Faust)
-    /// and optional stereo `HybridNupcConvolver` pair. Zero heap allocations, zero locks.
     pub fn process_f32_planar<F, L>(
         &mut self,
         left: &mut [f32],
@@ -180,7 +169,6 @@ impl<'a> AureliaCore<'a> {
         }
     }
 
-    /// Processes planar stereo Q1.31 `i32` audio in-place using caller-provided `f32` scratch slices.
     pub fn process_q31_planar<F, L>(
         &mut self,
         left_q31: &mut [i32],

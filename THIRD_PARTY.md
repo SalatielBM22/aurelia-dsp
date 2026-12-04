@@ -13,7 +13,9 @@ It incorporates algorithms, filter coefficients, and crate dependencies from the
 | **chowdsp_utils** (`https://github.com/Chowdhury-DSP/chowdsp_utils`) & Vadim Zavalishin (*The Art of VA Filter Design*) | Jatin Chowdhury / Chowdhury DSP; Vadim Zavalishin | `BSD-3-Clause` | `aurelia-core/src/eq.rs` (TPT / Zero-Delay-Feedback State Variable Filter topology) |
 | **bs2b** (`https://bs2b.sourceforge.net/`) | 2005–2009 Boris Mikhaylov | `MIT` | `aurelia-core/src/crossfeed.rs` (Bauer stereophonic-to-binaural crossfeed filter design) |
 | **Airwindows** (`https://github.com/airwindows/airwindows`) | Chris Johnson (Airwindows) | `MIT` | `aurelia-core/src/analog.rs` (asymmetric soft saturation & psychoacoustic bass shaping concepts) |
-| **KFR** (`https://github.com/kfrlib/kfr`) | 2016–2026 Dan Casarin | `GPL-2.0-or-later` | `aurelia-host/src/proq_fir.rs` (Kaiser Bessel $I_0$ & 4-term Blackman-Harris FIR windows), `aurelia-core/src/eq.rs` (cascaded Butterworth SOS pole placement up to 12th order) |
+| **KFR** (`https://github.com/kfrlib/kfr`) | 2016–2026 Dan Casarin | `GPL-2.0-or-later` | `aurelia-host/src/eq_fir.rs` (Kaiser Bessel $I_0$ foundation), `aurelia-core/src/eq.rs` (cascaded Butterworth SOS pole placement up to 12th order) |
+| **sm-fir-compiler** (`SalatielBM22/sm-fir-compiler`) | 2026 Salatiel Mangabeira Barbosa (SM Acoustics) | `GPL-3.0-or-later` | `aurelia-host/src/eq_fir.rs` (Type-I WLS Householder QR solver, Arbitrary Phase policy, Orchard-Willson / Cholesky spectral factorization reference) |
+| **RBJ Audio EQ Cookbook** | Robert Bristow-Johnson | Public Domain | `aurelia-core/src/eq.rs` (complete RBJ biquad cookbook: LP/HP/BP/Notch/Allpass/Peak/LowShelf/HighShelf/TiltShelf) |
 | **faust-rs** (`https://github.com/grame-cncm/faust-rs`) | GRAME-CNCM & contributors | `LGPL-2.1-or-later` | `aurelia-host/src/faust_node.rs` (real-time live Faust compiler/VM via `Cranelift` JIT and `Interp` bytecode backends) |
 | **fearless_simd** (`https://github.com/linebender/fearless_simd`) | Linebender contributors | `Apache-2.0 OR MIT` | `aurelia-core/src/simd.rs` (safe portable SIMD dispatch) |
 
