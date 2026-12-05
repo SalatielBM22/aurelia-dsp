@@ -1,6 +1,28 @@
 # AureliaDSP
 
-**AureliaDSP** is a modern, open-source (`AGPL-3.0-or-later`), real-time audio DSP engine written in **100% Safe Rust** (`#![forbid(unsafe_code)]`), designed as a ground-up successor to JamesDSP.
+**AureliaDSP** is an open-source (`AGPL-3.0-or-later`) real-time stereo audio DSP engine written in safe Rust (`#![forbid(unsafe_code)]` in all three crates), designed as a ground-up successor to JamesDSP.
+
+**Status:** engine, control-plane library and a verification CLI. There is no Android app, audio I/O layer or user interface yet.
+
+## Signal Chain
+
+The order is fixed. Each stage is switched by a flag in `CoreParams`; only the limiter is on by default.
+
+```text
+input  (NaN/Inf replaced by 0)
+  1  analog saturator
+  2  parametric EQ             up to 64 second-order sections
+  3  convolver                 caller supplies one per channel
+  4  live node                 Faust program or any `LiveDspNode`
+  5  binaural crossfeed
+  6  stereo widener
+  7  FDN reverb
+  8  post gain + true-peak limiter
+  9  dither
+output
+```
+
+`AureliaCore::process_f32_planar` and `process_q31_planar` accept any block length.
 
 ## Architecture & Real-Time Guarantees
 
@@ -23,17 +45,35 @@ Every source file carries explicit SPDX headers and full license attributions ar
 - **TPDF + Psychoacoustic Noise-Shaped Dither** (`aurelia-core/src/dither.rs`, coefficients from `CamillaDSP`).
 - **Binaural Crossfeed (`bs2b`)**, **Analog Saturation & Stereo Widener (`Airwindows`)**, and **Live Faust DSP (`grame-cncm/faust-rs`)**.
 
-## Building & Running Benchmarks
+## Building
+
+Needs current stable Rust (edition 2024). Git dependencies (`zldsp-fft`, `rtconv-simd`, `faust-rs`) are pinned to exact revisions.
 
 ```bash
-# Verify #![no_std] + zero-alloc core
-cargo check -p aurelia-core --no-default-features
-
-# Run verification suite & real-time benchmark
-cargo run --release -p aurelia-cli
+cargo check -p aurelia-core --no-default-features          # the #![no_std], allocation-free core
+cargo run --release -p aurelia-cli                         # end-to-end demo and timing
+cargo run --release -p aurelia-host --example block_sizing # cost per stage and per block size
 ```
 
-> Git dependencies (`zldsp-fft`, `rtconv-simd`, `faust-rs`) are pinned to exact revisions.
+## Block Size
+
+Measured with `block_sizing` on one ARM64 Android phone (2.5 GHz performance core and 2.0 GHz efficiency core, pinned with `taskset`, other processes running), 48 kHz, every native stage enabled, 10-band EQ, no Faust node, 8 s per row. Each cell is *mean load of one core / 99.9th-percentile block as a share of its deadline*.
+
+| Frames | ms | Fast core, IR 4096 | Fast core, IR 65536 | Slow core, IR 4096 | Slow core, IR 65536 |
+| ---: | ---: | :--- | :--- | :--- | :--- |
+| 32 | 0.67 | 4.8 % / 11 % | 5.7 % / 22 % | 20 % / 52 % | 25 % / **106 %** |
+| 64 | 1.33 | 4.7 % / 8 % | 5.7 % / 14 % | 19 % / 36 % | 24 % / 66 % |
+| 128 | 2.67 | 4.7 % / 6 % | 5.6 % / 10 % | 19 % / 34 % | 28 % / 86 % |
+| 192 | 4.00 | 4.7 % / 6 % | 5.5 % / 9 % | 19 % / 28 % | 29 % / 65 % |
+| 256 | 5.33 | 4.7 % / 6 % | 5.7 % / 9 % | 19 % / 28 % | 24 % / 36 % |
+| 512 | 10.67 | 4.7 % / 5 % | 5.5 % / 8 % | 19 % / 25 % | 24 % / 35 % |
+| 1024 | 21.33 | 4.7 % / 5 % | 5.5 % / 7 % | 19 % / 23 % | 24 % / 30 % |
+
+- The mean hardly depends on the block size. The peaks do, because the convolver's large partitions fall into single blocks.
+- With long impulse responses use 256 frames or more. 32 frames missed the deadline on the slow core.
+- The worst single block can be far above the 99.9th percentile on a busy phone (one 256-frame run on the fast core had a block at 115 %).
+- Mean load at 192 frames, fast / slow core: convolver 4096 taps 1.8 / 11 %, 65536 taps 2.6 / 16 %, limiter 1.4 / 2.7 %, 10-band EQ 0.7 / 1.4 %, saturator 0.3 / 1.1 %, reverb 0.2 / 1.1 %, widener 0.2 / 0.6 %, dither 0.2 / 0.8 %, crossfeed 0.1 / 0.2 %.
+- Memory: convolver workspace 134 KiB per channel for 4096 taps and 1.2 MiB for 65536, reverb 60 KiB, core state 10 KiB.
 
 ## Verification
 
@@ -59,6 +99,7 @@ Measured limits:
 - Limiter gain modulation leaves spurious tones up to −62 dBFS with a +6 dBFS tone near 20 kHz.
 - Low-frequency Q31 accuracy is set by its 32-bit coefficients (85 dB SNR for a 30 Hz, Q 2 low-pass).
 - There is no loudness meter, so BS.1770 loudness and gating tests do not apply. Nothing was measured on Cortex-M hardware.
+- There is no compressor, expander or gate yet, and the stage order cannot be changed.
 
 ## License
 
