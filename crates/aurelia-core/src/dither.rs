@@ -4,10 +4,15 @@
 
 //! Zero-allocation TPDF Dither and Psychoacoustic Noise Shaping (`#![no_std]`, `#![forbid(unsafe_code)]`).
 //!
-//! Noise-shaping filter coefficients extracted from CamillaDSP (`src/filters/dither.rs`):
-//! - Lipshitz, Vanderkooy & Wannamaker (1991)
-//! - Wannamaker F-weighted (1992)
-//! - Sebastian Gesemann (44.1 kHz & 48 kHz)
+//! Noise-shaping filter coefficients as in CamillaDSP (`src/filters/dither.rs`):
+//! - Lipshitz, Vanderkooy & Wannamaker (1991), FIR
+//! - Wannamaker F-weighted (1992), FIR
+//! - Sebastian Gesemann (44.1 kHz & 48 kHz), **IIR**: 4 feed-forward + 4 feedback taps,
+//!   the topology of SoX `dither.c` / `dither.h` (`flow_iir_4`)
+//!
+//! The quantizer runs in `f64`: at 24 bits an `f32` sum cannot hold the dither without bias.
+
+use crate::simd::flush_denormal;
 
 /// Supported psychoacoustic noise-shaping profiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,14 +29,14 @@ pub enum DitherProfile {
     Gesemann48,
 }
 
-const LIPSHITZ_441: [f32; 5] = [2.033, -2.165, 1.959, -1.590, 0.6149];
-const FWEIGHTED_441: [f32; 9] = [
+const LIPSHITZ_441: [f64; 5] = [2.033, -2.165, 1.959, -1.590, 0.6149];
+const FWEIGHTED_441: [f64; 9] = [
     2.412, -3.370, 3.937, -4.174, 3.353, -2.205, 1.281, -0.569, 0.0847,
 ];
-const GESEMANN_441: [f32; 8] = [
+const GESEMANN_441: [f64; 8] = [
     2.2061, -0.4706, -0.2534, -0.6214, 1.0587, 0.0676, -0.6054, -0.2738,
 ];
-const GESEMANN_48: [f32; 8] = [
+const GESEMANN_48: [f64; 8] = [
     2.2374, -0.7339, -0.1251, -0.6033, 0.903, 0.0116, -0.5853, -0.2571,
 ];
 
@@ -69,8 +74,8 @@ impl Xorshift64 {
 
     /// Returns TPDF noise in `[-1.0, 1.0)` (sum of two independent uniform samples).
     #[inline]
-    fn next_tpdf(&mut self) -> f32 {
-        self.next_unit() + self.next_unit()
+    fn next_tpdf(&mut self) -> f64 {
+        f64::from(self.next_unit()) + f64::from(self.next_unit())
     }
 }
 
@@ -78,12 +83,13 @@ impl Xorshift64 {
 #[derive(Clone, Copy)]
 pub struct StereoDither {
     profile: DitherProfile,
-    scale_fact: f32,
-    inv_scale: f32,
+    scale_fact: f64,
     rng_l: Xorshift64,
     rng_r: Xorshift64,
-    err_l: [f32; MAX_SHAPER_TAPS],
-    err_r: [f32; MAX_SHAPER_TAPS],
+    err_l: [f64; MAX_SHAPER_TAPS],
+    err_r: [f64; MAX_SHAPER_TAPS],
+    fb_l: [f64; MAX_SHAPER_TAPS],
+    fb_r: [f64; MAX_SHAPER_TAPS],
     pos: usize,
 }
 
@@ -91,15 +97,16 @@ impl StereoDither {
     /// Creates a new ditherer targeting `bits` resolution (e.g. `16` or `24`).
     pub fn new(bits: u32, profile: DitherProfile) -> Self {
         let bits = bits.clamp(8, 24);
-        let scale_fact = (1u64 << (bits - 1)) as f32;
+        let scale_fact = (1u64 << (bits - 1)) as f64;
         Self {
             profile,
             scale_fact,
-            inv_scale: 1.0 / scale_fact,
             rng_l: Xorshift64::new(0xA5A5_1234_5678_9ABC),
             rng_r: Xorshift64::new(0x5A5A_CBA9_8765_4321),
             err_l: [0.0; MAX_SHAPER_TAPS],
             err_r: [0.0; MAX_SHAPER_TAPS],
+            fb_l: [0.0; MAX_SHAPER_TAPS],
+            fb_r: [0.0; MAX_SHAPER_TAPS],
             pos: 0,
         }
     }
@@ -107,56 +114,60 @@ impl StereoDither {
     pub fn reset(&mut self) {
         self.err_l = [0.0; MAX_SHAPER_TAPS];
         self.err_r = [0.0; MAX_SHAPER_TAPS];
+        self.fb_l = [0.0; MAX_SHAPER_TAPS];
+        self.fb_r = [0.0; MAX_SHAPER_TAPS];
         self.pos = 0;
     }
 
+    /// `(feed-forward taps on past errors, feedback taps on past filter outputs)`.
     #[inline]
-    fn coeffs(&self) -> &'static [f32] {
+    fn coeffs(&self) -> (&'static [f64], &'static [f64]) {
         match self.profile {
-            DitherProfile::FlatTpdf => &[],
-            DitherProfile::Lipshitz441 => &LIPSHITZ_441,
-            DitherProfile::FWeighted441 => &FWEIGHTED_441,
-            DitherProfile::Gesemann441 => &GESEMANN_441,
-            DitherProfile::Gesemann48 => &GESEMANN_48,
+            DitherProfile::FlatTpdf => (&[], &[]),
+            DitherProfile::Lipshitz441 => (&LIPSHITZ_441, &[]),
+            DitherProfile::FWeighted441 => (&FWEIGHTED_441, &[]),
+            DitherProfile::Gesemann441 => GESEMANN_441.split_at(4),
+            DitherProfile::Gesemann48 => GESEMANN_48.split_at(4),
         }
     }
 
     /// Applies noise-shaped TPDF dithering and quantization to stereo `f32` buffers in-place.
     pub fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32]) {
         let n = left.len().min(right.len());
-        let coeffs = self.coeffs();
-        let taps = coeffs.len();
+        let (ff, fb) = self.coeffs();
         let sc = self.scale_fact;
-        let inv = self.inv_scale;
 
         for i in 0..n {
-            let mut sl = left[i] * sc;
-            let mut sr = right[i] * sc;
+            let mut sl = f64::from(flush_denormal(left[i])) * sc;
+            let mut sr = f64::from(flush_denormal(right[i])) * sc;
 
-            if taps > 0 {
-                let mut fb_l = 0.0f32;
-                let mut fb_r = 0.0f32;
+            let (mut out_l, mut out_r) = (0.0f64, 0.0f64);
+            for (taps, hist_l, hist_r, sign) in [
+                (ff, &self.err_l, &self.err_r, 1.0),
+                (fb, &self.fb_l, &self.fb_r, -1.0),
+            ] {
                 let mut idx = self.pos;
-                for &c in coeffs {
+                for &c in taps {
                     idx = if idx == 0 { MAX_SHAPER_TAPS - 1 } else { idx - 1 };
-                    fb_l += c * self.err_l[idx];
-                    fb_r += c * self.err_r[idx];
+                    out_l += sign * c * hist_l[idx];
+                    out_r += sign * c * hist_r[idx];
                 }
-                sl -= fb_l;
-                sr -= fb_r;
             }
+            sl -= out_l;
+            sr -= out_r;
 
-            let ql = libm::roundf(sl + self.rng_l.next_tpdf());
-            let qr = libm::roundf(sr + self.rng_r.next_tpdf());
+            let ql = libm::round(sl + self.rng_l.next_tpdf());
+            let qr = libm::round(sr + self.rng_r.next_tpdf());
 
-            if taps > 0 {
-                self.err_l[self.pos] = ql - sl;
-                self.err_r[self.pos] = qr - sr;
-                self.pos = (self.pos + 1) % MAX_SHAPER_TAPS;
-            }
+            self.err_l[self.pos] = ql - sl;
+            self.err_r[self.pos] = qr - sr;
+            self.fb_l[self.pos] = out_l;
+            self.fb_r[self.pos] = out_r;
+            self.pos = (self.pos + 1) % MAX_SHAPER_TAPS;
 
-            left[i] = (ql * inv).clamp(-1.0, 1.0);
-            right[i] = (qr * inv).clamp(-1.0, 1.0);
+            // Two's-complement range: the positive rail is one code short of full scale.
+            left[i] = (ql.clamp(-sc, sc - 1.0) / sc) as f32;
+            right[i] = (qr.clamp(-sc, sc - 1.0) / sc) as f32;
         }
     }
 }

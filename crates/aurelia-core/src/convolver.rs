@@ -9,6 +9,7 @@
 //!
 //! Algorithmic latency is strictly `0` samples; zero heap allocations occur in `prepare` or `process`.
 
+use crate::simd::flush_denormal;
 use rtconv_simd::{
     ConvError, DirectConfig, DirectConvolver, FftBackend, NonUniformConfig, NonUniformConvolver,
     NonUniformPlan, NonUniformStageConfig, SimdBackend,
@@ -201,16 +202,24 @@ impl<'a, F: FftBackend> HybridNupcConvolver<'a, F> {
                 actual: output.len(),
             });
         }
-        self.head.process_block(input, output)?;
-        if let Some(tail) = &mut self.tail {
-            for (&x, y) in input.iter().zip(output.iter_mut()) {
-                let delayed = self.head_delay[self.delay_pos];
-                self.head_delay[self.delay_pos] = x;
-                self.delay_pos += 1;
-                if self.delay_pos == self.head_len {
-                    self.delay_pos = 0;
+        // One NaN would circulate in the partitioned spectra for the whole length of the IR.
+        let mut scratch = [0.0f32; 64];
+        for (src, dst) in input.chunks(64).zip(output.chunks_mut(64)) {
+            let clean = &mut scratch[..src.len()];
+            for (c, &x) in clean.iter_mut().zip(src) {
+                *c = flush_denormal(x);
+            }
+            self.head.process_block(clean, dst)?;
+            if let Some(tail) = &mut self.tail {
+                for (&x, y) in clean.iter().zip(dst.iter_mut()) {
+                    let delayed = self.head_delay[self.delay_pos];
+                    self.head_delay[self.delay_pos] = x;
+                    self.delay_pos += 1;
+                    if self.delay_pos == self.head_len {
+                        self.delay_pos = 0;
+                    }
+                    *y += tail.process_sample(delayed)?;
                 }
-                *y += tail.process_sample(delayed)?;
             }
         }
         Ok(())

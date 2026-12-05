@@ -42,8 +42,11 @@ impl AnalogSaturator {
             as f32;
     }
 
-    /// Sets drive (`0..=12 dB`) and even-harmonic warmth (`0.0..=1.0`).
+    /// Sets drive (`0..=12 dB`) and even-harmonic warmth (`0.0..=1.0`). NaN or infinity is ignored.
     pub fn set_params(&mut self, drive_db: f32, warmth: f32) {
+        if !(drive_db.is_finite() && warmth.is_finite()) {
+            return;
+        }
         self.drive = db_to_lin(drive_db.clamp(0.0, 12.0));
         self.inv_drive = 1.0 / self.drive;
         self.warmth = warmth.clamp(0.0, 1.0);
@@ -90,8 +93,9 @@ impl AnalogSaturator {
 pub struct StereoWidener {
     width: f32,
     bass_mono_hz: f64,
-    low_svf: TptSvfStereo,
-    high_svf: TptSvfStereo,
+    // Two cascaded Butterworth sections per branch = Linkwitz-Riley 4: low + high is flat.
+    low_svf: [TptSvfStereo; 2],
+    high_svf: [TptSvfStereo; 2],
 }
 
 impl StereoWidener {
@@ -99,35 +103,40 @@ impl StereoWidener {
         let mut w = Self {
             width: 1.0,
             bass_mono_hz: 120.0,
-            low_svf: TptSvfStereo::default(),
-            high_svf: TptSvfStereo::default(),
+            low_svf: [TptSvfStereo::default(); 2],
+            high_svf: [TptSvfStereo::default(); 2],
         };
         w.configure(fs, 1.0, 120.0);
         w
     }
 
+    /// A call with a non-finite argument is ignored.
     pub fn configure(&mut self, fs: f64, width: f32, bass_mono_hz: f64) {
+        if !(fs.is_finite() && width.is_finite() && bass_mono_hz.is_finite()) {
+            return;
+        }
         self.width = width.clamp(0.0, 2.0);
         self.bass_mono_hz = bass_mono_hz.clamp(40.0, 400.0);
-        self.low_svf.set_params(
-            fs,
-            SvfMode::Lowpass,
-            self.bass_mono_hz,
-            core::f64::consts::FRAC_1_SQRT_2,
-            0.0,
-        );
-        self.high_svf.set_params(
-            fs,
-            SvfMode::Highpass,
-            self.bass_mono_hz,
-            core::f64::consts::FRAC_1_SQRT_2,
-            0.0,
-        );
+        for (svf, mode) in self
+            .low_svf
+            .iter_mut()
+            .map(|s| (s, SvfMode::Lowpass))
+            .chain(self.high_svf.iter_mut().map(|s| (s, SvfMode::Highpass)))
+        {
+            svf.set_params(
+                fs,
+                mode,
+                self.bass_mono_hz,
+                core::f64::consts::FRAC_1_SQRT_2,
+                0.0,
+            );
+        }
     }
 
     pub fn reset(&mut self) {
-        self.low_svf.reset();
-        self.high_svf.reset();
+        for svf in self.low_svf.iter_mut().chain(&mut self.high_svf) {
+            svf.reset();
+        }
     }
 
     pub fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32]) {
@@ -136,8 +145,14 @@ impl StereoWidener {
         for i in 0..n {
             let xl = left[i];
             let xr = right[i];
-            let (ll, lr) = self.low_svf.process_sample(xl, xr);
-            let (hl, hr) = self.high_svf.process_sample(xl, xr);
+            let (mut ll, mut lr) = (xl, xr);
+            for svf in &mut self.low_svf {
+                (ll, lr) = svf.process_sample(ll, lr);
+            }
+            let (mut hl, mut hr) = (xl, xr);
+            for svf in &mut self.high_svf {
+                (hl, hr) = svf.process_sample(hl, hr);
+            }
 
             // Mono-sum low band for tight, phase-coherent bass
             let low_mid = (ll + lr) * 0.5;
