@@ -106,6 +106,7 @@ fn commands_have_exactly_the_effect_of_the_direct_calls() {
     core.params = all_on();
     core.eq.configure_bands(FS, &bands);
     core.analog.set_params(5.0, 0.7);
+    core.bass.set_params(90.0, 0.0, 6.0, 0.5);
     core.crossfeed.configure(FS, Bs2bPreset::Cmoy);
     core.widener.configure(FS, 1.6, 180.0);
     core.reverb.set_params(0.9, 3_000.0, 0.3);

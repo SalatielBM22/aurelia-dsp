@@ -97,19 +97,19 @@ Measured with `block_sizing` on one ARM64 Android phone (2.5 GHz performance cor
 
 | Frames | ms | Fast core, IR 4096 | Fast core, IR 65536 | Slow core, IR 4096 | Slow core, IR 65536 |
 | ---: | ---: | :--- | :--- | :--- | :--- |
-| 32 | 0.67 | 5.7 % / 12 % | 6.5 % / 20 % | 24 % / 60 % | 29 % / 92 % |
-| 64 | 1.33 | 5.6 % / 9 % | 6.5 % / 14 % | 24 % / 61 % | 28 % / 61 % |
-| 128 | 2.67 | 5.6 % / 7 % | 6.5 % / 11 % | 23 % / 32 % | 28 % / 48 % |
-| 192 | 4.00 | 5.6 % / 7 % | 6.4 % / 10 % | 23 % / 31 % | 28 % / 48 % |
-| 256 | 5.33 | 5.6 % / 7 % | 6.4 % / 9 % | 22 % / 28 % | 28 % / 39 % |
-| 512 | 10.67 | 5.5 % / 6 % | 6.4 % / 8 % | 22 % / 28 % | 27 % / 36 % |
-| 1024 | 21.33 | 5.5 % / 6 % | 6.5 % / 7 % | 22 % / 26 % | 27 % / 33 % |
+| 32 | 0.67 | 8.0 % / 20 % | 8.6 % / 20 % | 27 % / 121 % | 32 % / 107 % |
+| 64 | 1.33 | 7.7 % / 12 % | 8.6 % / 15 % | 28 % / 78 % | 31 % / 80 % |
+| 128 | 2.67 | 7.6 % / 10 % | 8.5 % / 12 % | 27 % / 56 % | 34 % / 83 % |
+| 192 | 4.00 | 7.5 % / 9 % | 8.5 % / 11 % | 26 % / 78 % | 32 % / 74 % |
+| 256 | 5.33 | 7.5 % / 9 % | 8.4 % / 11 % | 27 % / 46 % | 32 % / 83 % |
+| 512 | 10.67 | 7.5 % / 8 % | 8.4 % / 10 % | 26 % / 37 % | 34 % / 54 % |
+| 1024 | 21.33 | 7.5 % / 8 % | 8.4 % / 10 % | 26 % / 32 % | 32 % / 44 % |
 
 - The mean hardly depends on the block size. The peaks do.
-- Use 256 frames. At 32 frames the slow core comes close to its deadline.
+- Use 256 frames or more. At 32 frames the slow core misses its deadline in the 99.9th percentile.
 - Peaks differ widely between runs, and single blocks of many deadlines have appeared even on the fast core. Other processes are the likely cause (not verified); an app needs buffering that absorbs it.
-- Mean load at 192 frames, fast / slow core: convolver 4096 taps 2.1 / 11 %, 65536 taps 2.9 / 16 %, saturator 1.3 / 4.6 %, 10-band EQ 1.0 / 1.9 %, limiter 0.7 / 1.8 %, compressor 0.5 / 1.1 %, reverb 0.5 / 2.0 %, widener 0.4 / 1.1 %, dither 0.4 / 1.3 %, crossfeed 0.3 / 0.6 %, leveler 0.2 / 0.5 %.
-- Memory: convolver workspace 142 KiB per channel for 4096 taps and 1.25 MiB for 65536, reverb 60 KiB, core state 24 KiB.
+- Mean load at 192 frames, fast / slow core: convolver 4096 taps 2.1 / 11 %, 65536 taps 3.0 / 15 %, virtual bass 2.2 / 5.0 %, saturator 1.2 / 4.2 %, 10-band EQ 1.0 / 1.8 %, limiter 0.7 / 1.7 %, reverb 0.5 / 1.9 %, compressor 0.4 / 1.0 %, widener 0.4 / 1.0 %, dither 0.4 / 1.2 %, crossfeed 0.3 / 0.6 %, leveler 0.2 / 0.5 %.
+- Memory: convolver workspace 142 KiB per channel for 4096 taps and 1.25 MiB for 65536, reverb 60 KiB, core state 28 KiB.
 
 ## Verification
 
