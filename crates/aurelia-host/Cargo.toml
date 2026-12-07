@@ -7,7 +7,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Lock-free host control plane, AureliaEq FIR synthesis (WLS QR, f64 DHT, Arbitrary Phase, Spectral Factorization), zldsp-fft backend, and faust-rs live DSP."
+description = "Lock-free host control plane, AureliaEq FIR synthesis (WLS QR, f64 DHT, Arbitrary Phase, Spectral Factorization), rtfft backend, and faust-rs live DSP."
 
 [features]
 default = ["faust"]
@@ -15,8 +15,7 @@ faust = ["dep:faust"]
 
 [dependencies]
 aurelia-core = { path = "../aurelia-core", features = ["std"] }
-fearless_simd = { workspace = true, features = ["std"] }
-zldsp-fft = { workspace = true, features = ["std"] }
+rtfft = { workspace = true, features = ["std"] }
 rtconv-simd = { workspace = true, features = ["std"] }
 libm.workspace = true
-faust = { git = "https://github.com/grame-cncm/faust-rs", package = "faust", optional = true }
+faust = { git = "https://github.com/grame-cncm/faust-rs", rev = "c977260d189ec6bea6c7383cae4a21ad709259b7", package = "faust", optional = true }

@@ -1,10 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Off-thread GraphicEQ / AutoEq parser and minimum-phase FIR generator powered by `zldsp-fft`.
+//! Off-thread GraphicEQ / AutoEq parser and minimum-phase FIR generator powered by `rtfft`.
 
-use aurelia_core::simd::{detect_level, scale_in_place};
-use zldsp_fft::Rfft;
+use rtfft::{Backend, FftSize, RtFftPlan};
 
 #[derive(Clone, Copy, Debug)]
 pub struct EqNode {
@@ -23,7 +22,9 @@ pub fn parse_graphic_eq(input: &str) -> Vec<EqNode> {
         }
     }
     let mut nodes: Vec<EqNode> = vals
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| EqNode {
             freq_hz: p[0].max(0.0),
             gain_db: p[1].clamp(-64.0, 64.0),
@@ -45,11 +46,10 @@ pub fn parse_graphic_eq(input: &str) -> Vec<EqNode> {
 
 pub fn design_minimum_phase_fir(fs: f32, ir_len: usize, nodes: &[EqNode]) -> Vec<f32> {
     let fft_len = (ir_len * 2).next_power_of_two().clamp(128, 16384);
-    let order = fft_len.trailing_zeros() as usize;
-    let bins = fft_len / 2 + 1;
-    let level = detect_level();
-    let mut rfft = Rfft::<f32>::with_level(order, level);
-    let inv_scale = 2.0 / (fft_len as f32);
+    let size = FftSize::from_len(fft_len).expect("clamped to a supported power of two");
+    let plan = RtFftPlan::with_backend(size, Backend::auto_tuned());
+    let bins = plan.bins();
+    let mut scratch = vec![0.0f32; plan.scratch_len()];
 
     let threshold = libm::powf(10.0, -5.0);
     let log_thresh = libm::logf(threshold);
@@ -68,8 +68,8 @@ pub fn design_minimum_phase_fir(fs: f32, ir_len: usize, nodes: &[EqNode]) -> Vec
     }
 
     let mut cepstrum = vec![0.0f32; fft_len];
-    rfft.backward_soa(&re, &im, &mut cepstrum);
-    scale_in_place(level, &mut cepstrum, inv_scale);
+    plan.inverse(&re, &im, &mut cepstrum, &mut scratch)
+        .expect("buffers sized from the plan");
 
     let half = fft_len / 2;
     for v in &mut cepstrum[1..half] {
@@ -79,7 +79,8 @@ pub fn design_minimum_phase_fir(fs: f32, ir_len: usize, nodes: &[EqNode]) -> Vec
         *v = 0.0;
     }
 
-    rfft.forward_soa(&cepstrum, &mut re, &mut im);
+    plan.forward(&cepstrum, &mut re, &mut im, &mut scratch)
+        .expect("buffers sized from the plan");
     for k in 0..bins {
         let er = libm::expf(re[k]);
         let (s, c) = libm::sincosf(im[k]);
@@ -90,8 +91,8 @@ pub fn design_minimum_phase_fir(fs: f32, ir_len: usize, nodes: &[EqNode]) -> Vec
     im[bins - 1] = 0.0;
 
     let mut ir = vec![0.0f32; fft_len];
-    rfft.backward_soa(&re, &im, &mut ir);
-    scale_in_place(level, &mut ir, inv_scale);
+    plan.inverse(&re, &im, &mut ir, &mut scratch)
+        .expect("buffers sized from the plan");
     ir.truncate(ir_len.min(half));
     ir
 }

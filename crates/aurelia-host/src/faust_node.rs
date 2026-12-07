@@ -14,6 +14,8 @@ pub use faust::{Backend as FaustBackend, CompileOptions, Dsp as FaustDsp, Error 
 /// Stereo real-time Faust processor plugging directly into `aurelia_core::LiveDspNode`.
 pub struct FaustLiveNode {
     dsp: FaustDsp,
+    /// Second instance of a mono program, which runs the right channel.
+    right: Option<FaustDsp>,
     in_l: Vec<f32>,
     in_r: Vec<f32>,
     out_l: Vec<f32>,
@@ -34,10 +36,17 @@ impl FaustLiveNode {
             ..Default::default()
         };
         let factory = FaustFactory::from_source(name, source, &options)?;
-        let dsp = factory.create_dsp_instance(sample_rate.round() as i32)?;
+        let rate = sample_rate.round() as i32;
+        let dsp = factory.create_dsp_instance(rate)?;
+        let right = if (dsp.get_num_inputs(), dsp.get_num_outputs()) == (1, 1) {
+            Some(factory.create_dsp_instance(rate)?)
+        } else {
+            None
+        };
         let cap = max_block.max(64);
         Ok(Self {
             dsp,
+            right,
             in_l: vec![0.0; cap],
             in_r: vec![0.0; cap],
             out_l: vec![0.0; cap],
@@ -47,6 +56,9 @@ impl FaustLiveNode {
     }
 
     pub fn set_param(&mut self, name: &str, value: f64) -> Result<(), FaustError> {
+        if let Some(right) = &mut self.right {
+            right.set_param_value(name, value)?;
+        }
         self.dsp.set_param_value(name, value)
     }
 
@@ -69,11 +81,15 @@ impl FaustLiveNode {
 
 impl LiveDspNode for FaustLiveNode {
     fn set_sample_rate(&mut self, fs: f64) {
-        self.dsp.init(fs.round() as i32);
+        for dsp in core::iter::once(&mut self.dsp).chain(&mut self.right) {
+            dsp.init(fs.round() as i32);
+        }
     }
 
     fn reset(&mut self) {
-        self.dsp.instance_clear();
+        for dsp in core::iter::once(&mut self.dsp).chain(&mut self.right) {
+            dsp.instance_clear();
+        }
     }
 
     fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32]) {
@@ -96,11 +112,13 @@ impl LiveDspNode for FaustLiveNode {
                     &mut [&mut self.out_l[..chunk], &mut self.out_r[..chunk]],
                 ),
                 (1, 1) => {
-                    let r = self
+                    let l = self
                         .dsp
                         .compute(chunk, &[&self.in_l[..chunk]], &mut [&mut self.out_l[..chunk]]);
-                    self.out_r[..chunk].copy_from_slice(&self.out_l[..chunk]);
-                    r
+                    let r = self.right.as_mut().map_or(Ok(()), |dsp| {
+                        dsp.compute(chunk, &[&self.in_r[..chunk]], &mut [&mut self.out_r[..chunk]])
+                    });
+                    l.and(r)
                 }
                 (0, 2) => self.dsp.compute(
                     chunk,
@@ -112,7 +130,8 @@ impl LiveDspNode for FaustLiveNode {
                     self.out_r[..chunk].copy_from_slice(&self.out_l[..chunk]);
                     r
                 }
-                _ => Ok(()),
+                // Any other shape has no place in a stereo chain: keep the signal.
+                _ => return,
             };
 
             if res.is_ok() {

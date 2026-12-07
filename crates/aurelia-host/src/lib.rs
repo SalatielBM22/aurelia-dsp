@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! `aurelia-host`: Control plane, `zldsp-fft` backend, **AureliaEq** FIR synthesis
+//! `aurelia-host`: Control plane, `rtfft` backend, **AureliaEq** FIR synthesis
 //! (WLS QR, `f64` DHT, Arbitrary Phase, Power-Kaiser, Orchard-Willson Spectral Factorization),
 //! wait-free atomic parameter publishing, and `faust-rs` live DSP (`#![forbid(unsafe_code)]`).
 
@@ -17,11 +17,11 @@ pub mod swap;
 pub use eq_fir::{
     ArbitraryPhaseSpec, EqPhaseMode, FirWindow, WlsError, WlsResourceEstimate, WlsSolution,
     analytical_dht_fft_len, design_eq_arbitrary_phase_fir, design_eq_linear_phase_fir,
-    design_eq_minimum_phase_fir, design_eq_wls_fir, design_truepeak_4x_spectral_polyphase,
+    design_eq_minimum_phase_fir, design_eq_wls_fir,
     estimate_wls_resources, fit_wls_type1_qr, spectral_factorize_minphase,
 };
 #[cfg(feature = "faust")]
 pub use faust_node::{FaustBackend, FaustError, FaustLiveNode, FaustParam};
-pub use fft_backend::ZldspFftBackend;
+pub use fft_backend::RtFftBackend;
 pub use parsers::{EqNode, design_minimum_phase_fir, parse_graphic_eq};
 pub use swap::AtomicCoreParams;

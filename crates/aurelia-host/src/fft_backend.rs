@@ -1,82 +1,84 @@
 // SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! `zldsp-fft` backend implementing `rtconv_simd::FftBackend` (`#![forbid(unsafe_code)]`).
+//! `rtfft` backend implementing `rtconv_simd::fft::FftEngine` (`#![forbid(unsafe_code)]`).
+//!
+//! The staged transforms are deliberately not exposed: with them the partitioned convolver cost
+//! 6 to 32 % more on the two core types of the test phone, with no consistent gain in peak time.
 
-use std::cell::RefCell;
+use rtconv_simd::ConvError;
+use rtconv_simd::fft::{FftEngine, FftSize};
+use rtfft::{Backend, FftError, RtFftPlan};
 
-use aurelia_core::simd::{detect_level, scale_in_place};
-use fearless_simd::Level;
-use rtconv_simd::{ConvError, FftBackend, FftSize};
-use zldsp_fft::Rfft;
-
-/// Safe `rtconv_simd::FftBackend` powered by `zldsp-fft::Rfft<f32>`.
-pub struct ZldspFftBackend {
-    level: Level,
-    plans: [RefCell<Option<Rfft<f32>>>; 9],
+/// Allocation-free `rtconv_simd::fft::FftEngine` powered by `rtfft::RtFftPlan`.
+#[derive(Clone, Copy, Debug)]
+pub struct RtFftBackend {
+    backend: Backend,
 }
 
-impl Default for ZldspFftBackend {
+impl Default for RtFftBackend {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl ZldspFftBackend {
+impl RtFftBackend {
+    /// Detects the CPU and, on AVX2 hosts, times both kernels once per process.
+    /// Call at setup, never while processing.
     pub fn new() -> Self {
-        Self::with_level(detect_level())
+        Self::with_backend(Backend::auto_tuned())
     }
 
-    pub fn with_level(level: Level) -> Self {
-        Self {
-            level,
-            plans: [
-                RefCell::new(None),
-                RefCell::new(None),
-                RefCell::new(None),
-                RefCell::new(None),
-                RefCell::new(None),
-                RefCell::new(None),
-                RefCell::new(None),
-                RefCell::new(None),
-                RefCell::new(None),
-            ],
-        }
+    pub const fn with_backend(backend: Backend) -> Self {
+        Self { backend }
     }
 
     #[inline]
-    fn size_index(size: FftSize) -> (usize, usize) {
-        let order = size.log2() as usize;
-        (order - 6, order)
-    }
-
-    /// Pre-warms all FFT plans (`N64..=N16384`) off the audio thread so runtime stays zero-alloc.
-    pub fn prewarm_all(&self) {
-        for &sz in &FftSize::ALL {
-            let (idx, order) = Self::size_index(sz);
-            let mut slot = self.plans[idx].borrow_mut();
-            if slot.is_none() {
-                *slot = Some(Rfft::with_level(order, self.level));
-            }
-        }
+    const fn plan(&self, size: FftSize) -> RtFftPlan {
+        let size = match size {
+            FftSize::N64 => rtfft::FftSize::N64,
+            FftSize::N128 => rtfft::FftSize::N128,
+            FftSize::N256 => rtfft::FftSize::N256,
+            FftSize::N512 => rtfft::FftSize::N512,
+            FftSize::N1024 => rtfft::FftSize::N1024,
+            FftSize::N2048 => rtfft::FftSize::N2048,
+            FftSize::N4096 => rtfft::FftSize::N4096,
+            FftSize::N8192 => rtfft::FftSize::N8192,
+            FftSize::N16384 => rtfft::FftSize::N16384,
+        };
+        RtFftPlan::with_backend(size, self.backend)
     }
 }
 
-impl FftBackend for ZldspFftBackend {
+const fn convert(error: FftError) -> ConvError {
+    match error {
+        FftError::UnsupportedSize { size } => ConvError::UnsupportedFftSize { fft_size: size },
+        FftError::BackendUnavailable => ConvError::BackendUnavailable,
+        FftError::BufferLenMismatch { expected, actual } => {
+            ConvError::MismatchedBufferLength { expected, actual }
+        }
+        FftError::ScratchTooSmall { required, provided } => {
+            ConvError::WorkspaceTooSmall { required, provided }
+        }
+        FftError::InvalidStep => ConvError::InvalidStateTransition,
+    }
+}
+
+impl FftEngine for RtFftBackend {
     fn name(&self) -> &'static str {
-        "zldsp-fft"
+        "rtfft"
     }
 
     fn is_simd_accelerated(&self) -> bool {
-        true
+        self.backend.is_simd()
     }
 
     fn supports_size(&self, _size: FftSize) -> bool {
         true
     }
 
-    fn scratch_len_f32(&self, _size: FftSize) -> usize {
-        0
+    fn scratch_len_f32(&self, size: FftSize) -> usize {
+        self.plan(size).scratch_len()
     }
 
     fn rfft_forward(
@@ -85,17 +87,11 @@ impl FftBackend for ZldspFftBackend {
         time_in: &[f32],
         spec_re: &mut [f32],
         spec_im: &mut [f32],
-        _scratch: &mut [f32],
+        scratch: &mut [f32],
     ) -> Result<(), ConvError> {
-        let n = size.len();
-        let bins = size.spectrum_bins();
-        let (idx, order) = Self::size_index(size);
-        let mut slot = self.plans[idx].borrow_mut();
-        let plan = slot.get_or_insert_with(|| Rfft::with_level(order, self.level));
-        plan.forward_soa(&time_in[..n], &mut spec_re[..bins], &mut spec_im[..bins]);
-        spec_im[0] = 0.0;
-        spec_im[bins - 1] = 0.0;
-        Ok(())
+        self.plan(size)
+            .forward(time_in, spec_re, spec_im, scratch)
+            .map_err(convert)
     }
 
     fn rfft_inverse(
@@ -104,15 +100,10 @@ impl FftBackend for ZldspFftBackend {
         spec_re: &[f32],
         spec_im: &[f32],
         time_out: &mut [f32],
-        _scratch: &mut [f32],
+        scratch: &mut [f32],
     ) -> Result<(), ConvError> {
-        let n = size.len();
-        let bins = size.spectrum_bins();
-        let (idx, order) = Self::size_index(size);
-        let mut slot = self.plans[idx].borrow_mut();
-        let plan = slot.get_or_insert_with(|| Rfft::with_level(order, self.level));
-        plan.backward_soa(&spec_re[..bins], &spec_im[..bins], &mut time_out[..n]);
-        scale_in_place(self.level, &mut time_out[..n], 2.0 / (n as f32));
-        Ok(())
+        self.plan(size)
+            .inverse(spec_re, spec_im, time_out, scratch)
+            .map_err(convert)
     }
 }

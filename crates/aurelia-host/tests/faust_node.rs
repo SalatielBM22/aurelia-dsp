@@ -1,0 +1,34 @@
+// SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! How a Faust program of each channel shape sits in the stereo chain.
+
+#![forbid(unsafe_code)]
+#![cfg(feature = "faust")]
+
+use aurelia_core::LiveDspNode;
+use aurelia_host::{FaustBackend, FaustLiveNode};
+
+const LEN: usize = 256;
+
+fn run(source: &str) -> ([f32; LEN], [f32; LEN]) {
+    let mut node = FaustLiveNode::from_source("t", source, 48_000.0, 64, FaustBackend::Interp)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let (mut l, mut r) = ([0.5f32; LEN], [-0.25f32; LEN]);
+    node.process_in_place(&mut l, &mut r);
+    (l, r)
+}
+
+#[test]
+fn a_mono_program_processes_each_channel_on_its_own() {
+    let (l, r) = run("process = *(0.5);");
+    assert_eq!((l, r), ([0.25; LEN], [-0.125; LEN]));
+}
+
+#[test]
+fn a_shape_the_chain_cannot_feed_keeps_the_signal() {
+    for source in ["process = _ <: _, _;", "process = _, _ :> _;", "process = _, _, _, _;"] {
+        let (l, r) = run(source);
+        assert_eq!((l, r), ([0.5; LEN], [-0.25; LEN]), "{source}");
+    }
+}

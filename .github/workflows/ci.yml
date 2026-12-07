@@ -78,10 +78,10 @@ jobs:
           authors = ["Salatiel Mangabeira Barbosa (SM Acoustics)"]
 
           [workspace.dependencies]
-          fearless_simd = { version = "1.3.0", default-features = false, features = ["libm", "force_support_fallback"] }
-          rtconv-simd = { git = "https://github.com/SM-Acoustics/rtconv-simd", default-features = false, features = ["nonuniform"] }
-          libm = "0.2"
           EOF
+          # Pins come from the real manifest, so this copy cannot fall behind it.
+          grep -E '^(fearless_simd|rtconv-simd|libm) *=' Cargo.toml >> /tmp/core-ci/Cargo.toml
+          test "$(grep -cE '^(fearless_simd|rtconv-simd|libm) *=' /tmp/core-ci/Cargo.toml)" = 3
       - name: Check #![no_std] host and bare-metal targets (ARM64 + Cortex-M7F)
         working-directory: /tmp/core-ci
         run: |
@@ -94,3 +94,20 @@ jobs:
           cargo clippy -p aurelia-core --no-default-features -- -D warnings
           cargo clippy -p aurelia-core --features std --all-targets -- -D warnings
           cargo test -p aurelia-core --features std -- --nocapture
+
+  workspace:
+    name: Full workspace (host FIR synthesis, FFT backend, CLI end to end)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - name: Clippy (-D warnings) and tests for every crate
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace -- --nocapture
+      - name: CLI verification chain
+        run: cargo run --release -p aurelia-cli

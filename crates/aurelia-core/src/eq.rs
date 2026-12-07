@@ -8,7 +8,7 @@
 
 use core::f64::consts::PI;
 
-use crate::simd::{flush_denormal, q31_add, q31_mul};
+use crate::simd::{flush_denormal, flush_denormal_f64};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EqMode {
@@ -104,15 +104,16 @@ impl Default for EqBand {
 #[derive(Clone, Copy, Debug)]
 pub struct RbjBiquadStereo {
     mode: EqMode,
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
-    s1_l: f32,
-    s2_l: f32,
-    s1_r: f32,
-    s2_r: f32,
+    // f64: in f32 a 20 Hz bell at 192 kHz lands 4 dB off target with noise at -35 dB.
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    s1_l: f64,
+    s2_l: f64,
+    s1_r: f64,
+    s2_r: f64,
 }
 
 impl Default for RbjBiquadStereo {
@@ -132,8 +133,17 @@ impl Default for RbjBiquadStereo {
     }
 }
 
+/// A NaN survives `clamp`, so parameter sets carrying one are refused as a whole.
+fn all_finite(values: &[f64]) -> bool {
+    values.iter().all(|v| v.is_finite())
+}
+
 impl RbjBiquadStereo {
+    /// A call with a non-finite argument is ignored.
     pub fn set_params(&mut self, fs: f64, mode: EqMode, freq_hz: f64, q: f64, gain_db: f64) {
+        if mode != EqMode::Bypass && !all_finite(&[fs, freq_hz, q, gain_db]) {
+            return;
+        }
         self.mode = mode;
         if mode == EqMode::Bypass {
             self.b0 = 1.0;
@@ -238,11 +248,11 @@ impl RbjBiquadStereo {
         };
 
         let inv_a0 = 1.0 / a0;
-        self.b0 = (b0 * inv_a0) as f32;
-        self.b1 = (b1 * inv_a0) as f32;
-        self.b2 = (b2 * inv_a0) as f32;
-        self.a1 = (a1 * inv_a0) as f32;
-        self.a2 = (a2 * inv_a0) as f32;
+        self.b0 = b0 * inv_a0;
+        self.b1 = b1 * inv_a0;
+        self.b2 = b2 * inv_a0;
+        self.a1 = a1 * inv_a0;
+        self.a2 = a2 * inv_a0;
     }
 
     pub fn response_at(&self, fs: f64, f_hz: f64) -> (f64, f64) {
@@ -255,10 +265,10 @@ impl RbjBiquadStereo {
         let c2 = c1 * c1 - s1 * s1;
         let s2 = 2.0 * c1 * s1;
 
-        let nr = (self.b0 as f64) + (self.b1 as f64) * c1 + (self.b2 as f64) * c2;
-        let ni = (self.b1 as f64) * s1 + (self.b2 as f64) * s2;
-        let dr = 1.0 + (self.a1 as f64) * c1 + (self.a2 as f64) * c2;
-        let di = (self.a1 as f64) * s1 + (self.a2 as f64) * s2;
+        let nr = self.b0 + self.b1 * c1 + self.b2 * c2;
+        let ni = self.b1 * s1 + self.b2 * s2;
+        let dr = 1.0 + self.a1 * c1 + self.a2 * c2;
+        let di = self.a1 * s1 + self.a2 * s2;
         let d2 = (dr * dr + di * di).max(1e-24);
         ((nr * dr + ni * di) / d2, (ni * dr - nr * di) / d2)
     }
@@ -280,14 +290,15 @@ impl RbjBiquadStereo {
         if self.mode == EqMode::Bypass {
             return (xl, xr);
         }
-        let yl = flush_denormal(self.b0 * xl + self.s1_l);
-        self.s1_l = flush_denormal(self.b1 * xl - self.a1 * yl + self.s2_l);
-        self.s2_l = flush_denormal(self.b2 * xl - self.a2 * yl);
+        let (xl, xr) = (f64::from(xl), f64::from(xr));
+        let yl = flush_denormal_f64(self.b0 * xl + self.s1_l);
+        self.s1_l = flush_denormal_f64(self.b1 * xl - self.a1 * yl + self.s2_l);
+        self.s2_l = flush_denormal_f64(self.b2 * xl - self.a2 * yl);
 
-        let yr = flush_denormal(self.b0 * xr + self.s1_r);
-        self.s1_r = flush_denormal(self.b1 * xr - self.a1 * yr + self.s2_r);
-        self.s2_r = flush_denormal(self.b2 * xr - self.a2 * yr);
-        (yl, yr)
+        let yr = flush_denormal_f64(self.b0 * xr + self.s1_r);
+        self.s1_r = flush_denormal_f64(self.b1 * xr - self.a1 * yr + self.s2_r);
+        self.s2_r = flush_denormal_f64(self.b2 * xr - self.a2 * yr);
+        (yl as f32, yr as f32)
     }
 
     pub fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32]) {
@@ -337,7 +348,11 @@ impl Default for TptSvfStereo {
 }
 
 impl TptSvfStereo {
+    /// A call with a non-finite argument is ignored.
     pub fn set_params(&mut self, fs: f64, mode: EqMode, freq_hz: f64, q: f64, gain_db: f64) {
+        if mode != EqMode::Bypass && !all_finite(&[fs, freq_hz, q, gain_db]) {
+            return;
+        }
         self.mode = mode;
         if mode == EqMode::Bypass {
             self.m0 = 1.0;
@@ -351,13 +366,18 @@ impl TptSvfStereo {
         let a_amp = libm::pow(10.0, gain_db / 40.0);
 
         let g0 = libm::tan(PI * fc / fs);
+        if mode == EqMode::Allpass1 {
+            // One TPT one-pole, H = 2 LP - 1; only `a1` (= g / (1 + g)) is used.
+            self.a1 = (g0 / (1.0 + g0)) as f32;
+            return;
+        }
         let (g, k, m0, m1, m2) = match mode {
             EqMode::Lowpass => (g0, 1.0 / q, 0.0, 0.0, 1.0),
             EqMode::Highpass => (g0, 1.0 / q, 1.0, -1.0 / q, -1.0),
             EqMode::BandpassSkirt => (g0, 1.0 / q, 0.0, 1.0, 0.0),
             EqMode::BandpassPeak => (g0, 1.0 / q, 0.0, 1.0 / q, 0.0),
             EqMode::Notch => (g0, 1.0 / q, 1.0, -1.0 / q, 0.0),
-            EqMode::Allpass | EqMode::Allpass1 => (g0, 1.0 / q, 1.0, -2.0 / q, 0.0),
+            EqMode::Allpass => (g0, 1.0 / q, 1.0, -2.0 / q, 0.0),
             EqMode::Peak => {
                 let k = 1.0 / (q * a_amp);
                 (g0, k, 1.0, k * (a_amp * a_amp - 1.0), 0.0)
@@ -390,7 +410,7 @@ impl TptSvfStereo {
                     inv * (1.0 - a_amp * a_amp),
                 )
             }
-            EqMode::Bypass => (0.0, 1.0, 1.0, 0.0, 0.0),
+            EqMode::Allpass1 | EqMode::Bypass => (0.0, 1.0, 1.0, 0.0, 0.0),
         };
 
         let a1 = 1.0 / (1.0 + g * (g + k));
@@ -415,6 +435,18 @@ impl TptSvfStereo {
     pub fn process_sample(&mut self, xl: f32, xr: f32) -> (f32, f32) {
         if self.mode == EqMode::Bypass {
             return (xl, xr);
+        }
+        if self.mode == EqMode::Allpass1 {
+            let one_pole = |x: f32, g: f32, state: &mut f32| {
+                let v = (x - *state) * g;
+                let lp = v + *state;
+                *state = flush_denormal(lp + v);
+                2.0 * lp - x
+            };
+            return (
+                one_pole(xl, self.a1, &mut self.ic1eq_l),
+                one_pole(xr, self.a1, &mut self.ic1eq_r),
+            );
         }
         let v3_l = xl - self.ic2eq_l;
         let v1_l = self.a1 * self.ic1eq_l + self.a2 * v3_l;
@@ -496,9 +528,12 @@ impl ParametricEqBank {
     }
 
     pub fn configure_bands(&mut self, fs: f64, eq_bands: &[EqBand]) -> usize {
+        if !fs.is_finite() {
+            return self.active_bands;
+        }
         let mut idx = 0usize;
         for b in eq_bands {
-            if !b.enabled || b.mode == EqMode::Bypass {
+            if !b.enabled || b.mode == EqMode::Bypass || !all_finite(&[b.freq_hz, b.q, b.gain_db]) {
                 continue;
             }
             match b.mode {
@@ -543,16 +578,21 @@ impl ParametricEqBank {
                             _ => FilterOrder::Order6,
                         };
                         let sections = bessel_ord.sos_count();
+                        // Prewarp once at the cutoff, then place every section relative to it;
+                        // warping each section on its own moves the -3 dB point near Nyquist.
+                        let fs_c = fs.max(8_000.0);
+                        let warped = libm::tan(PI * b.freq_hz.clamp(10.0, fs_c * 0.49) / fs_c);
                         for k in 0..sections {
                             if idx >= MAX_EQ_BANDS {
                                 break;
                             }
                             let (f_scale, q_k) = bessel_ord.bessel_section(k);
-                            let fc_k = if b.mode == EqMode::Lowpass {
-                                b.freq_hz * f_scale
+                            let warped_k = if b.mode == EqMode::Lowpass {
+                                warped * f_scale
                             } else {
-                                b.freq_hz / f_scale
+                                warped / f_scale
                             };
+                            let fc_k = libm::atan(warped_k) * fs_c / PI;
                             self.bands[idx].set_params(fs, b.mode, fc_k, q_k, 0.0);
                             idx += 1;
                         }
@@ -609,6 +649,10 @@ impl ParametricEqBank {
     }
 }
 
+/// Saturating Q1.31 Direct Form I biquad. Coefficients share one binary point, chosen so the
+/// largest fits in `i32` (the role of CMSIS-DSP `postShift`). Outputs are fed back as Q1.63 (the
+/// CMSIS-DSP "32x64" form): feeding back rounded Q1.31 left zero-input limit cycles at -89 dBFS
+/// for 20 Hz sections. The accumulator is `i128`.
 #[derive(Clone, Copy, Default)]
 pub struct BiquadQ31 {
     b0: i32,
@@ -616,24 +660,33 @@ pub struct BiquadQ31 {
     b2: i32,
     a1: i32,
     a2: i32,
+    frac_bits: u32,
     x1: i32,
     x2: i32,
-    y1: i32,
-    y2: i32,
+    y1: i64,
+    y2: i64,
 }
 
 impl BiquadQ31 {
     pub fn from_f64_coeffs(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Self {
-        let to_q30 = |v: f64| -> i32 {
-            (libm::round(v * 1_073_741_824.0) as i64)
+        let largest = [b0, b1, b2, a1, a2]
+            .iter()
+            .fold(0.0f64, |m, &v| m.max(libm::fabs(v)));
+        let mut frac_bits = 30u32;
+        while frac_bits > 0 && largest * (1u64 << frac_bits) as f64 > i32::MAX as f64 {
+            frac_bits -= 1;
+        }
+        let quantize = |v: f64| -> i32 {
+            (libm::round(v * (1u64 << frac_bits) as f64) as i64)
                 .clamp(i32::MIN as i64, i32::MAX as i64) as i32
         };
         Self {
-            b0: to_q30(b0),
-            b1: to_q30(b1),
-            b2: to_q30(b2),
-            a1: to_q30(-a1),
-            a2: to_q30(-a2),
+            b0: quantize(b0),
+            b1: quantize(b1),
+            b2: quantize(b2),
+            a1: quantize(-a1),
+            a2: quantize(-a2),
+            frac_bits,
             x1: 0,
             x2: 0,
             y1: 0,
@@ -643,18 +696,20 @@ impl BiquadQ31 {
 
     #[inline]
     pub fn process_sample(&mut self, x: i32) -> i32 {
-        let mut acc: i64 = 0;
-        acc += (self.b0 as i64) * (x as i64);
-        acc += (self.b1 as i64) * (self.x1 as i64);
-        acc += (self.b2 as i64) * (self.x2 as i64);
-        acc += (self.a1 as i64) * (self.y1 as i64);
-        acc += (self.a2 as i64) * (self.y2 as i64);
-        let y = ((acc + (1i64 << 29)) >> 30).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        let forward = |c: i32, v: i32| i128::from(i64::from(c) * i64::from(v));
+        // c * y with y in Q1.63, as two 32 x 32 products.
+        let back = |c: i32, y: i64| {
+            (i128::from(i64::from(c) * (y >> 32)) << 32) + i128::from(i64::from(c) * (y & 0xffff_ffff))
+        };
+        let numerator = forward(self.b0, x) + forward(self.b1, self.x1) + forward(self.b2, self.x2);
+        let acc = (numerator << 32) + back(self.a1, self.y1) + back(self.a2, self.y2);
+        let half = (1i128 << self.frac_bits) >> 1;
+        let y = ((acc + half) >> self.frac_bits)
+            .clamp(i128::from(i32::MIN) << 32, i128::from(i32::MAX) << 32) as i64;
         self.x2 = self.x1;
         self.x1 = x;
         self.y2 = self.y1;
         self.y1 = y;
-        let _ = (q31_mul, q31_add);
-        y
+        ((y + (1 << 31)) >> 32) as i32
     }
 }

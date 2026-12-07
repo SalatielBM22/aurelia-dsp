@@ -112,7 +112,11 @@ impl<'a> FdnReverb<'a> {
         Some(rv)
     }
 
+    /// A call with a non-finite argument is ignored.
     pub fn set_params(&mut self, rt60_sec: f32, damp_hz: f32, wet_mix: f32) {
+        if !(rt60_sec.is_finite() && damp_hz.is_finite() && wet_mix.is_finite()) {
+            return;
+        }
         let rt60 = rt60_sec.clamp(0.1, 20.0);
         for i in 0..FDN_CHANNELS {
             let delay_sec = (self.lengths[i] as f32) / (self.fs as f32);
