@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::time::Instant;
 
 use aurelia_core::{AureliaCore, CoreParams, HybridNupcConvolver, fdn_workspace_len};
-use aurelia_host::{AtomicCoreParams, FaustBackend, FaustLiveNode, ZldspFftBackend};
+use aurelia_host::{AtomicCoreParams, FaustBackend, FaustLiveNode, RtFftBackend};
 use rtconv_simd::SimdBackend;
 
 thread_local! {
@@ -41,9 +41,7 @@ fn full_chain_never_touches_the_heap_while_processing() {
         .collect();
     for backend in [FaustBackend::Interp, FaustBackend::Cranelift] {
         let name = format!("{backend:?}");
-        let (fft_l, fft_r) = (ZldspFftBackend::new(), ZldspFftBackend::new());
-        fft_l.prewarm_all();
-        fft_r.prewarm_all();
+        let (fft_l, fft_r) = (RtFftBackend::new(), RtFftBackend::new());
         let req = HybridNupcConvolver::memory_requirements(ir.len(), 64, BLOCK, &fft_l).unwrap();
         let (mut wa, mut wb) = (vec![0.0; req.total_f32], vec![0.0; req.total_f32]);
         let simd = SimdBackend::detect_or_baseline();

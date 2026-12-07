@@ -6,7 +6,7 @@ It incorporates algorithms, filter coefficients, and crate dependencies from the
 | Component / Origin | Author / Copyright | License | Used In |
 | :--- | :--- | :--- | :--- |
 | **rtconv-simd** (`https://github.com/SM-Acoustics/rtconv-simd`) | 2026 Salatiel Mangabeira Barbosa (SM Acoustics) | `MPL-2.0` | `aurelia-core/src/convolver.rs` (Direct + NUPC Hybrid engine, `DENORMAL_GUARD`, `NonUniformPlan`) |
-| **zldsp-fft** (`https://github.com/SalatielBM22/zldsp-fft-rs`, ported from `ZL-Audio/zldsp_fft`) | 2026 Salatiel Mangabeira Barbosa; ZL Audio | `Apache-2.0` | `aurelia-host/src/fft_backend.rs` (`ZldspFftBackend` for `rtconv-simd` & FIR design) |
+| **rtfft** (`https://github.com/SM-Acoustics/rtfft-rs`) | 2026 Salatiel Mangabeira Barbosa (SM Acoustics) | `MPL-2.0` | `aurelia-host/src/fft_backend.rs` (`RtFftBackend` for `rtconv-simd`) and `aurelia-host/src/parsers.rs` (minimum-phase FIR design) |
 | **bogware/damp** (`https://github.com/bogware/damp`) & **bakuage / PhaseLimiter** | 2020 Shin Fukuse (bakuage); Bogware (`draxios`) | `AGPL-3.0-or-later` & `MIT` | `aurelia-core/src/limiter.rs` (ITU-R BS.1770 4× oversampled true-peak detection & lookahead ceiling limiting concepts) |
 | **CamillaDSP** (`https://github.com/HEnquist/camilladsp`) | 2026 Henrik Enquist (with shaper coefficients from Lipshitz/Vanderkooy/Wannamaker 1991–1992, Sebastian Gesemann, Naoki Shibata) | `GPL-3.0-or-later OR MPL-2.0` | `aurelia-core/src/dither.rs` (TPDF dithering and psychoacoustic noise-shaping filter coefficients) |
 | **Signalsmith DSP** (`https://github.com/Signalsmith-Audio/dsp`) | 2021 Geraint Luff / Signalsmith Audio Ltd. | `MIT` | `aurelia-core/src/limiter.rs` (peak-hold and box-filter lookahead gain smoothing), `aurelia-core/src/reverb.rs` (`Hadamard` & `Householder` orthogonal matrices), `aurelia-core/src/simd.rs` (`cheapEnergyCrossfade`) |
@@ -22,6 +22,6 @@ It incorporates algorithms, filter coefficients, and crate dependencies from the
 ## License Notice Requirements
 
 - **MIT / BSD-3-Clause / Apache-2.0**: Copyright notices and license attributions are preserved in this file and in each derived module's SPDX header.
-- **MPL-2.0** (`rtconv-simd`, `CamillaDSP`): Source code of the MPL-2.0 components remains publicly available under `MPL-2.0` at their respective upstream repositories; combined works are distributed under `AGPL-3.0-or-later`.
+- **MPL-2.0** (`rtconv-simd`, `rtfft`, `CamillaDSP`): Source code of the MPL-2.0 components remains publicly available under `MPL-2.0` at their respective upstream repositories; combined works are distributed under `AGPL-3.0-or-later`.
 - **LGPL-2.1-or-later** (`faust-rs`): Linked as a Cargo crate dependency with full source code and attribution preserved; compatible with `AGPL-3.0-or-later`.
 - **GPL-2.0-or-later / GPL-3.0 / AGPL-3.0** (`KFR`, `CamillaDSP`, `bogware/damp`, `AureliaDSP`): Complete corresponding source code is distributed under `AGPL-3.0-or-later`.

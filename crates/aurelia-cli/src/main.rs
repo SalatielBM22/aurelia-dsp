@@ -13,7 +13,7 @@ use aurelia_core::{
     fdn_workspace_len,
 };
 use aurelia_host::{
-    ArbitraryPhaseSpec, AtomicCoreParams, FaustBackend, FaustLiveNode, FirWindow, ZldspFftBackend,
+    ArbitraryPhaseSpec, AtomicCoreParams, FaustBackend, FaustLiveNode, FirWindow, RtFftBackend,
     analytical_dht_fft_len, design_eq_arbitrary_phase_fir, design_eq_linear_phase_fir,
     design_eq_minimum_phase_fir, design_eq_wls_fir,
 };
@@ -172,10 +172,8 @@ fn main() {
         arb_ir.len()
     );
 
-    let fft_l = ZldspFftBackend::new();
-    let fft_r = ZldspFftBackend::new();
-    fft_l.prewarm_all();
-    fft_r.prewarm_all();
+    let fft_l = RtFftBackend::new();
+    let fft_r = RtFftBackend::new();
 
     let req = HybridNupcConvolver::memory_requirements(arb_ir.len(), DEFAULT_HEAD_LEN, 256, &fft_l)
         .unwrap();

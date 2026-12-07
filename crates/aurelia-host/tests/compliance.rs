@@ -10,7 +10,7 @@ use core::f64::consts::TAU;
 
 use aurelia_core::{CoreParams, HybridNupcConvolver, LiveDspNode};
 use aurelia_host::{
-    AtomicCoreParams, FaustBackend, FaustLiveNode, ZldspFftBackend, design_minimum_phase_fir,
+    AtomicCoreParams, FaustBackend, FaustLiveNode, RtFftBackend, design_minimum_phase_fir,
     parse_graphic_eq, spectral_factorize_minphase,
 };
 use rtconv_simd::{FftBackend, FftSize, SimdBackend};
@@ -33,8 +33,7 @@ fn db(ratio: f64) -> f64 {
 
 #[test]
 fn fft_backend_matches_an_f64_dft_at_every_size() {
-    let backend = ZldspFftBackend::new();
-    backend.prewarm_all();
+    let backend = RtFftBackend::new();
     for size in FftSize::ALL {
         let n = size.len();
         let bins = size.spectrum_bins();
@@ -61,13 +60,45 @@ fn fft_backend_matches_an_f64_dft_at_every_size() {
         let round: f64 = x.iter().zip(&back).map(|(a, b)| f64::from(a - b).powi(2)).sum();
         let energy: f64 = x.iter().map(|&v| f64::from(v).powi(2)).sum();
         let (forward, roundtrip) = (db(error / power), db(round / energy));
-        println!("zldsp-fft N={n}: forward {forward:.1} dB, roundtrip {roundtrip:.1} dB relative error");
+        println!("rtfft N={n}: forward {forward:.1} dB, roundtrip {roundtrip:.1} dB relative error");
         assert!(forward < -130.0 && roundtrip < -125.0, "N={n}: {forward:.1}/{roundtrip:.1} dB");
     }
 }
 
 #[test]
-fn zldsp_convolver_matches_f64_direct_convolution() {
+fn staged_matches_monolithic_through_the_adapter() {
+    let fft = RtFftBackend::new();
+    assert!(fft.supports_staged_fft());
+    let relative = |a: &[f32], b: &[f32]| {
+        let error: f64 = a.iter().zip(b).map(|(&x, &y)| f64::from(x - y).powi(2)).sum();
+        let power: f64 = a.iter().map(|&x| f64::from(x).powi(2)).sum();
+        db(error / power)
+    };
+    for size in FftSize::ALL {
+        let (n, bins) = (size.len(), size.spectrum_bins());
+        let x = noise(n, 11);
+        let mut scratch = vec![0.0f32; fft.scratch_len_f32(size)];
+        let (mut re, mut im) = (vec![0.0f32; bins], vec![0.0f32; bins]);
+        fft.rfft_forward(size, &x, &mut re, &mut im, &mut scratch).unwrap();
+        let (mut sre, mut sim) = (vec![0.0f32; bins], vec![0.0f32; bins]);
+        for step in 0..fft.staged_forward_steps(size) {
+            fft.rfft_forward_step(size, step, &x, &mut sre, &mut sim, &mut scratch).unwrap();
+        }
+        let forward = relative(&re, &sre).max(relative(&im, &sim));
+
+        let (mut y, mut sy) = (vec![0.0f32; n], vec![0.0f32; n]);
+        fft.rfft_inverse(size, &re, &im, &mut y, &mut scratch).unwrap();
+        for step in 0..fft.staged_inverse_steps(size) {
+            fft.rfft_inverse_step(size, step, &mut sre, &mut sim, &mut sy, &mut scratch).unwrap();
+        }
+        let inverse = relative(&y, &sy);
+        println!("staged vs monolithic N={n}: forward {forward:.1} dB, inverse {inverse:.1} dB");
+        assert!(forward < -120.0 && inverse < -120.0, "N={n}");
+    }
+}
+
+#[test]
+fn rtfft_convolver_matches_f64_direct_convolution() {
     let x = noise(24_576, 7);
     for len in [65usize, 4097, 20_000] {
         let ir: Vec<f32> = noise(len, 99)
@@ -79,8 +110,7 @@ fn zldsp_convolver_matches_f64_direct_convolution() {
             .map(|n| ir.iter().take(n + 1).enumerate().map(|(k, &h)| f64::from(h) * f64::from(x[n - k])).sum())
             .collect();
         for block in [1usize, 64, 480, 4096] {
-            let fft = ZldspFftBackend::new();
-            fft.prewarm_all();
+            let fft = RtFftBackend::new();
             let req = HybridNupcConvolver::memory_requirements(len, 64, 4096, &fft).unwrap();
             let mut ws = vec![0.0; req.total_f32];
             let mut c =
@@ -93,7 +123,7 @@ fn zldsp_convolver_matches_f64_direct_convolution() {
             let error: f64 = y.iter().zip(&oracle).map(|(&a, &b)| (f64::from(a) - b).powi(2)).sum();
             let power: f64 = oracle.iter().map(|b| b * b).sum();
             let snr = -db(error / power);
-            println!("NUPC + zldsp, IR {len}, block {block}: {snr:.1} dB SNR");
+            println!("NUPC + rtfft, IR {len}, block {block}: {snr:.1} dB SNR");
             assert!(snr > 120.0, "IR {len} block {block}: {snr:.1} dB");
         }
     }

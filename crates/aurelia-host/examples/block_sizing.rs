@@ -16,7 +16,7 @@ use aurelia_core::{
     AureliaCore, BypassLiveNode, CoreParams, DEFAULT_HEAD_LEN, EqBand, HybridNupcConvolver,
     fdn_workspace_len,
 };
-use aurelia_host::ZldspFftBackend;
+use aurelia_host::RtFftBackend;
 use rtconv_simd::SimdBackend;
 
 const FS: f64 = 48_000.0;
@@ -32,9 +32,7 @@ fn run(params: CoreParams, ir_len: usize, block: usize) -> (f64, f64, f64) {
             if i == 0 { 0.8 } else { 0.01 * decay * (i as f32).sin() }
         })
         .collect();
-    let (fft_l, fft_r) = (ZldspFftBackend::new(), ZldspFftBackend::new());
-    fft_l.prewarm_all();
-    fft_r.prewarm_all();
+    let (fft_l, fft_r) = (RtFftBackend::new(), RtFftBackend::new());
     let req = HybridNupcConvolver::memory_requirements(ir.len(), DEFAULT_HEAD_LEN, block, &fft_l)
         .expect("convolver size");
     let (mut wa, mut wb) = (vec![0.0; req.total_f32], vec![0.0; req.total_f32]);
@@ -122,7 +120,7 @@ fn main() {
     }
 
     println!("\nMemory");
-    let fft = ZldspFftBackend::new();
+    let fft = RtFftBackend::new();
     for ir_len in [4096, 65_536] {
         let req = HybridNupcConvolver::memory_requirements(ir_len, DEFAULT_HEAD_LEN, 2048, &fft)
             .expect("convolver size");

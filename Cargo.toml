@@ -17,7 +17,7 @@ authors = ["Salatiel Mangabeira Barbosa (SM Acoustics)"]
 
 [workspace.dependencies]
 fearless_simd = { version = "1.3.0", default-features = false, features = ["libm", "force_support_fallback"] }
-zldsp-fft = { git = "https://github.com/SalatielBM22/zldsp-fft-rs", rev = "78846b42ed88d8529f32269e4a621d6fc855c3e1", default-features = false }
+rtfft = { git = "https://github.com/SM-Acoustics/rtfft-rs", rev = "412266855e31e02f724f39b107c66bcc6f6c3b4c", default-features = false, features = ["f32"] }
 rtconv-simd = { git = "https://github.com/SM-Acoustics/rtconv-simd", rev = "8fa41c8c0d2fabe569202fea9050c14988cd0ce9", default-features = false, features = ["nonuniform"] }
 libm = "0.2"
 
