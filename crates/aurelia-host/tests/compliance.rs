@@ -13,7 +13,7 @@ use aurelia_host::{
     AtomicCoreParams, FaustBackend, FaustLiveNode, RtFftBackend, design_minimum_phase_fir,
     parse_graphic_eq, spectral_factorize_minphase,
 };
-use rtconv_simd::{FftBackend, FftSize, SimdBackend};
+use rtconv_simd::fft::{Backend as SimdBackend, FftEngine, FftSize};
 
 fn noise(n: usize, seed: u64) -> Vec<f32> {
     let mut s = seed;

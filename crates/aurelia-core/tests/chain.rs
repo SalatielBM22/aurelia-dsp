@@ -9,7 +9,7 @@ use aurelia_core::{
     AureliaCore, ChainOrder, CoreParams, EqBand, HybridNupcConvolver, LiveDspNode, Stage,
     fdn_workspace_len,
 };
-use rtconv_simd::{MicroFft, SimdBackend};
+use rtconv_simd::fft::{Backend as SimdBackend, MicroFft};
 
 const FS: f64 = 48_000.0;
 const LEN: usize = 12_000;

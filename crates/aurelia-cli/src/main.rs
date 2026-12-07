@@ -17,7 +17,7 @@ use aurelia_host::{
     analytical_dht_fft_len, design_eq_arbitrary_phase_fir, design_eq_linear_phase_fir,
     design_eq_minimum_phase_fir, design_eq_wls_fir,
 };
-use rtconv_simd::SimdBackend;
+use rtconv_simd::fft::Backend as SimdBackend;
 
 fn measure_sine_gain_db(mut process: impl FnMut(&mut [f32], &mut [f32]), fs: f64, freq: f64) -> f64 {
     let n = 8192usize;

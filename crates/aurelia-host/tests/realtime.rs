@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use aurelia_core::{AureliaCore, CoreParams, HybridNupcConvolver, fdn_workspace_len};
 use aurelia_host::{AtomicCoreParams, FaustBackend, FaustLiveNode, RtFftBackend};
-use rtconv_simd::SimdBackend;
+use rtconv_simd::fft::Backend as SimdBackend;
 
 thread_local! {
     static HEAP_CALLS: Cell<usize> = const { Cell::new(0) };

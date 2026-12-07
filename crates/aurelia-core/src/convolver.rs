@@ -10,10 +10,9 @@
 //! Algorithmic latency is strictly `0` samples; zero heap allocations occur in `prepare` or `process`.
 
 use crate::simd::flush_denormal;
-use rtconv_simd::{
-    ConvError, DirectConfig, DirectConvolver, FftBackend, NonUniformConfig, NonUniformConvolver,
-    NonUniformPlan, NonUniformStageConfig, SimdBackend,
-};
+use rtconv_simd::fft::{Backend as SimdBackend, FftEngine};
+use rtconv_simd::nonuniform::{NonUniformConfig, NonUniformPlan, NonUniformStageConfig};
+use rtconv_simd::{ConvError, DirectConfig, DirectConvolver, NonUniformConvolver};
 
 /// Default time-domain head length in taps.
 pub const DEFAULT_HEAD_LEN: usize = 64;
@@ -101,7 +100,7 @@ pub struct HybridNupcMemoryReq {
 }
 
 /// Zero-allocation, zero-latency Hybrid Direct + NUPC Convolver (`f32`).
-pub struct HybridNupcConvolver<'a, F: FftBackend> {
+pub struct HybridNupcConvolver<'a, F: FftEngine> {
     head: DirectConvolver<'a>,
     tail: Option<NonUniformConvolver<'a, F>>,
     head_delay: &'a mut [f32],
@@ -110,7 +109,7 @@ pub struct HybridNupcConvolver<'a, F: FftBackend> {
     ir_len: usize,
 }
 
-impl<'a, F: FftBackend> HybridNupcConvolver<'a, F> {
+impl<'a, F: FftEngine> HybridNupcConvolver<'a, F> {
     /// Computes exact workspace length required inside a single contiguous `&mut [f32]` slice.
     pub fn memory_requirements(
         ir_len: usize,

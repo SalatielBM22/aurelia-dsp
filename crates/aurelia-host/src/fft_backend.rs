@@ -1,15 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! `rtfft` backend implementing `rtconv_simd::FftBackend` (`#![forbid(unsafe_code)]`).
+//! `rtfft` backend implementing `rtconv_simd::fft::FftEngine` (`#![forbid(unsafe_code)]`).
 //!
 //! The staged transforms are deliberately not exposed: with them the partitioned convolver cost
-//! about 18 % more on both core types of the test phone, with no consistent gain in peak time.
+//! 6 to 32 % more on the two core types of the test phone, with no consistent gain in peak time.
 
-use rtconv_simd::{ConvError, FftBackend, FftSize};
+use rtconv_simd::ConvError;
+use rtconv_simd::fft::{FftEngine, FftSize};
 use rtfft::{Backend, FftError, RtFftPlan};
 
-/// Allocation-free `rtconv_simd::FftBackend` powered by `rtfft::RtFftPlan`.
+/// Allocation-free `rtconv_simd::fft::FftEngine` powered by `rtfft::RtFftPlan`.
 #[derive(Clone, Copy, Debug)]
 pub struct RtFftBackend {
     backend: Backend,
@@ -63,7 +64,7 @@ const fn convert(error: FftError) -> ConvError {
     }
 }
 
-impl FftBackend for RtFftBackend {
+impl FftEngine for RtFftBackend {
     fn name(&self) -> &'static str {
         "rtfft"
     }

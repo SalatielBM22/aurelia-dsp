@@ -19,7 +19,7 @@ use aurelia_core::{
     ParametricEqBank, RbjBiquadStereo, StereoDither, StereoWidener, TptSvfStereo, TruePeakLimiter,
     fdn_workspace_len,
 };
-use rtconv_simd::{MicroFft, SimdBackend};
+use rtconv_simd::fft::{Backend as SimdBackend, MicroFft};
 
 const FS: f64 = 48_000.0;
 const CHUNKS: [usize; 6] = [1, 32, 64, 128, 512, 4096];

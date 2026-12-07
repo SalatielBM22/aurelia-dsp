@@ -147,7 +147,7 @@ impl<'a> AureliaCore<'a> {
         mut convolver_lr: Option<StereoConvolverPair<'_, '_, F>>,
         mut live_node: Option<&mut L>,
     ) where
-        F: rtconv_simd::FftBackend,
+        F: rtconv_simd::fft::FftEngine,
         L: LiveDspNode,
     {
         let n = left.len().min(right.len());
@@ -181,7 +181,7 @@ impl<'a> AureliaCore<'a> {
         mut convolver_lr: Option<StereoConvolverPair<'_, '_, F>>,
         mut live_node: Option<&mut L>,
     ) where
-        F: rtconv_simd::FftBackend,
+        F: rtconv_simd::fft::FftEngine,
         L: LiveDspNode,
     {
         let n = left_q31.len().min(right_q31.len());

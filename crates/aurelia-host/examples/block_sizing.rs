@@ -17,7 +17,7 @@ use aurelia_core::{
     fdn_workspace_len,
 };
 use aurelia_host::RtFftBackend;
-use rtconv_simd::SimdBackend;
+use rtconv_simd::fft::Backend as SimdBackend;
 
 const FS: f64 = 48_000.0;
 const SECONDS: usize = 8;

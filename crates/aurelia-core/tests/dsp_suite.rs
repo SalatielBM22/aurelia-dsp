@@ -11,7 +11,7 @@ use aurelia_core::{
     ParametricEqBank, StereoDither, StereoWidener, TruePeakLimiter, fdn_workspace_len,
     hadamard8_in_place, householder_in_place,
 };
-use rtconv_simd::{MicroFft, SimdBackend};
+use rtconv_simd::fft::{Backend as SimdBackend, MicroFft};
 
 fn measure_sine_gain_db(mut process: impl FnMut(&mut [f32], &mut [f32]), fs: f64, freq: f64) -> f64 {
     let n = 8192usize;
