@@ -8,7 +8,7 @@
 
 use core::f64::consts::TAU;
 
-use aurelia_core::{CoreParams, HybridNupcConvolver, LiveDspNode};
+use aurelia_core::{ChainOrder, CoreParams, HybridNupcConvolver, LiveDspNode};
 use aurelia_host::{
     AtomicCoreParams, FaustBackend, FaustLiveNode, RtFftBackend, design_minimum_phase_fir,
     parse_graphic_eq, spectral_factorize_minphase,
@@ -250,6 +250,7 @@ fn published_parameters_survive_the_atomic_round_trip() {
             limiter_enabled: on(7),
             dither_enabled: on(8),
             post_gain_lin: flags as f32 / 100.0,
+            order: ChainOrder::default().moved(flags as usize % 7, flags as usize / 7 % 7),
         };
         cell.store(p);
         assert_eq!(format!("{:?}", cell.load()), format!("{p:?}"));

@@ -68,6 +68,7 @@ fn full_chain_never_touches_the_heap_while_processing() {
             limiter_enabled: true,
             dither_enabled: true,
             post_gain_lin: 1.2,
+            ..CoreParams::default()
         });
         let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
         let (mut tl, mut tr) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
@@ -79,6 +80,12 @@ fn full_chain_never_touches_the_heap_while_processing() {
                     *y = -*x;
                 }
                 let start = Instant::now();
+                if b % 40 == 39 {
+                    // The UI drags a module while audio runs.
+                    let mut p = published.load();
+                    p.order = p.order.moved(0, 6);
+                    published.store(p);
+                }
                 core.params = published.load();
                 core.process_f32_planar(
                     &mut l,

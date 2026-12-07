@@ -234,6 +234,7 @@ fn main() {
         limiter_enabled: true,
         dither_enabled: true,
         post_gain_lin: db_to_lin(1.5),
+        ..CoreParams::default()
     });
 
     let block = 256usize;

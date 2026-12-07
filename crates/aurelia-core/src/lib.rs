@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod analog;
+pub mod chain;
 pub mod convolver;
 pub mod crossfeed;
 pub mod dither;
@@ -18,6 +19,8 @@ pub mod reverb;
 pub mod simd;
 
 pub use analog::{AnalogSaturator, StereoWidener};
+pub use chain::{ChainOrder, STAGE_COUNT, Stage};
+use chain::Fade;
 pub use convolver::{DEFAULT_HEAD_LEN, HybridNupcConvolver, HybridNupcMemoryReq, build_nupc_plan};
 pub use crossfeed::{Bs2bCrossfeed, Bs2bPreset};
 pub use dither::{DitherProfile, StereoDither};
@@ -45,6 +48,8 @@ pub struct CoreParams {
     pub limiter_enabled: bool,
     pub dither_enabled: bool,
     pub post_gain_lin: f32,
+    /// Order of the movable stages, input first.
+    pub order: ChainOrder,
 }
 
 impl Default for CoreParams {
@@ -60,6 +65,7 @@ impl Default for CoreParams {
             limiter_enabled: true,
             dither_enabled: false,
             post_gain_lin: 1.0,
+            order: ChainOrder::default(),
         }
     }
 }
@@ -89,6 +95,10 @@ pub struct AureliaCore<'a> {
     pub reverb: FdnReverb<'a>,
     pub limiter: TruePeakLimiter,
     pub dither: StereoDither,
+    /// Order being run; `None` until the first block, so the first order applies at once.
+    active: Option<ChainOrder>,
+    fade: Fade,
+    fade_len: usize,
 }
 
 impl<'a> AureliaCore<'a> {
@@ -111,6 +121,10 @@ impl<'a> AureliaCore<'a> {
             reverb,
             limiter: TruePeakLimiter::new(fs),
             dither: StereoDither::new(24, dither_profile),
+            active: None,
+            fade: Fade::Steady,
+            // 5 ms down and 5 ms up around a change of order.
+            fade_len: ((fs * 0.005) as usize).max(1),
         })
     }
 
@@ -122,6 +136,8 @@ impl<'a> AureliaCore<'a> {
         self.reverb.reset();
         self.limiter.reset();
         self.dither.reset();
+        self.active = None;
+        self.fade = Fade::Steady;
     }
 
     pub fn process_f32_planar<F, L>(
@@ -143,44 +159,7 @@ impl<'a> AureliaCore<'a> {
         // Neither the host nor a live script may push NaN or infinity into the filters or the DAC.
         scrub(l, r);
 
-        if self.params.analog_enabled {
-            self.analog.process_in_place(l, r);
-        }
-        if self.params.eq_enabled {
-            self.eq.process_in_place(l, r);
-        }
-        if self.params.convolver_enabled
-            && let Some((conv_l, conv_r, tmp_l, tmp_r)) = convolver_lr.as_mut()
-            && !tmp_l.is_empty()
-            && !tmp_r.is_empty()
-        {
-            let step = tmp_l.len().min(tmp_r.len());
-            for (cl, cr) in l.chunks_mut(step).zip(r.chunks_mut(step)) {
-                let m = cl.len();
-                // On error the dry signal is kept rather than stale scratch contents.
-                if conv_l.process_block(cl, &mut tmp_l[..m]).is_ok() {
-                    cl.copy_from_slice(&tmp_l[..m]);
-                }
-                if conv_r.process_block(cr, &mut tmp_r[..m]).is_ok() {
-                    cr.copy_from_slice(&tmp_r[..m]);
-                }
-            }
-        }
-        if self.params.live_enabled
-            && let Some(node) = live_node.as_mut()
-        {
-            node.process_in_place(l, r);
-            scrub(l, r);
-        }
-        if self.params.crossfeed_enabled {
-            self.crossfeed.process_in_place(l, r);
-        }
-        if self.params.widener_enabled {
-            self.widener.process_in_place(l, r);
-        }
-        if self.params.reverb_enabled {
-            self.reverb.process_in_place(l, r);
-        }
+        self.run_chain(l, r, &mut convolver_lr, &mut live_node);
         if self.params.limiter_enabled {
             self.limiter.process_in_place(l, r, self.params.post_gain_lin);
         } else if (self.params.post_gain_lin - 1.0).abs() > 1e-6 {
