@@ -21,7 +21,7 @@ The DSP began in TypeScript and now lives in C++ (`native/dsp-core`); the TypeSc
 
 Size: S is about a day with tests, M a few days (estimates).
 
-Start with 1, 2 and 6. Item 4 should be a per-band choice with RBJ kept as default: headphone presets such as AutoEq are computed for RBJ.
+Done on 2026-12-07, written from the cited standards and papers rather than ported: 1 (`loudness.rs`; the headroom guard is the existing limiter), 2 (`compressor.rs`), 3 (`vbass.rs`), 4 (`matched.rs`, bells and shelves, per band, RBJ still default) and 6 (`limiter.rs`; hard knee as before). Next: 5, the dynamic EQ band.
 
 ## Also there, not recommended now
 

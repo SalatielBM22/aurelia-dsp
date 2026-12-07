@@ -6,8 +6,8 @@
 #![forbid(unsafe_code)]
 
 use aurelia_core::{
-    AureliaCore, ChainOrder, CoreParams, EqBand, HybridNupcConvolver, LiveDspNode, Stage,
-    fdn_workspace_len,
+    AureliaCore, ChainOrder, CoreParams, EqBand, HybridNupcConvolver, LiveDspNode, STAGE_COUNT,
+    Stage, StageSet, fdn_workspace_len,
 };
 use rtconv_simd::fft::{Backend as SimdBackend, MicroFft};
 
@@ -64,13 +64,8 @@ fn with_rig<R>(run: impl for<'w> FnOnce(&mut AureliaCore<'_>, &mut Conv<'w>, &mu
 /// Every movable stage on; limiter and dither off so positions are sample accurate.
 fn params(order: ChainOrder) -> CoreParams {
     CoreParams {
-        analog_enabled: true,
-        eq_enabled: true,
-        convolver_enabled: true,
-        live_enabled: true,
-        crossfeed_enabled: true,
-        widener_enabled: true,
-        reverb_enabled: true,
+        stages: StageSet::of(&Stage::ALL),
+        leveler_enabled: false,
         limiter_enabled: false,
         dither_enabled: false,
         post_gain_lin: 1.0,
@@ -138,7 +133,11 @@ fn reversed() -> ChainOrder {
     ChainOrder::new(stages).unwrap()
 }
 
-fn permutations(stages: &mut [Stage; 7], k: usize, out: &mut Vec<[Stage; 7]>) {
+fn permutations(
+    stages: &mut [Stage; STAGE_COUNT],
+    k: usize,
+    out: &mut Vec<[Stage; STAGE_COUNT]>,
+) {
     if k == stages.len() {
         out.push(*stages);
         return;
@@ -151,11 +150,11 @@ fn permutations(stages: &mut [Stage; 7], k: usize, out: &mut Vec<[Stage; 7]>) {
 }
 
 #[test]
-fn the_default_order_is_the_historical_one() {
+fn the_default_order_is_the_documented_one() {
     use Stage::*;
     assert_eq!(
         CoreParams::default().order.stages(),
-        &[Saturator, Eq, Convolver, Live, Crossfeed, Widener, Reverb]
+        &[Saturator, Eq, Convolver, Live, VirtualBass, Crossfeed, Widener, Reverb, Compressor]
     );
 }
 
@@ -163,13 +162,13 @@ fn the_default_order_is_the_historical_one() {
 fn every_permutation_round_trips_and_duplicates_are_rejected() {
     let mut all = Vec::new();
     permutations(&mut Stage::ALL.clone(), 0, &mut all);
-    assert_eq!(all.len(), 5040);
+    assert_eq!(all.len(), (1..=STAGE_COUNT).product());
     for stages in all {
         let order = ChainOrder::new(stages).unwrap();
         assert_eq!(ChainOrder::from_bits(order.to_bits()), Some(order));
     }
-    assert!(ChainOrder::new([Stage::Eq; 7]).is_none());
-    for bad in [0, u64::MAX, 0x0777_7777, ChainOrder::default().to_bits() | (1 << 28)] {
+    assert!(ChainOrder::new([Stage::Eq; STAGE_COUNT]).is_none());
+    for bad in [0, u64::MAX, 0x0888_8888, ChainOrder::default().to_bits() | (1 << (4 * STAGE_COUNT))] {
         assert_eq!(ChainOrder::from_bits(bad), None, "{bad:#x}");
     }
 }
@@ -179,16 +178,16 @@ fn moved_drags_one_stage_and_keeps_the_others_in_order() {
     use Stage::*;
     let d = ChainOrder::default();
     assert_eq!(
-        d.moved(6, 0).stages(),
-        &[Reverb, Saturator, Eq, Convolver, Live, Crossfeed, Widener]
+        d.moved(7, 0).stages(),
+        &[Reverb, Saturator, Eq, Convolver, Live, VirtualBass, Crossfeed, Widener, Compressor]
     );
     assert_eq!(
         d.moved(0, 2).stages(),
-        &[Eq, Convolver, Saturator, Live, Crossfeed, Widener, Reverb]
+        &[Eq, Convolver, Saturator, Live, VirtualBass, Crossfeed, Widener, Reverb, Compressor]
     );
     assert_eq!(d.moved(9, 0), d);
-    for from in 0..7 {
-        for to in 0..7 {
+    for from in 0..STAGE_COUNT {
+        for to in 0..STAGE_COUNT {
             let m = d.moved(from, to);
             assert_eq!(m.stages()[to], d.stages()[from]);
             let rest = |o: &ChainOrder, skip: usize| {
@@ -206,8 +205,8 @@ fn the_engine_matches_the_stages_applied_by_hand_in_that_order() {
     let orders = [
         ChainOrder::default(),
         reversed(),
-        ChainOrder::default().moved(6, 0),
-        ChainOrder::default().moved(1, 5),
+        ChainOrder::default().moved(7, 0),
+        ChainOrder::default().moved(1, 6),
     ];
     let mut outputs = Vec::new();
     for order in orders {
@@ -227,9 +226,11 @@ fn the_engine_matches_the_stages_applied_by_hand_in_that_order() {
                             r.copy_from_slice(&tmp[..m]);
                         }
                         Stage::Live => Bend.process_in_place(l, r),
+                        Stage::VirtualBass => core.bass.process_in_place(l, r),
                         Stage::Crossfeed => core.crossfeed.process_in_place(l, r),
                         Stage::Widener => core.widener.process_in_place(l, r),
                         Stage::Reverb => core.reverb.process_in_place(l, r),
+                        Stage::Compressor => core.compressor.process_in_place(l, r),
                     }
                 }
             }
@@ -249,9 +250,15 @@ fn reordering_while_playing_does_not_click() {
         .max(largest_step(&render(64, b, &[], |_| {})));
     let changed = render(64, a, &[(4_800, b)], |_| {});
     let step = largest_step(&changed);
-    assert!(step < 1.5 * steady, "step {step} against {steady} when steady");
+    // The convolver's echo replays, 100 samples later, the splice between the two arrangements that
+    // went into its delay line; no fade at the moment of the switch can hide that.
+    assert!(step < 2.0 * steady, "step {step} against {steady} when steady");
     assert_eq!(changed[4_800 + FADE - 1], 0.0, "silent at the switch point");
     assert_eq!(changed[..4_800], render(64, a, &[], |_| {})[..4_800]);
+    // With no echo to replay it, all that is left is the corner of the fade itself.
+    let clean = render(64, a, &[(4_800, b)], |p| p.stages.set(Stage::Convolver, false));
+    let corner = (4_800..5_700).fold(0.0f32, |m, i| m.max((clean[i] - 2.0 * clean[i - 1] + clean[i - 2]).abs()));
+    assert!(corner < 0.002, "second difference {corner} around the switch");
 }
 
 #[test]
@@ -265,10 +272,10 @@ fn reordering_is_independent_of_the_block_size() {
 
 #[test]
 fn dragging_a_switched_off_stage_changes_nothing() {
-    let no_reverb: fn(&mut CoreParams) = |p| p.reverb_enabled = false;
+    let no_reverb: fn(&mut CoreParams) = |p| p.stages.set(Stage::Reverb, false);
     let a = ChainOrder::default();
     assert_eq!(
-        render(64, a, &[(4_800, a.moved(6, 0))], no_reverb),
+        render(64, a, &[(4_800, a.moved(7, 0))], no_reverb),
         render(64, a, &[], no_reverb)
     );
 }
@@ -276,9 +283,7 @@ fn dragging_a_switched_off_stage_changes_nothing() {
 /// Stages with memory only, so silence in must give silence out.
 fn with_memory() -> CoreParams {
     CoreParams {
-        eq_enabled: true,
-        convolver_enabled: true,
-        reverb_enabled: true,
+        stages: StageSet::of(&[Stage::Eq, Stage::Convolver, Stage::Reverb]),
         limiter_enabled: false,
         ..CoreParams::default()
     }
@@ -303,7 +308,7 @@ fn a_stage_switched_back_on_does_not_replay_old_audio() {
             for _ in 0..blocks {
                 let (mut l, mut r) = ([0.0f32; 64], [0.0f32; 64]);
                 run_block(core, ca, cb, &mut l, &mut r);
-                if params.reverb_enabled {
+                if params.stages.contains(Stage::Reverb) {
                     peak = l.iter().chain(&r).fold(peak, |m, x| m.max(x.abs()));
                 }
             }
@@ -320,9 +325,9 @@ fn switching(on: fn(usize) -> bool) -> Vec<f32> {
         let (mut left, mut right) = signal();
         for (i, (l, r)) in left.chunks_mut(64).zip(right.chunks_mut(64)).enumerate() {
             let mut p = params(ChainOrder::default());
-            p.analog_enabled = on(i);
-            p.eq_enabled = on(i);
-            p.live_enabled = on(i);
+            for stage in [Stage::Saturator, Stage::Eq, Stage::Live] {
+                p.stages.set(stage, on(i));
+            }
             core.params = p;
             run_block(core, ca, cb, l, r);
         }
@@ -340,7 +345,7 @@ fn switching_a_stage_while_playing_does_not_click() {
 
 #[test]
 fn a_second_change_during_the_fade_wins() {
-    let (a, b, c) = (ChainOrder::default(), reversed(), ChainOrder::default().moved(6, 0));
+    let (a, b, c) = (ChainOrder::default(), reversed(), ChainOrder::default().moved(7, 0));
     assert_eq!(
         render(64, a, &[(4_800, b), (4_864, c)], |_| {}),
         render(64, a, &[(4_800, c)], |_| {})

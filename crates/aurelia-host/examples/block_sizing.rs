@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use aurelia_core::{
     AureliaCore, BypassLiveNode, CoreParams, DEFAULT_HEAD_LEN, EqBand, HybridNupcConvolver,
-    fdn_workspace_len,
+    fdn_workspace_len, Stage, StageSet,
 };
 use aurelia_host::RtFftBackend;
 use rtconv_simd::fft::Backend as SimdBackend;
@@ -95,13 +95,8 @@ fn main() {
         ..CoreParams::default()
     };
     let full = CoreParams {
-        analog_enabled: true,
-        eq_enabled: true,
-        convolver_enabled: true,
-        live_enabled: false,
-        crossfeed_enabled: true,
-        widener_enabled: true,
-        reverb_enabled: true,
+        stages: StageSet::of(&Stage::ALL),
+        leveler_enabled: true,
         limiter_enabled: true,
         dither_enabled: true,
         post_gain_lin: 1.5,
@@ -131,15 +126,18 @@ fn main() {
     println!("core state            : {:6} KiB", size_of::<AureliaCore>() / 1024);
 
     println!("\nOne stage at a time, 192 frames, mean load % of one core");
-    let stages: [(&str, CoreParams, usize); 10] = [
+    let stages: [(&str, CoreParams, usize); 13] = [
         ("empty chain", off, 64),
-        ("saturator", CoreParams { analog_enabled: true, ..off }, 64),
-        ("EQ, 10 bands", CoreParams { eq_enabled: true, ..off }, 64),
-        ("convolver 4096", CoreParams { convolver_enabled: true, ..off }, 4096),
-        ("convolver 65536", CoreParams { convolver_enabled: true, ..off }, 65_536),
-        ("crossfeed", CoreParams { crossfeed_enabled: true, ..off }, 64),
-        ("widener", CoreParams { widener_enabled: true, ..off }, 64),
-        ("reverb", CoreParams { reverb_enabled: true, ..off }, 64),
+        ("saturator", CoreParams { stages: StageSet::of(&[Stage::Saturator]), ..off }, 64),
+        ("EQ, 10 bands", CoreParams { stages: StageSet::of(&[Stage::Eq]), ..off }, 64),
+        ("convolver 4096", CoreParams { stages: StageSet::of(&[Stage::Convolver]), ..off }, 4096),
+        ("convolver 65536", CoreParams { stages: StageSet::of(&[Stage::Convolver]), ..off }, 65_536),
+        ("virtual bass", CoreParams { stages: StageSet::of(&[Stage::VirtualBass]), ..off }, 64),
+        ("crossfeed", CoreParams { stages: StageSet::of(&[Stage::Crossfeed]), ..off }, 64),
+        ("widener", CoreParams { stages: StageSet::of(&[Stage::Widener]), ..off }, 64),
+        ("reverb", CoreParams { stages: StageSet::of(&[Stage::Reverb]), ..off }, 64),
+        ("compressor", CoreParams { stages: StageSet::of(&[Stage::Compressor]), ..off }, 64),
+        ("leveler", CoreParams { leveler_enabled: true, ..off }, 64),
         ("true-peak limiter", CoreParams { limiter_enabled: true, post_gain_lin: 1.5, ..off }, 64),
         ("dither", CoreParams { dither_enabled: true, ..off }, 64),
     ];

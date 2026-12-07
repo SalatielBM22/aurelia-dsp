@@ -8,8 +8,13 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::time::Instant;
 
-use aurelia_core::{AureliaCore, CoreParams, HybridNupcConvolver, fdn_workspace_len};
-use aurelia_host::{AtomicCoreParams, FaustBackend, FaustLiveNode, RtFftBackend};
+use aurelia_core::{
+    AureliaCore, CoreParams, DitherProfile, EqBand, HybridNupcConvolver, ParametricEqBank, Stage,
+    StageSet, fdn_workspace_len,
+};
+use aurelia_host::{
+    AtomicCoreParams, Command, Engine, FaustBackend, FaustLiveNode, RtFftBackend, StereoIr,
+};
 use rtconv_simd::fft::Backend as SimdBackend;
 
 thread_local! {
@@ -58,13 +63,8 @@ fn full_chain_never_touches_the_heap_while_processing() {
         let mut ws = vec![0.0; fdn_workspace_len(FS)];
         let mut core = AureliaCore::prepare(FS, &mut ws).unwrap();
         let published = AtomicCoreParams::new(CoreParams {
-            analog_enabled: true,
-            eq_enabled: true,
-            convolver_enabled: true,
-            live_enabled: true,
-            crossfeed_enabled: true,
-            widener_enabled: true,
-            reverb_enabled: true,
+            stages: StageSet::of(&Stage::ALL),
+            leveler_enabled: true,
             limiter_enabled: true,
             dither_enabled: true,
             post_gain_lin: 1.2,
@@ -84,8 +84,9 @@ fn full_chain_never_touches_the_heap_while_processing() {
                     // The UI drags a module and toggles two others while audio runs.
                     let mut p = published.load();
                     p.order = p.order.moved(0, 6);
-                    p.convolver_enabled = !p.convolver_enabled;
-                    p.live_enabled = !p.live_enabled;
+                    for stage in [Stage::Convolver, Stage::Live] {
+                        p.stages.set(stage, !p.stages.contains(stage));
+                    }
                     published.store(p);
                 }
                 core.params = published.load();
@@ -110,6 +111,81 @@ fn full_chain_never_touches_the_heap_while_processing() {
             slowest * 1e3,
             BLOCK as f64 / FS * 1e3
         );
+        assert_eq!(calls, 0);
+    }
+}
+
+/// Every kind of change, including new impulse responses and Faust programs, reaches the engine
+/// without the audio side touching the heap.
+#[test]
+fn the_engine_takes_every_command_without_touching_the_heap() {
+    const FS: f64 = 48_000.0;
+    const BLOCK: usize = 256;
+    for backend in [FaustBackend::Interp, FaustBackend::Cranelift] {
+        let name = format!("{backend:?}");
+        let program = |gain: f32| {
+            let source = format!("g = hslider(\"gain\", {gain}, 0, 1, 0.01); process = *(g), *(g);");
+            let node = FaustLiveNode::from_source("g", &source, FS, BLOCK, backend)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+            Command::LiveNode(Some(Box::new(node)))
+        };
+        let response = |len: usize| {
+            let ir: Vec<f32> = (0..len).map(|i| 0.5 * (-(i as f32) / 300.0).exp()).collect();
+            Command::ImpulseResponse(Some(Box::new(StereoIr::new(&ir, &ir).unwrap())))
+        };
+        let param = |stage: Stage, name: &str, value: f32| {
+            Command::Param { stage, index: stage.param_index(name).unwrap(), value }
+        };
+        let params = CoreParams {
+            stages: StageSet::of(&Stage::ALL),
+            leveler_enabled: true,
+            dither_enabled: true,
+            ..CoreParams::default()
+        };
+        let mut bank = ParametricEqBank::new();
+        bank.configure_bands(FS, &[EqBand { enabled: true, gain_db: 4.0, ..EqBand::default() }]);
+        let (mut engine, mut ctl) = Engine::new(FS);
+        let mut changes = vec![
+            vec![Command::Params(params), program(0.5), response(2_000)],
+            vec![Command::Eq(Box::new(bank)), param(Stage::Saturator, "drive", 3.0)],
+            vec![param(Stage::Crossfeed, "cutoff", 650.0), param(Stage::Widener, "width", 1.2)],
+            vec![param(Stage::Reverb, "wet", 0.2), Command::ResetLoudness],
+            vec![param(Stage::VirtualBass, "harmonics", -3.0)],
+            vec![param(Stage::Compressor, "high threshold", -30.0), param(Stage::Compressor, "attack", 5.0)],
+            vec![
+                Command::Leveler { target_lufs: -18.0, max_boost_db: 6.0 },
+                Command::Limiter { ceiling_db: -2.0, release_ms: 60.0, lookahead_ms: 3.0 },
+                Command::Dither { bits: 16, profile: DitherProfile::Gesemann48 },
+            ],
+            vec![response(40_000)],
+            vec![program(0.9)],
+            vec![Command::LiveParam { name: "gain".into(), value: 0.25 }],
+            vec![response(500), response(600), program(0.1), program(0.2)],
+            vec![Command::ImpulseResponse(None), Command::LiveNode(None)],
+            vec![Command::Params(CoreParams { order: params.order.moved(0, 7), ..params })],
+        ]
+        .into_iter();
+        let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+        let mut calls = 0;
+        for block in 0..600 {
+            if block % 40 == 0
+                && let Some(batch) = changes.next()
+            {
+                for command in batch {
+                    assert!(ctl.send(command).is_ok());
+                }
+            }
+            for (i, (x, y)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
+                *x = 0.3 * ((block * BLOCK + i) as f32 * 0.07).sin();
+                *y = *x;
+            }
+            let before = HEAP_CALLS.with(Cell::get);
+            engine.process(&mut l, &mut r);
+            calls += HEAP_CALLS.with(Cell::get) - before;
+            assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+        }
+        assert!(changes.next().is_none());
+        println!("engine, Faust {name}: {calls} heap calls in 600 blocks of commands");
         assert_eq!(calls, 0);
     }
 }

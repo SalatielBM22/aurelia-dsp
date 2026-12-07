@@ -8,6 +8,10 @@
 
 use core::f64::consts::PI;
 
+mod glide;
+
+use crate::matched;
+use crate::module::{DspModule, Param};
 use crate::simd::{flush_denormal, flush_denormal_f64};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +37,9 @@ pub enum FilterFamily {
     Butterworth,
     LinkwitzRiley,
     Bessel,
+    /// `Peak`, `LowShelf` and `HighShelf` follow their analog curve up to Nyquist instead of the
+    /// bilinear-transform (RBJ) one. Other modes behave as with `Butterworth`.
+    Matched,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,6 +260,21 @@ impl RbjBiquadStereo {
         self.b2 = b2 * inv_a0;
         self.a1 = a1 * inv_a0;
         self.a2 = a2 * inv_a0;
+    }
+
+    /// [`Self::set_params`] with the analog-matched design for bells and shelves.
+    pub fn set_matched(&mut self, fs: f64, mode: EqMode, freq_hz: f64, q: f64, gain_db: f64) {
+        if mode != EqMode::Bypass && !all_finite(&[fs, freq_hz, q, gain_db]) {
+            return;
+        }
+        let fs_c = fs.max(8_000.0);
+        let w0 = 2.0 * PI * freq_hz.clamp(10.0, fs_c * 0.49) / fs_c;
+        let Some([b0, b1, b2, a1, a2]) = matched::design(mode, w0, q.clamp(0.1, 24.0), gain_db) else {
+            self.set_params(fs, mode, freq_hz, q, gain_db);
+            return;
+        };
+        self.mode = mode;
+        (self.b0, self.b1, self.b2, self.a1, self.a2) = (b0, b1, b2, a1, a2);
     }
 
     pub fn response_at(&self, fs: f64, f_hz: f64) -> (f64, f64) {
@@ -483,6 +505,7 @@ pub const MAX_EQ_BANDS: usize = 64;
 pub struct ParametricEqBank {
     bands: [RbjBiquadStereo; MAX_EQ_BANDS],
     active_bands: usize,
+    glide: glide::Glide,
 }
 
 impl Default for ParametricEqBank {
@@ -507,6 +530,7 @@ impl ParametricEqBank {
                 s2_r: 0.0,
             }; MAX_EQ_BANDS],
             active_bands: 0,
+            glide: glide::Glide::REST,
         }
     }
 
@@ -520,6 +544,7 @@ impl ParametricEqBank {
         gain_db: f64,
     ) {
         if index < MAX_EQ_BANDS {
+            self.finish_glide();
             self.bands[index].set_params(fs, mode, freq_hz, q, gain_db);
             if mode != EqMode::Bypass && index + 1 > self.active_bands {
                 self.active_bands = index + 1;
@@ -531,6 +556,7 @@ impl ParametricEqBank {
         if !fs.is_finite() {
             return self.active_bands;
         }
+        self.finish_glide();
         let mut idx = 0usize;
         for b in eq_bands {
             if !b.enabled || b.mode == EqMode::Bypass || !all_finite(&[b.freq_hz, b.q, b.gain_db]) {
@@ -538,7 +564,7 @@ impl ParametricEqBank {
             }
             match b.mode {
                 EqMode::Lowpass | EqMode::Highpass => match b.family {
-                    FilterFamily::Butterworth => {
+                    FilterFamily::Butterworth | FilterFamily::Matched => {
                         let sections = b.order.sos_count();
                         for k in 0..sections {
                             if idx >= MAX_EQ_BANDS {
@@ -600,7 +626,12 @@ impl ParametricEqBank {
                 },
                 _ => {
                     if idx < MAX_EQ_BANDS {
-                        self.bands[idx].set_params(fs, b.mode, b.freq_hz, b.q, b.gain_db);
+                        let section = &mut self.bands[idx];
+                        if b.family == FilterFamily::Matched {
+                            section.set_matched(fs, b.mode, b.freq_hz, b.q, b.gain_db);
+                        } else {
+                            section.set_params(fs, b.mode, b.freq_hz, b.q, b.gain_db);
+                        }
                         idx += 1;
                     }
                 }
@@ -611,6 +642,21 @@ impl ParametricEqBank {
         }
         self.active_bands = idx;
         idx
+    }
+
+    /// Takes over the filters of a bank designed elsewhere (off the audio thread) and keeps the
+    /// signal history, so that a band can be moved while audio runs.
+    pub fn copy_coefficients_from(&mut self, design: &ParametricEqBank) {
+        for (i, (mine, new)) in self.bands.iter_mut().zip(&design.bands).enumerate() {
+            (mine.mode, mine.b0, mine.b1, mine.b2, mine.a1, mine.a2) =
+                (new.mode, new.b0, new.b1, new.b2, new.a1, new.a2);
+            // A section that was not running holds history from some earlier use.
+            if i >= self.active_bands {
+                mine.reset();
+            }
+        }
+        self.active_bands = design.active_bands;
+        self.glide.stop();
     }
 
     pub fn combined_response_at(&self, fs: f64, f_hz: f64) -> (f64, f64) {
@@ -637,6 +683,7 @@ impl ParametricEqBank {
     }
 
     pub fn reset(&mut self) {
+        self.finish_glide();
         for b in &mut self.bands {
             b.reset();
         }
@@ -646,6 +693,21 @@ impl ParametricEqBank {
         for b in &mut self.bands[..self.active_bands] {
             b.process_in_place(left, right);
         }
+    }
+}
+
+impl ParametricEqBank {
+    /// The bank has no scalar controls: it takes whole designs.
+    pub const PARAMS: &'static [Param] = &[];
+}
+
+impl DspModule for ParametricEqBank {
+    fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.process_in_place(left, right);
+    }
+
+    fn reset(&mut self) {
+        Self::reset(self);
     }
 }
 

@@ -92,6 +92,13 @@ impl LiveDspNode for FaustLiveNode {
         }
     }
 
+    fn set_control(&mut self, name: &str, value: f64) -> bool {
+        // Looked up first: the error `set_param` builds for a bad name allocates.
+        value.is_finite()
+            && self.dsp.param(name).is_some_and(|p| p.kind.is_writable())
+            && self.set_param(name, value).is_ok()
+    }
+
     fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32]) {
         let total = left.len().min(right.len());
         let n_in = self.dsp.get_num_inputs();

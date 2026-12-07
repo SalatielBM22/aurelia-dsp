@@ -4,34 +4,7 @@
 //! Order of the movable stages: the first one receives the input, as on a console channel.
 //! The second half of this file is how [`AureliaCore`] runs that order.
 
-use crate::{AureliaCore, LiveDspNode, StereoConvolverPair, scrub};
-
-/// A stage the host can move. The limiter and the dither are always last and are not listed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stage {
-    Saturator,
-    Eq,
-    Convolver,
-    Live,
-    Crossfeed,
-    Widener,
-    Reverb,
-}
-
-pub const STAGE_COUNT: usize = 7;
-
-impl Stage {
-    /// Every stage, in the default order.
-    pub const ALL: [Self; STAGE_COUNT] = [
-        Self::Saturator,
-        Self::Eq,
-        Self::Convolver,
-        Self::Live,
-        Self::Crossfeed,
-        Self::Widener,
-        Self::Reverb,
-    ];
-}
+use crate::{AureliaCore, LiveDspNode, STAGE_COUNT, Stage, StageSet, StereoConvolverPair, scrub};
 
 /// A permutation of [`Stage::ALL`], from input to output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,12 +63,12 @@ impl ChainOrder {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Layout {
     order: ChainOrder,
-    on: u16,
+    on: StageSet,
 }
 
 impl Layout {
     fn has(self, stage: Stage) -> bool {
-        self.on & (1 << stage as u16) != 0
+        self.on.contains(stage)
     }
 
     /// The stages that process audio, input first.
@@ -121,8 +94,43 @@ fn ramp(left: &mut [f32], right: &mut [f32], gain: impl Fn(usize) -> f32) {
 }
 
 impl AureliaCore<'_> {
+    /// Whether the stage is processing audio. Nothing is until the first block.
+    pub(crate) fn is_running(&self, stage: Stage) -> bool {
+        self.active.is_some_and(|a| a.has(stage))
+    }
+
+    /// Asks for the fade of a change of order around `stage`, so that the host can replace what
+    /// it runs (impulse response, live node) while the output is silent. Does nothing, and nothing
+    /// needs to be awaited, when the stage is not running.
+    pub fn dip(&mut self, stage: Stage) {
+        if self.is_running(stage) {
+            self.dip = true;
+        }
+    }
+
+    /// While a [`Self::dip`] has not reached silence: how many samples to process, at most, before
+    /// asking again. `None` once the replacement can be made (or if none was asked for).
+    pub fn dip_remaining(&self) -> Option<usize> {
+        let hold = self.active.map_or(0, |a| self.settle(a));
+        self.dip.then(|| match self.fade {
+            Fade::Steady => self.fade_len,
+            Fade::Out(k) => self.fade_len - k,
+            Fade::In(k) => self.fade_len + hold - k,
+        })
+    }
+
+    /// Samples the running modules' filters need to settle after a change. The output stays muted
+    /// that long before fading back in, or their delay would carry the jump past the muted point.
+    fn settle(&self, layout: Layout) -> usize {
+        let latency: f32 = layout.running().filter_map(|s| self.module(s)).map(|m| m.latency()).sum();
+        if latency > 0.0 { (2.0 * latency) as usize + 1 } else { 0 }
+    }
+
     /// Runs the movable stages, fading around a change of order or switches so that it does not
     /// click.
+    // shortcut: the stages keep their state across the change, so tails survive, but a delay line
+    // also keeps the splice between the old and the new signal and can repeat it once the fade is
+    // over (about -34 dB with a single strong echo); reset the moved stages if that is ever heard.
     pub(crate) fn run_chain<F, L>(
         &mut self,
         l: &mut [f32],
@@ -131,40 +139,45 @@ impl AureliaCore<'_> {
         live_node: &mut Option<&mut L>,
     ) where
         F: rtconv_simd::fft::FftEngine,
-        L: LiveDspNode,
+        L: LiveDspNode + ?Sized,
     {
         let wanted = self.wanted();
         let total = self.fade_len;
         let mut active = *self.active.get_or_insert(wanted);
         let mut done = 0;
         while done < l.len() {
-            if self.fade == Fade::Steady && active != wanted {
+            if self.fade == Fade::Steady && (active != wanted || self.dip) {
                 // Moving a stage that is switched off is inaudible: no dip.
-                if active.running().eq(wanted.running()) {
+                if !self.dip && active.running().eq(wanted.running()) {
                     active = wanted;
                 } else {
                     self.fade = Fade::Out(0);
                 }
             }
             let rest = l.len() - done;
+            let hold = self.settle(active);
             let len = match self.fade {
                 Fade::Steady => rest,
-                Fade::Out(k) | Fade::In(k) => rest.min(total - k),
+                Fade::Out(k) => rest.min(total - k),
+                Fade::In(k) => rest.min(total + hold - k),
             };
             let (sl, sr) = (&mut l[done..done + len], &mut r[done..done + len]);
             let fade = self.fade;
-            let gain = move |i: usize| match fade {
-                Fade::Steady => 1.0,
-                Fade::Out(k) => (total - k - i - 1) as f32 / total as f32,
-                Fade::In(k) => (k + i + 1) as f32 / total as f32,
+            // `delay` postpones the fade-in only.
+            let gain = move |delay: usize| {
+                move |i: usize| match fade {
+                    Fade::Steady => 1.0,
+                    Fade::Out(k) => (total - k - i - 1) as f32 / total as f32,
+                    Fade::In(k) => ((k + i + 1).saturating_sub(delay).min(total)) as f32 / total as f32,
+                }
             };
             // Ramped on the way in as well, so that no delay line records a jump to repeat later.
             if fade != Fade::Steady {
-                ramp(sl, sr, gain);
+                ramp(sl, sr, gain(0));
             }
             self.run_stages(active, sl, sr, convolver_lr, live_node);
             if fade != Fade::Steady {
-                ramp(sl, sr, gain);
+                ramp(sl, sr, gain(hold));
             }
             self.fade = match fade {
                 Fade::Steady => Fade::Steady,
@@ -175,9 +188,10 @@ impl AureliaCore<'_> {
                         self.reset_stage(stage, convolver_lr, live_node);
                     }
                     active = wanted;
+                    self.dip = false;
                     Fade::In(0)
                 }
-                Fade::In(k) if k + len < total => Fade::In(k + len),
+                Fade::In(k) if k + len < total + hold => Fade::In(k + len),
                 Fade::In(_) => Fade::Steady,
             };
             done += len;
@@ -194,12 +208,10 @@ impl AureliaCore<'_> {
         live_node: &mut Option<&mut L>,
     ) where
         F: rtconv_simd::fft::FftEngine,
-        L: LiveDspNode,
+        L: LiveDspNode + ?Sized,
     {
         for stage in layout.running() {
             match stage {
-                Stage::Saturator => self.analog.process_in_place(l, r),
-                Stage::Eq => self.eq.process_in_place(l, r),
                 Stage::Convolver => {
                     if let Some((conv_l, conv_r, tmp_l, tmp_r)) = convolver_lr.as_mut()
                         && !tmp_l.is_empty()
@@ -224,9 +236,11 @@ impl AureliaCore<'_> {
                         scrub(l, r);
                     }
                 }
-                Stage::Crossfeed => self.crossfeed.process_in_place(l, r),
-                Stage::Widener => self.widener.process_in_place(l, r),
-                Stage::Reverb => self.reverb.process_in_place(l, r),
+                _ => {
+                    if let Some(module) = self.module_mut(stage) {
+                        module.process(l, r);
+                    }
+                }
             }
         }
     }
@@ -238,11 +252,9 @@ impl AureliaCore<'_> {
         live_node: &mut Option<&mut L>,
     ) where
         F: rtconv_simd::fft::FftEngine,
-        L: LiveDspNode,
+        L: LiveDspNode + ?Sized,
     {
         match stage {
-            Stage::Saturator => self.analog.reset(),
-            Stage::Eq => self.eq.reset(),
             Stage::Convolver => {
                 if let Some((conv_l, conv_r, ..)) = convolver_lr.as_mut() {
                     conv_l.reset();
@@ -254,29 +266,16 @@ impl AureliaCore<'_> {
                     node.reset();
                 }
             }
-            Stage::Crossfeed => self.crossfeed.reset(),
-            Stage::Widener => self.widener.reset(),
-            Stage::Reverb => self.reverb.reset(),
+            _ => {
+                if let Some(module) = self.module_mut(stage) {
+                    module.reset();
+                }
+            }
         }
     }
 
     /// The layout the parameters ask for.
     fn wanted(&self) -> Layout {
-        let p = &self.params;
-        // Same order as `Stage::ALL`.
-        let switches = [
-            p.analog_enabled,
-            p.eq_enabled,
-            p.convolver_enabled,
-            p.live_enabled,
-            p.crossfeed_enabled,
-            p.widener_enabled,
-            p.reverb_enabled,
-        ];
-        let on = Stage::ALL
-            .iter()
-            .zip(switches)
-            .fold(0, |on, (&s, enabled)| on | (u16::from(enabled) << s as u16));
-        Layout { order: p.order, on }
+        Layout { order: self.params.order, on: self.params.stages }
     }
 }

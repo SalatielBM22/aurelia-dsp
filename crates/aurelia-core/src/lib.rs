@@ -9,18 +9,27 @@
 
 pub mod analog;
 pub mod chain;
+pub mod compressor;
 pub mod convolver;
 pub mod crossfeed;
 pub mod dither;
 pub mod eq;
 pub mod limiter;
 pub mod live;
+pub mod loudness;
+mod matched;
+pub mod module;
+mod oversample;
 pub mod reverb;
 pub mod simd;
+mod smooth;
+mod stages;
+pub mod vbass;
 
 pub use analog::{AnalogSaturator, StereoWidener};
-pub use chain::{ChainOrder, STAGE_COUNT, Stage};
+pub use chain::ChainOrder;
 use chain::{Fade, Layout};
+pub use compressor::{Compressor3, CompressorBand};
 pub use convolver::{DEFAULT_HEAD_LEN, HybridNupcConvolver, HybridNupcMemoryReq, build_nupc_plan};
 pub use crossfeed::{Bs2bCrossfeed, Bs2bPreset};
 pub use dither::{DitherProfile, StereoDither};
@@ -30,7 +39,11 @@ pub use eq::{
 };
 pub use limiter::{MAX_LOOKAHEAD, TruePeakLimiter};
 pub use live::{BypassLiveNode, LiveDspNode};
+pub use loudness::{Leveler, LoudnessMeter};
+pub use module::{DspModule, Param};
 pub use reverb::{FDN_CHANNELS, FdnReverb, fdn_workspace_len, hadamard8_in_place, householder_in_place};
+pub use stages::{STAGE_COUNT, Stage, StageSet};
+pub use vbass::VirtualBass;
 pub use simd::{
     DENORMAL_GUARD, cheap_energy_crossfade, db_to_lin, detect_level, f32_to_q31, flush_denormal,
     lin_to_db, q31_add, q31_mul, q31_to_f32,
@@ -38,13 +51,10 @@ pub use simd::{
 
 #[derive(Clone, Copy, Debug)]
 pub struct CoreParams {
-    pub analog_enabled: bool,
-    pub eq_enabled: bool,
-    pub convolver_enabled: bool,
-    pub live_enabled: bool,
-    pub crossfeed_enabled: bool,
-    pub widener_enabled: bool,
-    pub reverb_enabled: bool,
+    /// The movable stages that run.
+    pub stages: StageSet,
+    /// Automatic leveling of the input, ahead of every stage.
+    pub leveler_enabled: bool,
     pub limiter_enabled: bool,
     pub dither_enabled: bool,
     pub post_gain_lin: f32,
@@ -55,13 +65,8 @@ pub struct CoreParams {
 impl Default for CoreParams {
     fn default() -> Self {
         Self {
-            analog_enabled: false,
-            eq_enabled: false,
-            convolver_enabled: false,
-            live_enabled: false,
-            crossfeed_enabled: false,
-            widener_enabled: false,
-            reverb_enabled: false,
+            stages: StageSet::NONE,
+            leveler_enabled: false,
             limiter_enabled: true,
             dither_enabled: false,
             post_gain_lin: 1.0,
@@ -88,17 +93,23 @@ fn scrub(left: &mut [f32], right: &mut [f32]) {
 
 pub struct AureliaCore<'a> {
     pub params: CoreParams,
+    pub leveler: Leveler,
     pub analog: AnalogSaturator,
     pub eq: ParametricEqBank,
+    pub bass: VirtualBass,
     pub crossfeed: Bs2bCrossfeed,
     pub widener: StereoWidener,
     pub reverb: FdnReverb<'a>,
+    pub compressor: Compressor3,
     pub limiter: TruePeakLimiter,
     pub dither: StereoDither,
     /// Order and switches being run; `None` until the first block, which applies them at once.
     active: Option<Layout>,
     fade: Fade,
     fade_len: usize,
+    /// A fade has been asked for with no change of layout.
+    dip: bool,
+    smoother: smooth::Smoother,
 }
 
 impl<'a> AureliaCore<'a> {
@@ -114,30 +125,39 @@ impl<'a> AureliaCore<'a> {
         };
         Some(Self {
             params: CoreParams::default(),
+            leveler: Leveler::new(fs),
             analog: AnalogSaturator::new(fs),
             eq: ParametricEqBank::new(),
+            bass: VirtualBass::new(fs),
             crossfeed: Bs2bCrossfeed::new(fs, Bs2bPreset::Default),
             widener: StereoWidener::new(fs),
             reverb,
+            compressor: Compressor3::new(fs),
             limiter: TruePeakLimiter::new(fs),
             dither: StereoDither::new(24, dither_profile),
             active: None,
             fade: Fade::Steady,
             // 5 ms down and 5 ms up around a change of order or switches.
             fade_len: ((fs * 0.005) as usize).max(1),
+            dip: false,
+            smoother: smooth::Smoother::new(fs),
         })
     }
 
+    /// Forgets the signal history. Controls keep their values, ramps included.
     pub fn reset(&mut self) {
-        self.analog.reset();
-        self.eq.reset();
-        self.crossfeed.reset();
-        self.widener.reset();
-        self.reverb.reset();
+        self.finish_ramps();
+        self.leveler.reset();
+        for stage in Stage::ALL {
+            if let Some(module) = self.module_mut(stage) {
+                module.reset();
+            }
+        }
         self.limiter.reset();
         self.dither.reset();
         self.active = None;
         self.fade = Fade::Steady;
+        self.dip = false;
     }
 
     pub fn process_f32_planar<F, L>(
@@ -148,7 +168,7 @@ impl<'a> AureliaCore<'a> {
         mut live_node: Option<&mut L>,
     ) where
         F: rtconv_simd::fft::FftEngine,
-        L: LiveDspNode,
+        L: LiveDspNode + ?Sized,
     {
         let n = left.len().min(right.len());
         if n == 0 {
@@ -159,16 +179,25 @@ impl<'a> AureliaCore<'a> {
         // Neither the host nor a live script may push NaN or infinity into the filters or the DAC.
         scrub(l, r);
 
-        self.run_chain(l, r, &mut convolver_lr, &mut live_node);
-        if self.params.limiter_enabled {
-            self.limiter.process_in_place(l, r, self.params.post_gain_lin);
-        } else if (self.params.post_gain_lin - 1.0).abs() > 1e-6 {
-            let level = detect_level();
-            simd::scale_in_place(level, l, self.params.post_gain_lin);
-            simd::scale_in_place(level, r, self.params.post_gain_lin);
-        }
-        if self.params.dither_enabled {
-            self.dither.process_in_place(l, r);
+        let mut done = 0;
+        while done < n {
+            let len = self.advance_ramps(n - done);
+            let (l, r) = (&mut l[done..done + len], &mut r[done..done + len]);
+            let fresh = self.active.is_none();
+            self.leveler.process_in_place(l, r, self.params.leveler_enabled);
+            self.run_chain(l, r, &mut convolver_lr, &mut live_node);
+            let gain = self.ramp_post_gain(fresh, l, r);
+            if self.params.limiter_enabled {
+                self.limiter.process_in_place(l, r, gain);
+            } else if (gain - 1.0).abs() > 1e-6 {
+                let level = detect_level();
+                simd::scale_in_place(level, l, gain);
+                simd::scale_in_place(level, r, gain);
+            }
+            if self.params.dither_enabled {
+                self.dither.process_in_place(l, r);
+            }
+            done += len;
         }
     }
 
@@ -182,7 +211,7 @@ impl<'a> AureliaCore<'a> {
         mut live_node: Option<&mut L>,
     ) where
         F: rtconv_simd::fft::FftEngine,
-        L: LiveDspNode,
+        L: LiveDspNode + ?Sized,
     {
         let n = left_q31.len().min(right_q31.len());
         let step = scratch_l.len().min(scratch_r.len());

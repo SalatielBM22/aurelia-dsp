@@ -90,41 +90,56 @@ impl TruePeakDetector4x {
     }
 }
 
+/// Maximum of the last `len` values in amortised constant time: a ring holding, oldest first,
+/// only the values that can still become the maximum, so they never increase.
 #[derive(Clone, Copy)]
-struct StaticPeakHold {
-    buf: [f32; MAX_LOOKAHEAD + 1],
+struct PeakHold {
+    value: [f32; MAX_LOOKAHEAD + 1],
+    born: [u32; MAX_LOOKAHEAD + 1],
     head: usize,
+    count: usize,
+    now: u32,
     len: usize,
 }
 
-impl StaticPeakHold {
+impl PeakHold {
     fn new(len: usize) -> Self {
         Self {
-            buf: [0.0; MAX_LOOKAHEAD + 1],
+            value: [0.0; MAX_LOOKAHEAD + 1],
+            born: [0; MAX_LOOKAHEAD + 1],
             head: 0,
+            count: 0,
+            now: 0,
             len: len.clamp(1, MAX_LOOKAHEAD + 1),
         }
     }
 
     fn reset(&mut self) {
-        self.buf = [0.0; MAX_LOOKAHEAD + 1];
-        self.head = 0;
+        (self.head, self.count, self.now) = (0, 0, 0);
+    }
+
+    #[inline]
+    fn slot(&self, i: usize) -> usize {
+        let at = self.head + i;
+        if at > MAX_LOOKAHEAD { at - (MAX_LOOKAHEAD + 1) } else { at }
     }
 
     #[inline]
     fn push_and_max(&mut self, v: f32) -> f32 {
-        self.buf[self.head] = v;
-        self.head += 1;
-        if self.head >= self.len {
-            self.head = 0;
+        // One value enters per call, so at most one leaves the window.
+        if self.count > 0 && self.now.wrapping_sub(self.born[self.head]) >= self.len as u32 {
+            self.head = self.slot(1);
+            self.count -= 1;
         }
-        let mut m = 0.0f32;
-        for &s in &self.buf[..self.len] {
-            if s > m {
-                m = s;
-            }
+        while self.count > 0 && self.value[self.slot(self.count - 1)] <= v {
+            self.count -= 1;
         }
-        m
+        let at = self.slot(self.count);
+        self.value[at] = v;
+        self.born[at] = self.now;
+        self.count += 1;
+        self.now = self.now.wrapping_add(1);
+        self.value[self.head]
     }
 }
 
@@ -140,7 +155,7 @@ pub struct TruePeakLimiter {
     delay_l: [f32; MAX_LOOKAHEAD],
     delay_r: [f32; MAX_LOOKAHEAD],
     delay_pos: usize,
-    peak_hold: StaticPeakHold,
+    peak_hold: PeakHold,
     env_gain: f32,
     ramp: [f32; MAX_LOOKAHEAD],
     ramp_pos: usize,
@@ -163,7 +178,7 @@ impl TruePeakLimiter {
             delay_l: [0.0; MAX_LOOKAHEAD],
             delay_r: [0.0; MAX_LOOKAHEAD],
             delay_pos: 0,
-            peak_hold: StaticPeakHold::new(MIN_LOOKAHEAD + 1),
+            peak_hold: PeakHold::new(MIN_LOOKAHEAD + 1),
             env_gain: 1.0,
             ramp: [1.0; MAX_LOOKAHEAD],
             ramp_pos: 0,
@@ -183,10 +198,15 @@ impl TruePeakLimiter {
     }
 
     /// A call with any non-finite argument is ignored: a NaN ceiling would switch limiting off.
+    ///
+    /// Ceiling and release may change while audio runs; for up to the lookahead after the ceiling
+    /// is lowered, the output may still reach the old one. A new lookahead (or sample rate)
+    /// empties the delay line.
     pub fn configure(&mut self, fs: f64, ceiling_db: f32, release_ms: f32, lookahead_ms: f32) {
         if !(fs.is_finite() && [ceiling_db, release_ms, lookahead_ms].iter().all(|v| v.is_finite())) {
             return;
         }
+        let rate_changed = self.fs != fs.max(8_000.0);
         self.fs = fs.max(8_000.0);
         self.ceiling_db = ceiling_db.clamp(-24.0, 0.0);
         self.ceiling_lin = db_to_lin(self.ceiling_db - 0.06);
@@ -195,10 +215,12 @@ impl TruePeakLimiter {
 
         let la = (libm::roundf((lookahead_ms.clamp(0.5, 5.0) * (self.fs as f32)) / 1000.0) as usize)
             .clamp(MIN_LOOKAHEAD, MAX_LOOKAHEAD);
-        self.lookahead_samples = la;
-        self.ramp_len = la - (DETECTOR_SPAN - 1);
-        self.peak_hold = StaticPeakHold::new(la + 1);
-        self.reset();
+        if la != self.lookahead_samples || rate_changed {
+            self.lookahead_samples = la;
+            self.ramp_len = la - (DETECTOR_SPAN - 1);
+            self.peak_hold = PeakHold::new(la + 1);
+            self.reset();
+        }
     }
 
     pub fn set_sample_rate(&mut self, fs: f64) {
@@ -305,5 +327,32 @@ impl TruePeakLimiter {
             }
         }
         20.0 * libm::log10f(peak.max(1e-18))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_peak_hold_matches_a_full_rescan() {
+        for len in [1, 2, 25, 121, MAX_LOOKAHEAD + 1] {
+            let mut hold = PeakHold::new(len);
+            // Starts just short of wrapping its sample counter.
+            hold.now = u32::MAX - 500;
+            let mut history = [0.0f32; 4096];
+            let mut state = 7u32;
+            for i in 0..history.len() {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                history[i] = match (i / 600) % 3 {
+                    // Noise with repeats, a long fall that fills the ring, and a long rise.
+                    0 => (state >> 29) as f32,
+                    1 => 600.0 - (i % 600) as f32,
+                    _ => (i % 600) as f32,
+                };
+                let expected = history[i.saturating_sub(len - 1)..=i].iter().fold(0.0f32, |m, &v| m.max(v));
+                assert_eq!(hold.push_and_max(history[i]), expected, "len {len}, sample {i}");
+            }
+        }
     }
 }

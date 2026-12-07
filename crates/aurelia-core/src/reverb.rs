@@ -5,8 +5,11 @@
 //! Zero-allocation 8-Channel Feedback Delay Network (FDN) Reverb (`#![no_std]`, `#![forbid(unsafe_code)]`).
 //!
 //! Uses orthogonal `Hadamard` and `Householder` diffusion matrices from Signalsmith DSP (`mix.h`, MIT)
-//! with caller-owned delay memory (`&mut [f32]`), per-line 1-pole damping filters, and denormal guards.
+//! with caller-owned delay memory (`&mut [f32]`), per-line first-order damping shelves, and
+//! denormal guards. Each line's loss in dB is proportional to its length (Jot & Chaigne, AES 90th
+//! Conv., 1991), so the lines decay at one rate.
 
+use crate::module::{DspModule, Param};
 use crate::simd::flush_denormal;
 
 /// Number of FDN channels (power of two for orthogonal Hadamard/Householder mixing).
@@ -68,11 +71,14 @@ pub struct FdnReverb<'a> {
     offsets: [usize; FDN_CHANNELS],
     lengths: [usize; FDN_CHANNELS],
     pos: [usize; FDN_CHANNELS],
+    /// `[b0, b1, p]` of each line's shelf `(b0 + b1 z^-1) / (1 - p z^-1)`.
+    damp: [[f32; 3]; FDN_CHANNELS],
     damp_state: [f32; FDN_CHANNELS],
     feedback: [f32; FDN_CHANNELS],
-    damp_coef: f32,
     wet: f32,
     dry: f32,
+    rt60: f32,
+    damp_hz: f32,
     fs: f64,
 }
 
@@ -103,9 +109,11 @@ impl<'a> FdnReverb<'a> {
             pos: [0; FDN_CHANNELS],
             damp_state: [0.0; FDN_CHANNELS],
             feedback: [0.5; FDN_CHANNELS],
-            damp_coef: 0.3,
+            damp: [[1.0, 0.0, 0.0]; FDN_CHANNELS],
             wet: 0.25,
             dry: 0.85,
+            rt60: 1.8,
+            damp_hz: 6500.0,
             fs,
         };
         rv.set_params(1.8, 6500.0, 0.25);
@@ -118,13 +126,28 @@ impl<'a> FdnReverb<'a> {
             return;
         }
         let rt60 = rt60_sec.clamp(0.1, 20.0);
+        self.rt60 = rt60;
+        self.damp_hz = damp_hz.clamp(200.0, 20_000.0);
         for i in 0..FDN_CHANNELS {
             let delay_sec = (self.lengths[i] as f32) / (self.fs as f32);
             self.feedback[i] = libm::powf(10.0, -3.0 * delay_sec / rt60).clamp(0.0, 0.995);
         }
-        let fc = damp_hz.clamp(200.0, (self.fs as f32) * 0.45);
-        self.damp_coef =
-            1.0 - libm::expf(-2.0 * core::f32::consts::PI * fc / (self.fs as f32));
+        // A line of mean length is damped as by a one-pole low-pass at `damp_hz`. Every line's
+        // shelf takes that response, scaled in dB by its length, at DC, `damp_hz` and Nyquist.
+        let fc = f64::from(damp_hz).clamp(200.0, self.fs * 0.45);
+        let wc = 2.0 * core::f64::consts::PI * fc / self.fs;
+        let pole = libm::exp(-wc);
+        let power_fc = (1.0 - pole) * (1.0 - pole) / (1.0 - 2.0 * pole * libm::cos(wc) + pole * pole);
+        let gain_ny = (1.0 - pole) / (1.0 + pole);
+        let mean_len = self.lengths.iter().sum::<usize>() as f64 / FDN_CHANNELS as f64;
+        for (coef, &len) in self.damp.iter_mut().zip(&self.lengths) {
+            let r = len as f64 / mean_len;
+            let (power, ny) = (libm::pow(power_fc, r), libm::pow(gain_ny, r));
+            let k = libm::tan(0.5 * wc) * libm::sqrt((power - ny * ny).max(0.0) / (1.0 - power));
+            let p = (1.0 - k) / (1.0 + k);
+            let (dc, top) = (1.0 - p, ny * (1.0 + p));
+            *coef = [(0.5 * (dc + top)) as f32, (0.5 * (dc - top)) as f32, p as f32];
+        }
         let w = wet_mix.clamp(0.0, 1.0);
         self.wet = w;
         self.dry = 1.0 - w * 0.5;
@@ -138,9 +161,6 @@ impl<'a> FdnReverb<'a> {
 
     pub fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32]) {
         let n = left.len().min(right.len());
-        let damp = self.damp_coef;
-        let one_minus_damp = 1.0 - damp;
-
         for idx in 0..n {
             let in_l = flush_denormal(left[idx]);
             let in_r = flush_denormal(right[idx]);
@@ -148,8 +168,9 @@ impl<'a> FdnReverb<'a> {
             let mut taps = [0.0f32; FDN_CHANNELS];
             for ch in 0..FDN_CHANNELS {
                 let raw = self.workspace[self.offsets[ch] + self.pos[ch]];
-                let filtered = flush_denormal(raw * damp + self.damp_state[ch] * one_minus_damp);
-                self.damp_state[ch] = filtered;
+                let [b0, b1, p] = self.damp[ch];
+                let filtered = flush_denormal(raw * b0 + self.damp_state[ch]);
+                self.damp_state[ch] = flush_denormal(raw * b1 + filtered * p);
                 taps[ch] = filtered * self.feedback[ch];
             }
 
@@ -170,6 +191,41 @@ impl<'a> FdnReverb<'a> {
 
             left[idx] = in_l * self.dry + wet_l * self.wet;
             right[idx] = in_r * self.dry + wet_r * self.wet;
+        }
+    }
+}
+
+impl FdnReverb<'_> {
+    pub const PARAMS: &'static [Param] = &[
+        Param::new("decay", "s", 0.1, 20.0, 1.8),
+        Param::new("damping", "Hz", 200.0, 20_000.0, 6500.0),
+        Param::new("wet", "", 0.0, 1.0, 0.25),
+    ];
+}
+
+impl DspModule for FdnReverb<'_> {
+    fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.process_in_place(left, right);
+    }
+
+    fn reset(&mut self) {
+        Self::reset(self);
+    }
+
+    fn params(&self) -> &'static [Param] {
+        Self::PARAMS
+    }
+
+    fn get(&self, index: usize) -> f32 {
+        [self.rt60, self.damp_hz, self.wet].get(index).copied().unwrap_or(0.0)
+    }
+
+    fn set(&mut self, index: usize, value: f32) {
+        match index {
+            0 => self.set_params(value, self.damp_hz, self.wet),
+            1 => self.set_params(self.rt60, value, self.wet),
+            2 => self.set_params(self.rt60, self.damp_hz, value),
+            _ => {}
         }
     }
 }
