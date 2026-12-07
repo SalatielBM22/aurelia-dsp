@@ -86,7 +86,25 @@ impl ChainOrder {
     }
 }
 
-/// Progress of an order change, in samples done of the current ramp.
+/// An order together with which of its stages are switched on.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Layout {
+    order: ChainOrder,
+    on: u16,
+}
+
+impl Layout {
+    fn has(self, stage: Stage) -> bool {
+        self.on & (1 << stage as u16) != 0
+    }
+
+    /// The stages that process audio, input first.
+    fn running(self) -> impl Iterator<Item = Stage> {
+        self.order.0.into_iter().filter(move |&s| self.has(s))
+    }
+}
+
+/// Progress of a change of layout, in samples done of the current ramp.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Fade {
     Steady,
@@ -103,7 +121,8 @@ fn ramp(left: &mut [f32], right: &mut [f32], gain: impl Fn(usize) -> f32) {
 }
 
 impl AureliaCore<'_> {
-    /// Runs the movable stages, fading around a change of order so that it does not click.
+    /// Runs the movable stages, fading around a change of order or switches so that it does not
+    /// click.
     pub(crate) fn run_chain<F, L>(
         &mut self,
         l: &mut [f32],
@@ -114,16 +133,14 @@ impl AureliaCore<'_> {
         F: rtconv_simd::fft::FftEngine,
         L: LiveDspNode,
     {
-        let wanted = self.params.order;
+        let wanted = self.wanted();
         let total = self.fade_len;
         let mut active = *self.active.get_or_insert(wanted);
         let mut done = 0;
         while done < l.len() {
             if self.fade == Fade::Steady && active != wanted {
                 // Moving a stage that is switched off is inaudible: no dip.
-                let on = |&s: &&Stage| self.is_on(*s);
-                let before = active.stages().iter().filter(on);
-                if before.eq(wanted.stages().iter().filter(on)) {
+                if active.running().eq(wanted.running()) {
                     active = wanted;
                 } else {
                     self.fade = Fade::Out(0);
@@ -135,36 +152,42 @@ impl AureliaCore<'_> {
                 Fade::Out(k) | Fade::In(k) => rest.min(total - k),
             };
             let (sl, sr) = (&mut l[done..done + len], &mut r[done..done + len]);
+            let fade = self.fade;
+            let gain = move |i: usize| match fade {
+                Fade::Steady => 1.0,
+                Fade::Out(k) => (total - k - i - 1) as f32 / total as f32,
+                Fade::In(k) => (k + i + 1) as f32 / total as f32,
+            };
+            // Ramped on the way in as well, so that no delay line records a jump to repeat later.
+            if fade != Fade::Steady {
+                ramp(sl, sr, gain);
+            }
             self.run_stages(active, sl, sr, convolver_lr, live_node);
-            self.fade = match self.fade {
+            if fade != Fade::Steady {
+                ramp(sl, sr, gain);
+            }
+            self.fade = match fade {
                 Fade::Steady => Fade::Steady,
-                Fade::Out(k) => {
-                    ramp(sl, sr, |i| (total - k - i - 1) as f32 / total as f32);
-                    if k + len == total {
-                        active = wanted;
-                        Fade::In(0)
-                    } else {
-                        Fade::Out(k + len)
+                Fade::Out(k) if k + len < total => Fade::Out(k + len),
+                Fade::Out(_) => {
+                    // A stage that was off still holds audio from when it was switched off.
+                    for stage in wanted.running().filter(|&s| !active.has(s)) {
+                        self.reset_stage(stage, convolver_lr, live_node);
                     }
+                    active = wanted;
+                    Fade::In(0)
                 }
-                Fade::In(k) => {
-                    ramp(sl, sr, |i| (k + i + 1) as f32 / total as f32);
-                    if k + len == total {
-                        Fade::Steady
-                    } else {
-                        Fade::In(k + len)
-                    }
-                }
+                Fade::In(k) if k + len < total => Fade::In(k + len),
+                Fade::In(_) => Fade::Steady,
             };
             done += len;
         }
         self.active = Some(active);
     }
 
-    /// Runs the switched-on movable stages in `order`.
     fn run_stages<F, L>(
         &mut self,
-        order: ChainOrder,
+        layout: Layout,
         l: &mut [f32],
         r: &mut [f32],
         convolver_lr: &mut Option<StereoConvolverPair<'_, '_, F>>,
@@ -173,10 +196,7 @@ impl AureliaCore<'_> {
         F: rtconv_simd::fft::FftEngine,
         L: LiveDspNode,
     {
-        for &stage in order.stages() {
-            if !self.is_on(stage) {
-                continue;
-            }
+        for stage in layout.running() {
             match stage {
                 Stage::Saturator => self.analog.process_in_place(l, r),
                 Stage::Eq => self.eq.process_in_place(l, r),
@@ -211,15 +231,52 @@ impl AureliaCore<'_> {
         }
     }
 
-    fn is_on(&self, stage: Stage) -> bool {
+    fn reset_stage<F, L>(
+        &mut self,
+        stage: Stage,
+        convolver_lr: &mut Option<StereoConvolverPair<'_, '_, F>>,
+        live_node: &mut Option<&mut L>,
+    ) where
+        F: rtconv_simd::fft::FftEngine,
+        L: LiveDspNode,
+    {
         match stage {
-            Stage::Saturator => self.params.analog_enabled,
-            Stage::Eq => self.params.eq_enabled,
-            Stage::Convolver => self.params.convolver_enabled,
-            Stage::Live => self.params.live_enabled,
-            Stage::Crossfeed => self.params.crossfeed_enabled,
-            Stage::Widener => self.params.widener_enabled,
-            Stage::Reverb => self.params.reverb_enabled,
+            Stage::Saturator => self.analog.reset(),
+            Stage::Eq => self.eq.reset(),
+            Stage::Convolver => {
+                if let Some((conv_l, conv_r, ..)) = convolver_lr.as_mut() {
+                    conv_l.reset();
+                    conv_r.reset();
+                }
+            }
+            Stage::Live => {
+                if let Some(node) = live_node.as_mut() {
+                    node.reset();
+                }
+            }
+            Stage::Crossfeed => self.crossfeed.reset(),
+            Stage::Widener => self.widener.reset(),
+            Stage::Reverb => self.reverb.reset(),
         }
+    }
+
+    /// The layout the parameters ask for.
+    fn wanted(&self) -> Layout {
+        let p = &self.params;
+        // Same order as `Stage::ALL`.
+        let switches = [
+            p.analog_enabled,
+            p.eq_enabled,
+            p.convolver_enabled,
+            p.live_enabled,
+            p.crossfeed_enabled,
+            p.widener_enabled,
+            p.reverb_enabled,
+        ];
+        let on = Stage::ALL
+            .iter()
+            .zip(switches)
+            .fold(0, |on, (&s, enabled)| on | (u16::from(enabled) << s as u16));
+        Layout { order: p.order, on }
     }
 }

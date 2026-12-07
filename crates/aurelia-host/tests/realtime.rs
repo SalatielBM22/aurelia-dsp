@@ -81,9 +81,11 @@ fn full_chain_never_touches_the_heap_while_processing() {
                 }
                 let start = Instant::now();
                 if b % 40 == 39 {
-                    // The UI drags a module while audio runs.
+                    // The UI drags a module and toggles two others while audio runs.
                     let mut p = published.load();
                     p.order = p.order.moved(0, 6);
+                    p.convolver_enabled = !p.convolver_enabled;
+                    p.live_enabled = !p.live_enabled;
                     published.store(p);
                 }
                 core.params = published.load();

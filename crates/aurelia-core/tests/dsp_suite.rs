@@ -561,6 +561,8 @@ fn core_processes_whole_block_when_scratch_is_shorter() {
     // convolver (x2) then post gain (x0.5) = unity, on every sample
     assert!(l.iter().chain(&r).all(|&v| v == 1 << 28));
     core.params.convolver_enabled = false;
+    // A switch fades while audio runs; after a reset it applies from the first sample.
+    core.reset();
     core.process_q31_planar::<MicroFft, BypassLiveNode>(
         &mut l, &mut r, &mut sl, &mut sr, None, None,
     );

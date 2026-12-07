@@ -20,7 +20,7 @@ pub mod simd;
 
 pub use analog::{AnalogSaturator, StereoWidener};
 pub use chain::{ChainOrder, STAGE_COUNT, Stage};
-use chain::Fade;
+use chain::{Fade, Layout};
 pub use convolver::{DEFAULT_HEAD_LEN, HybridNupcConvolver, HybridNupcMemoryReq, build_nupc_plan};
 pub use crossfeed::{Bs2bCrossfeed, Bs2bPreset};
 pub use dither::{DitherProfile, StereoDither};
@@ -95,8 +95,8 @@ pub struct AureliaCore<'a> {
     pub reverb: FdnReverb<'a>,
     pub limiter: TruePeakLimiter,
     pub dither: StereoDither,
-    /// Order being run; `None` until the first block, so the first order applies at once.
-    active: Option<ChainOrder>,
+    /// Order and switches being run; `None` until the first block, which applies them at once.
+    active: Option<Layout>,
     fade: Fade,
     fade_len: usize,
 }
@@ -123,7 +123,7 @@ impl<'a> AureliaCore<'a> {
             dither: StereoDither::new(24, dither_profile),
             active: None,
             fade: Fade::Steady,
-            // 5 ms down and 5 ms up around a change of order.
+            // 5 ms down and 5 ms up around a change of order or switches.
             fade_len: ((fs * 0.005) as usize).max(1),
         })
     }

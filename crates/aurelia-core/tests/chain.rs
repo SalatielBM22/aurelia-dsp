@@ -273,6 +273,71 @@ fn dragging_a_switched_off_stage_changes_nothing() {
     );
 }
 
+/// Stages with memory only, so silence in must give silence out.
+fn with_memory() -> CoreParams {
+    CoreParams {
+        eq_enabled: true,
+        convolver_enabled: true,
+        reverb_enabled: true,
+        limiter_enabled: false,
+        ..CoreParams::default()
+    }
+}
+
+#[test]
+fn a_stage_switched_back_on_does_not_replay_old_audio() {
+    let peak = with_rig(|core, ca, cb| {
+        let (mut left, mut right) = signal();
+        core.params = with_memory();
+        for (l, r) in left.chunks_mut(64).zip(right.chunks_mut(64)) {
+            run_block(core, ca, cb, l, r);
+        }
+        let off = CoreParams {
+            limiter_enabled: false,
+            ..CoreParams::default()
+        };
+        let mut peak = 0.0f32;
+        // Long enough for the fade, then back on with nothing at the input.
+        for (params, blocks) in [(off, 16), (with_memory(), 100)] {
+            core.params = params;
+            for _ in 0..blocks {
+                let (mut l, mut r) = ([0.0f32; 64], [0.0f32; 64]);
+                run_block(core, ca, cb, &mut l, &mut r);
+                if params.reverb_enabled {
+                    peak = l.iter().chain(&r).fold(peak, |m, x| m.max(x.abs()));
+                }
+            }
+        }
+        peak
+    });
+    assert_eq!(peak, 0.0, "audio from before the stages were switched off came back");
+}
+
+/// Saturator, EQ and live node switched together per block. Delay effects stay on: one that is
+/// switched on repeats its own abrupt start later, which is not the switch clicking.
+fn switching(on: fn(usize) -> bool) -> Vec<f32> {
+    with_rig(|core, ca, cb| {
+        let (mut left, mut right) = signal();
+        for (i, (l, r)) in left.chunks_mut(64).zip(right.chunks_mut(64)).enumerate() {
+            let mut p = params(ChainOrder::default());
+            p.analog_enabled = on(i);
+            p.eq_enabled = on(i);
+            p.live_enabled = on(i);
+            core.params = p;
+            run_block(core, ca, cb, l, r);
+        }
+        left
+    })
+}
+
+#[test]
+fn switching_a_stage_while_playing_does_not_click() {
+    let steady = largest_step(&switching(|_| true)).max(largest_step(&switching(|_| false)));
+    // Off at frame 4 800, on again at frame 8 000.
+    let step = largest_step(&switching(|i| !(75..125).contains(&i)));
+    assert!(step < 1.5 * steady, "step {step} against {steady} when steady");
+}
+
 #[test]
 fn a_second_change_during_the_fade_wins() {
     let (a, b, c) = (ChainOrder::default(), reversed(), ChainOrder::default().moved(6, 0));
