@@ -66,38 +66,6 @@ fn fft_backend_matches_an_f64_dft_at_every_size() {
 }
 
 #[test]
-fn staged_matches_monolithic_through_the_adapter() {
-    let fft = RtFftBackend::new();
-    assert!(fft.supports_staged_fft());
-    let relative = |a: &[f32], b: &[f32]| {
-        let error: f64 = a.iter().zip(b).map(|(&x, &y)| f64::from(x - y).powi(2)).sum();
-        let power: f64 = a.iter().map(|&x| f64::from(x).powi(2)).sum();
-        db(error / power)
-    };
-    for size in FftSize::ALL {
-        let (n, bins) = (size.len(), size.spectrum_bins());
-        let x = noise(n, 11);
-        let mut scratch = vec![0.0f32; fft.scratch_len_f32(size)];
-        let (mut re, mut im) = (vec![0.0f32; bins], vec![0.0f32; bins]);
-        fft.rfft_forward(size, &x, &mut re, &mut im, &mut scratch).unwrap();
-        let (mut sre, mut sim) = (vec![0.0f32; bins], vec![0.0f32; bins]);
-        for step in 0..fft.staged_forward_steps(size) {
-            fft.rfft_forward_step(size, step, &x, &mut sre, &mut sim, &mut scratch).unwrap();
-        }
-        let forward = relative(&re, &sre).max(relative(&im, &sim));
-
-        let (mut y, mut sy) = (vec![0.0f32; n], vec![0.0f32; n]);
-        fft.rfft_inverse(size, &re, &im, &mut y, &mut scratch).unwrap();
-        for step in 0..fft.staged_inverse_steps(size) {
-            fft.rfft_inverse_step(size, step, &mut sre, &mut sim, &mut sy, &mut scratch).unwrap();
-        }
-        let inverse = relative(&y, &sy);
-        println!("staged vs monolithic N={n}: forward {forward:.1} dB, inverse {inverse:.1} dB");
-        assert!(forward < -120.0 && inverse < -120.0, "N={n}");
-    }
-}
-
-#[test]
 fn rtfft_convolver_matches_f64_direct_convolution() {
     let x = noise(24_576, 7);
     for len in [65usize, 4097, 20_000] {

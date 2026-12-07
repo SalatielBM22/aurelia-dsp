@@ -6,21 +6,31 @@
 
 ## Signal Chain
 
-The order is fixed. Each stage is switched by a flag in `CoreParams`; only the limiter is on by default.
+Stages 1 to 7 can be put in any order; the limiter and the dither are always last. The list below is the default. Each stage is switched by a flag in `CoreParams`; only the limiter is on by default.
 
 ```text
 input  (NaN/Inf replaced by 0)
-  1  analog saturator
-  2  parametric EQ             up to 64 second-order sections
-  3  convolver                 caller supplies one per channel
-  4  live node                 Faust program or any `LiveDspNode`
-  5  binaural crossfeed
-  6  stereo widener
-  7  FDN reverb
+  1  analog saturator          ┐
+  2  parametric EQ             │ up to 64 second-order sections
+  3  convolver                 │ caller supplies one per channel
+  4  live node                 │ movable: Faust program or any `LiveDspNode`
+  5  binaural crossfeed        │
+  6  stereo widener            │
+  7  FDN reverb                ┘
   8  post gain + true-peak limiter
   9  dither
 output
 ```
+
+`CoreParams::order` is a `ChainOrder`, a validated permutation of the movable stages. A UI strip with the input on top maps to it directly:
+
+```rust
+let mut params = published.load();          // AtomicCoreParams, shared with the audio thread
+params.order = params.order.moved(6, 0);    // drag the reverb to the top
+published.store(params);
+```
+
+A change while audio runs fades to silence over 5 ms, switches, and fades back over 5 ms. Moving a stage that is switched off changes nothing.
 
 `AureliaCore::process_f32_planar` and `process_q31_planar` accept any block length.
 
@@ -57,23 +67,23 @@ cargo run --release -p aurelia-host --example block_sizing # cost per stage and 
 
 ## Block Size
 
-Measured with `block_sizing` on one ARM64 Android phone (2.5 GHz performance core and 2.0 GHz efficiency core, pinned with `taskset`, other processes running), 48 kHz, every native stage enabled, 10-band EQ, no Faust node, 8 s per row. Each cell is *mean load of one core / 99.9th-percentile block as a share of its deadline*.
+Measured with `block_sizing` on one ARM64 Android phone (2.5 GHz performance core and 2.0 GHz efficiency core, pinned with `taskset`, other processes running), 48 kHz, every native stage enabled, 10-band EQ, no Faust node, 8 s per row. Each cell is *mean load of one core / 99.9th-percentile block as a share of its deadline*, the median of three runs.
 
 | Frames | ms | Fast core, IR 4096 | Fast core, IR 65536 | Slow core, IR 4096 | Slow core, IR 65536 |
 | ---: | ---: | :--- | :--- | :--- | :--- |
-| 32 | 0.67 | 4.8 % / 11 % | 5.7 % / 22 % | 20 % / 52 % | 25 % / **106 %** |
-| 64 | 1.33 | 4.7 % / 8 % | 5.7 % / 14 % | 19 % / 36 % | 24 % / 66 % |
-| 128 | 2.67 | 4.7 % / 6 % | 5.6 % / 10 % | 19 % / 34 % | 28 % / 86 % |
-| 192 | 4.00 | 4.7 % / 6 % | 5.5 % / 9 % | 19 % / 28 % | 29 % / 65 % |
-| 256 | 5.33 | 4.7 % / 6 % | 5.7 % / 9 % | 19 % / 28 % | 24 % / 36 % |
-| 512 | 10.67 | 4.7 % / 5 % | 5.5 % / 8 % | 19 % / 25 % | 24 % / 35 % |
-| 1024 | 21.33 | 4.7 % / 5 % | 5.5 % / 7 % | 19 % / 23 % | 24 % / 30 % |
+| 32 | 0.67 | 4.6 % / 11 % | 5.3 % / 17 % | 19 % / **137 %** | 24 % / **157 %** |
+| 64 | 1.33 | 4.5 % / 8 % | 5.8 % / 15 % | 19 % / 86 % | 24 % / 90 % |
+| 128 | 2.67 | 4.5 % / 7 % | 5.1 % / 8 % | 17 % / 32 % | 23 % / 42 % |
+| 192 | 4.00 | 4.5 % / 6 % | 5.7 % / 9 % | 18 % / 44 % | 25 % / 50 % |
+| 256 | 5.33 | 4.5 % / 6 % | 5.1 % / 7 % | 19 % / 39 % | 24 % / 50 % |
+| 512 | 10.67 | 4.5 % / 5 % | 5.1 % / 7 % | 18 % / 59 % | 24 % / 35 % |
+| 1024 | 21.33 | 4.5 % / 5 % | 5.1 % / 7 % | 18 % / 24 % | 25 % / 31 % |
 
-- The mean hardly depends on the block size. The peaks do, because the convolver's large partitions fall into single blocks.
-- With long impulse responses use 256 frames or more. 32 frames missed the deadline on the slow core.
-- The worst single block can be far above the 99.9th percentile on a busy phone (one 256-frame run on the fast core had a block at 115 %).
-- Mean load at 192 frames, fast / slow core: convolver 4096 taps 1.8 / 11 %, 65536 taps 2.6 / 16 %, limiter 1.4 / 2.7 %, 10-band EQ 0.7 / 1.4 %, saturator 0.3 / 1.1 %, reverb 0.2 / 1.1 %, widener 0.2 / 0.6 %, dither 0.2 / 0.8 %, crossfeed 0.1 / 0.2 %.
-- Memory: convolver workspace 134 KiB per channel for 4096 taps and 1.2 MiB for 65536, reverb 60 KiB, core state 10 KiB.
+- The mean hardly depends on the block size. The peaks do.
+- Use 256 frames. Below 128 the slow core is at or past its deadline.
+- Peaks on the slow core differ widely between runs (at 32 frames and 4096 taps, from 40 % to 254 %), and single blocks of many deadlines appeared even on the fast core in one run of three. Other processes are the likely cause (not verified); an app needs buffering that absorbs it.
+- Mean load at 192 frames, fast / slow core: convolver 4096 taps 1.6 / 9.8 %, 65536 taps 2.2 / 15 %, limiter 1.4 / 2.8 %, 10-band EQ 0.7 / 1.4 %, saturator 0.3 / 1.1 %, reverb 0.2 / 1.2 %, widener 0.2 / 0.6 %, dither 0.2 / 0.8 %, crossfeed 0.1 / 0.2 %.
+- Memory: convolver workspace 142 KiB per channel for 4096 taps and 1.25 MiB for 65536, reverb 60 KiB, core state 10 KiB.
 
 ## Verification
 
@@ -99,7 +109,8 @@ Measured limits:
 - Limiter gain modulation leaves spurious tones up to −62 dBFS with a +6 dBFS tone near 20 kHz.
 - Low-frequency Q31 accuracy is set by its 32-bit coefficients (85 dB SNR for a 30 Hz, Q 2 low-pass).
 - There is no loudness meter, so BS.1770 loudness and gating tests do not apply. Nothing was measured on Cortex-M hardware.
-- There is no compressor, expander or gate yet, and the stage order cannot be changed.
+- There is no compressor, expander or gate yet. Each stage exists once in the chain.
+- Switching a stage on or off takes effect at once, without a fade.
 
 ## License
 

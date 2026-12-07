@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! `rtfft` backend implementing `rtconv_simd::FftBackend` (`#![forbid(unsafe_code)]`).
+//!
+//! The staged transforms are deliberately not exposed: with them the partitioned convolver cost
+//! about 18 % more on both core types of the test phone, with no consistent gain in peak time.
 
 use rtconv_simd::{ConvError, FftBackend, FftSize};
 use rtfft::{Backend, FftError, RtFftPlan};
@@ -100,46 +103,6 @@ impl FftBackend for RtFftBackend {
     ) -> Result<(), ConvError> {
         self.plan(size)
             .inverse(spec_re, spec_im, time_out, scratch)
-            .map_err(convert)
-    }
-
-    fn supports_staged_fft(&self) -> bool {
-        true
-    }
-
-    fn staged_forward_steps(&self, size: FftSize) -> usize {
-        self.plan(size).forward_steps()
-    }
-
-    fn staged_inverse_steps(&self, size: FftSize) -> usize {
-        self.plan(size).inverse_steps()
-    }
-
-    fn rfft_forward_step(
-        &self,
-        size: FftSize,
-        step: usize,
-        time_in: &[f32],
-        spec_re: &mut [f32],
-        spec_im: &mut [f32],
-        _scratch: &mut [f32],
-    ) -> Result<(), ConvError> {
-        self.plan(size)
-            .forward_step(step, time_in, spec_re, spec_im)
-            .map_err(convert)
-    }
-
-    fn rfft_inverse_step(
-        &self,
-        size: FftSize,
-        step: usize,
-        spec_re: &mut [f32],
-        spec_im: &mut [f32],
-        time_out: &mut [f32],
-        _scratch: &mut [f32],
-    ) -> Result<(), ConvError> {
-        self.plan(size)
-            .inverse_step(step, spec_re, spec_im, time_out)
             .map_err(convert)
     }
 }
