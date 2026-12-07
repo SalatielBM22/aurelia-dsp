@@ -10,7 +10,7 @@ use std::time::Instant;
 use aurelia_core::{
     AureliaCore, Bs2bPreset, CoreParams, DEFAULT_HEAD_LEN, EqBand, EqMode, FilterFamily,
     FilterOrder, HybridNupcConvolver, ParametricEqBank, TruePeakLimiter, db_to_lin,
-    fdn_workspace_len,
+    fdn_workspace_len, Stage, StageSet,
 };
 use aurelia_host::{
     ArbitraryPhaseSpec, AtomicCoreParams, FaustBackend, FaustLiveNode, FirWindow, RtFftBackend,
@@ -224,13 +224,8 @@ fn main() {
     core.limiter.configure(fs, -1.0, 60.0, 2.5);
 
     let atomic_params = AtomicCoreParams::new(CoreParams {
-        analog_enabled: true,
-        eq_enabled: true,
-        convolver_enabled: true,
-        live_enabled: true,
-        crossfeed_enabled: true,
-        widener_enabled: true,
-        reverb_enabled: true,
+        stages: StageSet::of(&Stage::ALL),
+        leveler_enabled: true,
         limiter_enabled: true,
         dither_enabled: true,
         post_gain_lin: db_to_lin(1.5),

@@ -6,6 +6,7 @@
 
 use core::f64::consts::PI;
 
+use crate::module::{DspModule, Param};
 use crate::simd::{flush_denormal, flush_denormal_f64};
 
 pub const BS2B_DEFAULT_CLEVEL: u32 = 700 | (45 << 16);
@@ -22,6 +23,9 @@ pub enum Bs2bPreset {
 
 #[derive(Clone, Copy, Default)]
 pub struct Bs2bCrossfeed {
+    fs: f64,
+    /// Present cutoff in Hz and feed in dB.
+    setting: [f32; 2],
     a0_lo: f64,
     b1_lo: f64,
     a0_hi: f64,
@@ -52,12 +56,19 @@ impl Bs2bCrossfeed {
         };
         let fcut = (flevel & 0xffff) as f64;
         let level = (((flevel >> 16) & 0xffff) as f64) / 10.0;
+        self.fs = fs;
+        self.setting = [fcut as f32, level as f32];
+        self.design(fcut, level);
+    }
+
+    /// The libbs2b filters for a cutoff in Hz and a feed in dB.
+    fn design(&mut self, fcut: f64, level: f64) {
         let gb_lo = level * -5.0 / 6.0 - 3.0;
         let gb_hi = level / 6.0 - 3.0;
         let g_lo = libm::pow(10.0, gb_lo / 20.0);
         let g_hi = 1.0 - libm::pow(10.0, gb_hi / 20.0);
         let fc_hi = fcut * libm::pow(2.0, (gb_lo - 20.0 * libm::log10(g_hi)) / 12.0);
-        let sr = fs.max(8_000.0);
+        let sr = self.fs.max(8_000.0);
         let x_lo = libm::exp(-2.0 * PI * fcut / sr);
         let x_hi = libm::exp(-2.0 * PI * fc_hi / sr);
         self.b1_lo = x_lo;
@@ -91,6 +102,41 @@ impl Bs2bCrossfeed {
             self.asis[1] = r;
             left[i] = ((self.hi[0] + self.lo[1]) * self.gain) as f32;
             right[i] = ((self.hi[1] + self.lo[0]) * self.gain) as f32;
+        }
+    }
+}
+
+impl Bs2bCrossfeed {
+    /// libbs2b's presets are values of these two: default 700 Hz and 4.5 dB, Cmoy 700 Hz and
+    /// 6 dB, Jan Meier 650 Hz and 9.5 dB.
+    pub const PARAMS: &'static [Param] = &[
+        Param::new("cutoff", "Hz", 300.0, 2000.0, 700.0),
+        Param::new("feed", "dB", 1.0, 15.0, 4.5),
+    ];
+}
+
+impl DspModule for Bs2bCrossfeed {
+    fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.process_in_place(left, right);
+    }
+
+    fn reset(&mut self) {
+        Self::reset(self);
+    }
+
+    fn params(&self) -> &'static [Param] {
+        Self::PARAMS
+    }
+
+    fn get(&self, index: usize) -> f32 {
+        self.setting.get(index).copied().unwrap_or(0.0)
+    }
+
+    fn set(&mut self, index: usize, value: f32) {
+        if let Some(slot) = self.setting.get_mut(index) {
+            *slot = value;
+            let [cutoff, feed] = self.setting;
+            self.design(f64::from(cutoff), f64::from(feed));
         }
     }
 }

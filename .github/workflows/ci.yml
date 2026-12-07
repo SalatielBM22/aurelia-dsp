@@ -42,12 +42,31 @@ jobs:
           for root in crates/aurelia-core/src/lib.rs crates/aurelia-host/src/lib.rs crates/aurelia-cli/src/main.rs; do
             grep -q '#!\[forbid(unsafe_code)\]' "$root" || { echo "Missing forbid(unsafe_code) in $root"; exit 1; }
           done
+      - name: Verify unsafe code stays in aurelia-owned
+        # The one other place is the counting allocator of the real-time test.
+        run: |
+          if grep -rnE '^[^/]*\bunsafe (\{|fn |impl |extern )' crates --include='*.rs' \
+              | grep -v -e '^crates/aurelia-owned/' -e '^crates/aurelia-host/tests/realtime.rs:'; then
+            echo "unsafe code outside aurelia-owned"
+            exit 1
+          fi
       - name: Verify zero third-party trademark names
         run: |
           if grep -rn -i "fabfilter\|pro-q\|proq" crates/ README.md THIRD_PARTY.md Cargo.toml; then
             echo "Found forbidden third-party trademark reference"
             exit 1
           fi
+
+  aurelia-owned-miri:
+    name: aurelia-owned (the only unsafe code) under Miri
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install nightly with Miri
+        run: rustup toolchain install nightly --profile minimal --component miri
+      - name: Miri (use after free, aliasing, leaks)
+        run: cargo +nightly miri test -p aurelia-owned
 
   aurelia-core-nostd:
     name: aurelia-core (#![no_std], bare-metal ARM64/Cortex-M, clippy, DSP tests)

@@ -7,7 +7,7 @@
 //! dBFS follows AES17 (0 dBFS = RMS of a full-scale sine); dBTP is relative to 1.0.
 //! fs = 48 kHz unless stated. Rust formats exact ties to even, as ABNT NBR 5891 requires.
 //!
-//! BS.1770 loudness and gating tests do not apply: the crate has no loudness meter.
+//! BS.1770 loudness and gating tests are in `loudness.rs`.
 
 #![forbid(unsafe_code)]
 
@@ -15,9 +15,10 @@ use core::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use aurelia_core::{
     AnalogSaturator, AureliaCore, BiquadQ31, Bs2bCrossfeed, Bs2bPreset, BypassLiveNode,
+    Compressor3, Leveler,
     DitherProfile, EqBand, EqMode, FdnReverb, FilterFamily, FilterOrder, HybridNupcConvolver,
     ParametricEqBank, RbjBiquadStereo, StereoDither, StereoWidener, TptSvfStereo, TruePeakLimiter,
-    fdn_workspace_len,
+    Stage, StageSet, fdn_workspace_len,
 };
 use rtconv_simd::fft::{Backend as SimdBackend, MicroFft};
 
@@ -223,8 +224,8 @@ fn demo_ir(len: usize) -> Vec<f32> {
         .collect()
 }
 
-const STAGES: [&str; 13] = [
-    "saturator", "eq-bank", "svf-peak", "svf-allpass1", "crossfeed", "widener", "reverb",
+const STAGES: [&str; 15] = [
+    "saturator", "eq-bank", "svf-peak", "svf-allpass1", "crossfeed", "widener", "reverb", "compressor", "leveler",
     "limiter", "dither16", "convolver", "core-f32", "core-q31", "core-bypass",
 ];
 
@@ -261,6 +262,14 @@ fn run_stage(stage: &str, l: &mut [f32], r: &mut [f32], chunk: usize) {
             let mut rv = FdnReverb::prepare(FS, &mut ws).unwrap();
             chunked(l, r, chunk, |a, b| rv.process_in_place(a, b));
         }
+        "leveler" => {
+            let mut lv = Leveler::new(FS);
+            chunked(l, r, chunk, |a, b| lv.process_in_place(a, b, true));
+        }
+        "compressor" => {
+            let mut c = Compressor3::new(FS);
+            chunked(l, r, chunk, |a, b| c.process_in_place(a, b));
+        }
         "limiter" => {
             let mut lim = TruePeakLimiter::new(FS);
             chunked(l, r, chunk, |a, b| lim.process_in_place(a, b, 4.0));
@@ -295,12 +304,9 @@ fn run_stage(stage: &str, l: &mut [f32], r: &mut [f32], chunk: usize) {
             }
             core.eq.configure_bands(FS, &demo_bands());
             let p = &mut core.params;
-            p.analog_enabled = true;
-            p.eq_enabled = true;
-            p.convolver_enabled = true;
-            p.crossfeed_enabled = true;
-            p.widener_enabled = true;
-            p.reverb_enabled = true;
+            p.stages = StageSet::of(&Stage::ALL);
+            p.stages.set(Stage::Live, false);
+            p.leveler_enabled = true;
             p.dither_enabled = true;
             p.post_gain_lin = 2.0;
             let ir = demo_ir(3000);
@@ -614,6 +620,23 @@ fn non_finite_parameters_are_ignored() {
         }
         x.process_in_place(l, r);
     }, &mut failed);
+    compare("compressor", &|inject, l, r| {
+        let mut x = Compressor3::new(FS);
+        if inject {
+            let bad = aurelia_core::CompressorBand { ratio: NANF, ..Default::default() };
+            x.set_band(1, bad);
+            x.set_band(9, Default::default());
+            x.set_times(NANF, NANF);
+        }
+        x.process_in_place(l, r);
+    }, &mut failed);
+    compare("leveler", &|inject, l, r| {
+        let mut x = Leveler::new(FS);
+        if inject {
+            x.set_params(NANF, NANF);
+        }
+        x.process_in_place(l, r, true);
+    }, &mut failed);
     compare("reverb", &|inject, l, r| {
         let mut ws = vec![0.0; fdn_workspace_len(FS)];
         let mut x = FdnReverb::prepare(FS, &mut ws).unwrap();
@@ -645,7 +668,7 @@ fn core_never_emits_what_a_live_node_poisons() {
     let mut ws = vec![0.0; fdn_workspace_len(FS)];
     let mut core = AureliaCore::prepare(FS, &mut ws).unwrap();
     core.params.limiter_enabled = false;
-    core.params.live_enabled = true;
+    core.params.stages.set(Stage::Live, true);
     let (mut l, mut r) = program(64);
     core.process_f32_planar::<MicroFft, _>(&mut l, &mut r, None, Some(&mut Poison));
     assert!(l.iter().chain(&r).all(|v| v.is_finite()));
@@ -727,11 +750,11 @@ fn high_frequency_aliasing_of_the_limiter() {
     }
 }
 
+/// Limits of the 4x oversampled shaper, 3 dB or more above what it measures. Without any
+/// antialiasing the same cases read -76, -27 and -22 dBFS.
 #[test]
-#[ignore = "known gap: the saturator has no oversampling or ADAA, so it aliases far above -100 dBFS"]
 fn high_frequency_aliasing_of_the_saturator() {
-    let mut worst = f64::MIN;
-    for (drive, level) in [(0.0, -20.0), (0.0, -1.0), (6.0, -1.0)] {
+    for (drive, level, limit) in [(0.0, -20.0, -120.0), (0.0, -1.0, -88.0), (6.0, -1.0, -60.0)] {
         for freq in [15_001.0, 17_003.0, 19_001.0, 19_997.0] {
             let v = hf_residue_dbfs(
                 |l, r| {
@@ -743,10 +766,9 @@ fn high_frequency_aliasing_of_the_saturator() {
                 level,
             );
             println!("saturator drive {drive} dB, {level} dBFS {freq} Hz: alias {v:.1} dBFS");
-            worst = worst.max(v);
+            assert!(v < limit, "drive {drive}, {level} dBFS, {freq} Hz: {v:.1} dBFS");
         }
     }
-    assert!(worst < -100.0, "worst alias {worst:.1} dBFS");
 }
 
 // ---------------------------------------------------------------- f64 golden oracle

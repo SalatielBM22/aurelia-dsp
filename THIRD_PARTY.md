@@ -15,6 +15,7 @@ It incorporates algorithms, filter coefficients, and crate dependencies from the
 | **Airwindows** (`https://github.com/airwindows/airwindows`) | Chris Johnson (Airwindows) | `MIT` | `aurelia-core/src/analog.rs` (asymmetric soft saturation & psychoacoustic bass shaping concepts) |
 | **KFR** (`https://github.com/kfrlib/kfr`) | 2016–2026 Dan Casarin | `GPL-2.0-or-later` | `aurelia-host/src/eq_fir.rs` (Kaiser Bessel $I_0$ foundation), `aurelia-core/src/eq.rs` (cascaded Butterworth SOS pole placement up to 12th order) |
 | **sm-fir-compiler** (`SalatielBM22/sm-fir-compiler`) | 2026 Salatiel Mangabeira Barbosa (SM Acoustics) | `GPL-3.0-or-later` | `aurelia-host/src/eq_fir.rs` (Type-I WLS Householder QR solver, Arbitrary Phase policy, spectral factorization reference) |
+| **libebur128** (`https://github.com/jiixyj/libebur128`) | 2011 Jan Kokemüller | `MIT` | `aurelia-core/src/loudness.rs` (analog parameters of the BS.1770 K-weighting filters, for rates other than 48 kHz) |
 | **RBJ Audio EQ Cookbook** | Robert Bristow-Johnson | Public Domain | `aurelia-core/src/eq.rs` (complete RBJ biquad cookbook: LP/HP/BP/Notch/Allpass/Peak/LowShelf/HighShelf/TiltShelf) |
 | **faust-rs** (`https://github.com/grame-cncm/faust-rs`) | GRAME-CNCM & contributors | `LGPL-2.1-or-later` | `aurelia-host/src/faust_node.rs` (real-time live Faust compiler/VM via `Cranelift` JIT and `Interp` bytecode backends) |
 | **fearless_simd** (`https://github.com/linebender/fearless_simd`) | Linebender contributors | `Apache-2.0 OR MIT` | `aurelia-core/src/simd.rs` (safe portable SIMD dispatch) |

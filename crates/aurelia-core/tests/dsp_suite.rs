@@ -538,7 +538,7 @@ fn core_processes_whole_block_when_scratch_is_shorter() {
     let mut core = AureliaCore::prepare(fs, &mut ws).unwrap();
     core.params.limiter_enabled = false;
     core.params.post_gain_lin = 0.5;
-    core.params.convolver_enabled = true;
+    core.params.stages.set(aurelia_core::Stage::Convolver, true);
 
     let ir = [2.0f32];
     let req = HybridNupcConvolver::memory_requirements(1, 64, 64, &MicroFft).unwrap();
@@ -560,7 +560,7 @@ fn core_processes_whole_block_when_scratch_is_shorter() {
     );
     // convolver (x2) then post gain (x0.5) = unity, on every sample
     assert!(l.iter().chain(&r).all(|&v| v == 1 << 28));
-    core.params.convolver_enabled = false;
+    core.params.stages.set(aurelia_core::Stage::Convolver, false);
     // A switch fades while audio runs; after a reset it applies from the first sample.
     core.reset();
     core.process_q31_planar::<MicroFft, BypassLiveNode>(

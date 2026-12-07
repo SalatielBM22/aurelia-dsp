@@ -1,36 +1,47 @@
 # AureliaDSP
 
-**AureliaDSP** is an open-source (`AGPL-3.0-or-later`) real-time stereo audio DSP engine written in safe Rust (`#![forbid(unsafe_code)]` in all three crates), designed as a ground-up successor to JamesDSP.
+**AureliaDSP** is an open-source (`AGPL-3.0-or-later`) real-time stereo audio DSP engine written in Rust, designed as a ground-up successor to JamesDSP. The DSP is safe Rust; the project's only `unsafe` code is isolated in one small crate (see [Unsafe code](#unsafe-code)).
 
 **Status:** engine, control-plane library and a verification CLI. There is no Android app, audio I/O layer or user interface yet.
 
 ## Signal Chain
 
-Stages 1 to 7 can be put in any order; the limiter and the dither are always last. The list below is the default. Each stage is switched by a flag in `CoreParams`; only the limiter is on by default.
+Stages 1 to 9 can be put in any order; the leveler is always first, the limiter and the dither always last. The list below is the default. The movable stages are switched in `CoreParams::stages`; only the limiter is on by default.
 
 ```text
 input  (NaN/Inf replaced by 0)
+  0  loudness leveler          (BS.1770; its meter runs even when off)
   1  analog saturator          ┐
   2  parametric EQ             │ up to 64 second-order sections
   3  convolver                 │ caller supplies one per channel
   4  live node                 │ movable: Faust program or any `LiveDspNode`
-  5  binaural crossfeed        │
-  6  stereo widener            │
-  7  FDN reverb                ┘
-  8  post gain + true-peak limiter
-  9  dither
+  5  virtual bass              │
+  6  binaural crossfeed        │
+  7  stereo widener            │
+  8  FDN reverb                │
+  9  three-band compressor     ┘
+ 10  post gain + true-peak limiter
+ 11  dither
 output
 ```
 
-`CoreParams::order` is a `ChainOrder`, a validated permutation of the movable stages. A UI strip with the input on top maps to it directly:
+`CoreParams::order` is a `ChainOrder`, a validated permutation of the movable stages. A UI strip with the input on top maps to it directly. `Engine` runs on the audio thread and a `Controller` sends it every change while it plays:
 
 ```rust
-let mut params = published.load();          // AtomicCoreParams, shared with the audio thread
-params.order = params.order.moved(6, 0);    // drag the reverb to the top
-published.store(params);
+let (engine, mut control) = Engine::new(48_000.0);      // move `engine` to the audio thread
+params.stages.set(Stage::VirtualBass, true);
+params.order = params.order.moved(7, 0);                // drag the reverb to the top
+control.send(Command::Params(params)).ok();
+let cutoff = Stage::VirtualBass.param_index("cutoff").unwrap();
+control.send(Command::Param { stage: Stage::VirtualBass, index: cutoff, value: 90.0 }).ok();
+control.send(Command::ImpulseResponse(Some(Box::new(StereoIr::new(&left, &right)?)))).ok();
 ```
 
-A change of order or of a stage switch while audio runs fades to silence over 5 ms, applies, and fades back over 5 ms; a stage switched back on starts empty. Moving a stage that is switched off changes nothing.
+A change of order or of a stage switch while audio runs fades to silence over 5 ms, applies, and fades back over 5 ms; a stage switched back on starts empty. A new impulse response or Faust program is swapped at the silent point of the same fade. Moving a stage that is switched off changes nothing.
+
+While a stage plays, a change to one of its controls travels there over 20 ms (in steps of 16 samples, whatever the block size), the post gain moves every sample and an EQ change glides its coefficients.
+
+Every movable stage is a `DspModule` listed once in `stages.rs`, with its controls described as data. To add an algorithm see [`docs/ADDING_A_MODULE.md`](./docs/ADDING_A_MODULE.md).
 
 For the app layer see [`docs/UI_HANDOFF.md`](./docs/UI_HANDOFF.md). The stages are checked against the literature in [`docs/LITERATURE_REVIEW.md`](./docs/LITERATURE_REVIEW.md); candidate algorithms are in [`docs/FLUIDEQ_ALGORITHMS.md`](./docs/FLUIDEQ_ALGORITHMS.md).
 
@@ -39,21 +50,34 @@ For the app layer see [`docs/UI_HANDOFF.md`](./docs/UI_HANDOFF.md). The stages a
 ## Architecture & Real-Time Guarantees
 
 - **`aurelia-core`**: `#![no_std]`, **zero `alloc`**, `#![forbid(unsafe_code)]`, zero mutexes or blocking calls on the audio thread. Supports both `f32` (with `DENORMAL_GUARD = 2^-63`) and saturating `i32` (Q1.31).
-- **`aurelia-host`**: Control plane (`#![forbid(unsafe_code)]`) with wait-free `AtomicCoreParams` publishing, [`rtfft`](https://github.com/SM-Acoustics/rtfft-rs) real FFT backend (runtime SIMD detection), **AureliaEq** FIR synthesis (Type-I WLS QR, `f64` DHT, Arbitrary Phase, Power-Kaiser, Wilson/Orchard-Willson Spectral Factorization), and live **`faust-rs`** compilation (`Cranelift` JIT + `Interp` VM).
+- **`aurelia-host`**: Control plane (`#![forbid(unsafe_code)]`) with `Engine`/`Controller` (bounded channels; replaced objects return to the control thread to be freed), `AtomicCoreParams`, [`rtfft`](https://github.com/SM-Acoustics/rtfft-rs) real FFT backend (runtime SIMD detection), **AureliaEq** FIR synthesis (Type-I WLS QR, `f64` DHT, Arbitrary Phase, Power-Kaiser, Wilson/Orchard-Willson Spectral Factorization), and live **`faust-rs`** compilation (`Cranelift` JIT + `Interp` VM).
+- **`aurelia-owned`**: `no_std`, no dependencies. A block of samples together with the value that borrows it, so that an impulse response or the core can be built on one thread and moved to another.
 - **`aurelia-cli`**: Verification suite & ARM64 NEON / x86_64 real-time benchmark.
+
+## Unsafe code
+
+The DSP engines work in memory lent to them, which keeps the core `no_std` and allocation-free. Storing such a lender and borrower together, as the host must, cannot be written in safe Rust. That one thing is done in [`aurelia-owned`](./crates/aurelia-owned/src/lib.rs) (about a hundred lines of code and documentation of why each `unsafe` block is sound):
+
+- `aurelia-core`, `aurelia-host` and `aurelia-cli` are `#![forbid(unsafe_code)]`.
+- CI fails if `unsafe` appears anywhere else (the one exception is the counting allocator of the real-time test), and runs the tests of `aurelia-owned` under [Miri](https://github.com/rust-lang/miri), which reports use after free, aliasing violations and leaks.
+- Dependencies have their own `unsafe` code, SIMD and the Faust JIT among them; this is a statement about this repository's code.
 
 ## DSP Modules & Provenance
 
 Every source file carries explicit SPDX headers and full license attributions are documented in [`THIRD_PARTY.md`](./THIRD_PARTY.md):
 
 - **AureliaEq Parametric & Crossover Engine** (`aurelia-core/src/eq.rs`, `aurelia-host/src/eq_fir.rs`):
+  - **Analog-matched bells and shelves** (`FilterFamily::Matched`, after Vicanek 2016): follow the analog curve up to 20 kHz.
   - **Zero-Latency IIR**: Full RBJ Audio EQ Cookbook (`Lowpass`, `Highpass`, `BandpassSkirt`, `BandpassPeak`, `Notch`, `Allpass`, `Allpass1`, `Peak`, `LowShelf`, `HighShelf`, `TiltShelf`), Zavalishin TPT/SVF, and multi-order **Butterworth** (up to 12th order / `72 dB/oct`), **Linkwitz-Riley** (`LR4`/`LR8`/`LR12`, `0 dB` flat crossover sum), and **Bessel** (`Order2`/`4`/`6`).
   - **Linear-Phase FIR**: Type-I **WLS Householder QR** (from `sm-fir-compiler`) & **Power / Fractional Kaiser** windowing via Hybrid Direct+NUPC convolution.
   - **Minimum-Phase FIR**: Analytically-sized `f64` **Discrete Hilbert Transform (DHT)** (`N_fft >= 8L`) + Power-Kaiser tail taper.
   - **Arbitrary-Phase FIR**: Frequency-dependent **group-delay** blend of minimum-phase lows and linear-phase highs (plus optional excess phase), with zero extra runtime CPU cost. This is the Linear/Minimum subset of `sm-fir-compiler` Arbitrary Phase; the Natural reference and region profiles are not implemented. FIR modes design from magnitude only: all-pass EQ bands have no effect there.
 - **Hybrid Direct + NUPC Convolver** (`aurelia-core/src/convolver.rs`, powered by [`SM-Acoustics/rtconv-simd`](https://github.com/SM-Acoustics/rtconv-simd) + `rtfft`).
 - **True-Peak Lookahead Limiter** (`aurelia-core/src/limiter.rs`, ITU-R BS.1770-5 Annex 2 4× polyphase detector; the held gain requirement is released exponentially and averaged over the lookahead, 24 samples minimum; concepts from `bogware/damp` & `Signalsmith DSP`).
-- **8-Channel FDN Reverb** (`aurelia-core/src/reverb.rs`, `Signalsmith DSP` Hadamard/Householder orthogonal diffusion).
+- **8-Channel FDN Reverb** (`aurelia-core/src/reverb.rs`, `Signalsmith DSP` Hadamard/Householder orthogonal diffusion; damping proportional to each delay length, after Jot & Chaigne).
+- **Loudness meter and leveler** (`aurelia-core/src/loudness.rs`, ITU-R BS.1770-5 gating) and **three-band compressor** (`aurelia-core/src/compressor.rs`, after Giannoulis, Massberg & Reiss 2012).
+- **4× oversampled saturator** (`aurelia-core/src/analog.rs`, `oversample.rs`).
+- **Virtual bass** (`aurelia-core/src/vbass.rs`): harmonics 2 to 5 of the missing fundamental by Chebyshev polynomials on three peak-normalized bands (after Oo & Gan 2008, Lee, Lee & Park 2013, Moon, Park & Whang 2016); no added latency.
 - **TPDF + Psychoacoustic Noise-Shaped Dither** (`aurelia-core/src/dither.rs`, coefficients from `CamillaDSP`).
 - **Binaural Crossfeed (`bs2b`)**, **Analog Saturation & Stereo Widener (`Airwindows`)**, and **Live Faust DSP (`grame-cncm/faust-rs`)**.
 
@@ -73,25 +97,24 @@ Measured with `block_sizing` on one ARM64 Android phone (2.5 GHz performance cor
 
 | Frames | ms | Fast core, IR 4096 | Fast core, IR 65536 | Slow core, IR 4096 | Slow core, IR 65536 |
 | ---: | ---: | :--- | :--- | :--- | :--- |
-| 32 | 0.67 | 4.6 % / 11 % | 5.3 % / 17 % | 19 % / **137 %** | 24 % / **157 %** |
-| 64 | 1.33 | 4.5 % / 8 % | 5.8 % / 15 % | 19 % / 86 % | 24 % / 90 % |
-| 128 | 2.67 | 4.5 % / 7 % | 5.1 % / 8 % | 17 % / 32 % | 23 % / 42 % |
-| 192 | 4.00 | 4.5 % / 6 % | 5.7 % / 9 % | 18 % / 44 % | 25 % / 50 % |
-| 256 | 5.33 | 4.5 % / 6 % | 5.1 % / 7 % | 19 % / 39 % | 24 % / 50 % |
-| 512 | 10.67 | 4.5 % / 5 % | 5.1 % / 7 % | 18 % / 59 % | 24 % / 35 % |
-| 1024 | 21.33 | 4.5 % / 5 % | 5.1 % / 7 % | 18 % / 24 % | 25 % / 31 % |
+| 32 | 0.67 | 8.0 % / 20 % | 8.6 % / 20 % | 27 % / 121 % | 32 % / 107 % |
+| 64 | 1.33 | 7.7 % / 12 % | 8.6 % / 15 % | 28 % / 78 % | 31 % / 80 % |
+| 128 | 2.67 | 7.6 % / 10 % | 8.5 % / 12 % | 27 % / 56 % | 34 % / 83 % |
+| 192 | 4.00 | 7.5 % / 9 % | 8.5 % / 11 % | 26 % / 78 % | 32 % / 74 % |
+| 256 | 5.33 | 7.5 % / 9 % | 8.4 % / 11 % | 27 % / 46 % | 32 % / 83 % |
+| 512 | 10.67 | 7.5 % / 8 % | 8.4 % / 10 % | 26 % / 37 % | 34 % / 54 % |
+| 1024 | 21.33 | 7.5 % / 8 % | 8.4 % / 10 % | 26 % / 32 % | 32 % / 44 % |
 
 - The mean hardly depends on the block size. The peaks do.
-- Use 256 frames. Below 128 the slow core is at or past its deadline.
-- Peaks on the slow core differ widely between runs (at 32 frames and 4096 taps, from 40 % to 254 %), and single blocks of many deadlines appeared even on the fast core in one run of three. Other processes are the likely cause (not verified); an app needs buffering that absorbs it.
-- Mean load at 192 frames, fast / slow core: convolver 4096 taps 1.6 / 9.8 %, 65536 taps 2.2 / 15 %, limiter 1.4 / 2.8 %, 10-band EQ 0.7 / 1.4 %, saturator 0.3 / 1.1 %, reverb 0.2 / 1.2 %, widener 0.2 / 0.6 %, dither 0.2 / 0.8 %, crossfeed 0.1 / 0.2 %.
-- Memory: convolver workspace 142 KiB per channel for 4096 taps and 1.25 MiB for 65536, reverb 60 KiB, core state 10 KiB.
+- Use 256 frames or more. At 32 frames the slow core misses its deadline in the 99.9th percentile.
+- Peaks differ widely between runs, and single blocks of many deadlines have appeared even on the fast core. Other processes are the likely cause (not verified); an app needs buffering that absorbs it.
+- Mean load at 192 frames, fast / slow core: convolver 4096 taps 2.1 / 11 %, 65536 taps 3.0 / 15 %, virtual bass 2.2 / 5.0 %, saturator 1.2 / 4.2 %, 10-band EQ 1.0 / 1.8 %, limiter 0.7 / 1.7 %, reverb 0.5 / 1.9 %, compressor 0.4 / 1.0 %, widener 0.4 / 1.0 %, dither 0.4 / 1.2 %, crossfeed 0.3 / 0.6 %, leveler 0.2 / 0.5 %.
+- Memory: convolver workspace 142 KiB per channel for 4096 taps and 1.25 MiB for 65536, reverb 60 KiB, core state 28 KiB.
 
 ## Verification
 
 ```bash
 cargo test --workspace -- --nocapture                      # prints every measured value
-cargo test -p aurelia-core --features std -- --ignored     # the known gap below; fails today
 ```
 
 | Gate | Reference |
@@ -99,21 +122,29 @@ cargo test -p aurelia-core --features std -- --ignored     # the known gap below
 | True peak, signals 15-23 (+0.2/−0.4 dB), synthesized from the text | EBU Tech 3341 v4.0; ITU-R BS.1770-5 Annex 2 |
 | Limiter ceiling under +6 dBFS overloads, 44.1-192 kHz | BS.1770 meter; 32× reference at 48 kHz |
 | Block sizes 1-4096, 10 s of silence, NaN/Inf in audio and parameters | |
+| Loudness, signals 1-5 (within ±0.02 LU; tolerance ±0.1) and the 997 Hz calibration | EBU Tech 3341; ITU-R BS.1770-5 |
+| Matched bells and shelves against the analog prototype; reverb tail slope; saturator aliasing | analytic `f64` curves |
+| Virtual bass: level of each harmonic, level independence, intermodulation | analytic filter responses, single-frequency DFT |
+| Smoothing: ramp length, no clicks, EQ bands removed without a step, same output at every block size | second difference against the steady signal |
+| Every registered module: described defaults and ranges, finite at the extremes, block-size independent, `reset` | |
 | THD+N at 997 Hz, TPDF dynamic range against theory | AES17-2020 methods |
 | `f64` oracles: biquad, SVF, Q31, partitioned convolution, FFT 64-16384 | |
 | Spectral factorization | Wilson, *SIAM J. Numer. Anal.* 1969; Orchard & Willson, doi:10.1109/TCSI.2003.808851; Olivier & Barnard, doi:10.1049/sil2.12166 |
-| No heap calls on the audio thread, Faust Interp and Cranelift | |
+| No heap calls on the audio thread, Faust Interp and Cranelift, including every `Engine` command | |
+| `Engine` driven by commands is bit-identical to the same calls on `AureliaCore` | |
 
 Measured limits:
 
-- The saturator has neither oversampling nor antiderivative antialiasing (Parker et al., DAFx 2016; Bilbao et al., doi:10.1109/LSP.2017.2675541). With 15-20 kHz tones it aliases at −76 dBFS (no drive, −20 dBFS) to −22 dBFS (6 dB drive, −1 dBFS).
+- The saturator is 4× oversampled, without antiderivative antialiasing. With 15-20 kHz tones it aliases at −139 dBFS (no drive, −20 dBFS), −94 dBFS (no drive, −1 dBFS) and −64 dBFS (6 dB drive, −1 dBFS); before oversampling the same cases read −76, −27 and −22. It delays the signal by 39.75 samples.
+- Matched bells stay within 0.9 dB of the analog curve up to 20 kHz and shelves within 0.75 dB (RBJ: up to 6.5 dB), over centres to 20 kHz, Q 0.7 to 2 and ±12 dB.
 - The limiter guarantees its ceiling on the BS.1770 4× meter, which under-reads: at −1 dBTP a 32× reference shows −0.76 dBTP on signal 20 at +6 dB and +0.4 dBTP on full-band white noise.
 - Limiter gain modulation leaves spurious tones up to −62 dBFS with a +6 dBFS tone near 20 kHz.
 - Low-frequency Q31 accuracy is set by its 32-bit coefficients (85 dB SNR for a 30 Hz, Q 2 low-pass).
-- There is no loudness meter, so BS.1770 loudness and gating tests do not apply. Nothing was measured on Cortex-M hardware.
-- There is no compressor, expander or gate yet. Each stage exists once in the chain.
-- Only the stage switches, post gain and order can be changed from another thread while audio runs; effect parameters cannot yet, and are not smoothed.
-- The limiter and dither switches take effect at once, without a fade.
+- Nothing was measured on Cortex-M hardware, and nothing was listened to.
+- There is no gate or expander. Each stage exists once in the chain.
+- Virtual bass makes sum and difference tones of two bass notes. Against the harmonics: −13 dB for 45 + 100 Hz, −7 dB for 40 + 70 Hz, −3 to −5 dB for notes a fifth apart, and about as loud for two notes within one band.
+- Changing the order or a switch fades the output, but a delay line also keeps the splice between the two arrangements and can repeat it after the fade (measured about −34 dB with a single strong echo as the impulse response).
+- Compressor attack and release, the limiter, the dither and their switches take effect at once. A new limiter lookahead empties its delay line; after lowering the ceiling the output may reach the old one for up to the lookahead.
 
 ## License
 

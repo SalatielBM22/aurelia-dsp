@@ -8,7 +8,8 @@
 
 use core::f64::consts::TAU;
 
-use aurelia_core::{ChainOrder, CoreParams, HybridNupcConvolver, LiveDspNode};
+use aurelia_core::{ChainOrder, CoreParams, HybridNupcConvolver, LiveDspNode, STAGE_COUNT, StageSet,
+};
 use aurelia_host::{
     AtomicCoreParams, FaustBackend, FaustLiveNode, RtFftBackend, design_minimum_phase_fir,
     parse_graphic_eq, spectral_factorize_minphase,
@@ -205,20 +206,15 @@ fn graphic_eq_minimum_phase_fir_follows_its_nodes() {
 #[test]
 fn published_parameters_survive_the_atomic_round_trip() {
     let cell = AtomicCoreParams::default();
-    for flags in 0u32..512 {
+    for flags in 0u32..(1 << (3 + STAGE_COUNT)) {
         let on = |bit: u32| flags & (1 << bit) != 0;
         let p = CoreParams {
-            analog_enabled: on(0),
-            eq_enabled: on(1),
-            convolver_enabled: on(2),
-            live_enabled: on(3),
-            crossfeed_enabled: on(4),
-            widener_enabled: on(5),
-            reverb_enabled: on(6),
-            limiter_enabled: on(7),
-            dither_enabled: on(8),
+            stages: StageSet::from_bits((flags >> 3) as u16),
+            leveler_enabled: on(0),
+            limiter_enabled: on(1),
+            dither_enabled: on(2),
             post_gain_lin: flags as f32 / 100.0,
-            order: ChainOrder::default().moved(flags as usize % 7, flags as usize / 7 % 7),
+            order: ChainOrder::default().moved(flags as usize % STAGE_COUNT, flags as usize / 8 % STAGE_COUNT),
         };
         cell.store(p);
         assert_eq!(format!("{:?}", cell.load()), format!("{p:?}"));

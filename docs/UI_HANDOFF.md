@@ -1,79 +1,106 @@
 # UI handoff: what the app layer gets from the engine
 
-For whoever builds the Android app (Kotlin and/or Slint). State: 2026-12-07.
+For whoever builds the Android app (Kotlin and/or Slint). State: 2026-12-07, with `Engine`/`Controller`, compressor, leveler, virtual bass and smoothed controls.
+
+**If you built against the previous `main`:** the per-stage `*_enabled` booleans of `CoreParams` became `stages: StageSet`; there are nine stages instead of seven, so saved order words are rejected and have to be rebuilt; drive the audio through `Engine`/`Controller` (below) instead of `AureliaCore` and `AtomicCoreParams`.
 
 ## What exists and what does not
 
 | Exists | Does not exist |
 | :--- | :--- |
 | DSP engine (`aurelia-core`, `no_std`, no heap on the audio thread) | Android app, audio capture and playback |
-| Control library (`aurelia-host`: parameter publishing, FFT, FIR design, Faust) | JNI layer or any `cdylib` crate |
-| Verification CLI | **A way to change effect parameters while audio runs** (see Threading) |
+| `Engine` / `Controller` in `aurelia-host`: every change reaches the audio thread while it plays | JNI layer or any `cdylib` crate |
+| FIR design, Faust, loudness and gain meters, verification CLI | Spectrum or peak-level meter |
 
 `cargo test --workspace` passes natively on ARM64 Android (Termux). Nothing was tried inside an app process.
 
 ## Threading
 
-The audio thread owns `AureliaCore`, the convolvers and the live node. All their setters take `&mut`.
+`Engine::new(sample_rate)` returns two halves. Both own all their memory, so they can be stored behind a JNI handle.
 
-| UI changes | Mechanism |
-| :--- | :--- |
-| Stage on/off, post gain, order | `AtomicCoreParams` (exists): `store` from the UI, `load` at the start of each block |
-| Any effect parameter (EQ band, drive, width, reverb, ceiling, Faust slider) | **To be built.** Suggested: a single-producer single-consumer queue of commands, drained at the start of each block |
-| New impulse response or Faust program | **To be built.** Prepare it off the audio thread, hand it over, take the old one back to drop it |
-
-Use **one** writer thread for `AtomicCoreParams`: `load`, edit, `store` from two threads loses updates.
-
-`AureliaCore<'a>` and `HybridNupcConvolver<'a, _>` borrow their memory. The simplest shape is an audio thread function that owns the buffers as locals:
+- `Engine`: move it to the audio thread; call `process(&mut left, &mut right)` with planar `f32` blocks of any length. It never locks or allocates.
+- `Controller`: keep it on **one** thread (the UI's, or a worker). `send(Command)` queues a change for the next block; `meters()` reads the last block.
 
 ```rust
-fn audio_thread(fs: f64, shared: std::sync::Arc<AtomicCoreParams>) {
-    let mut reverb = vec![0.0; fdn_workspace_len(fs)];
-    let mut core = AureliaCore::prepare(fs, &mut reverb).expect("workspace size");
-    let (mut left, mut right) = (vec![0.0f32; 256], vec![0.0f32; 256]);
-    loop {
-        // drain parameter commands here
-        core.params = shared.load();
-        // read one block into left/right
-        core.process_f32_planar::<RtFftBackend, BypassLiveNode>(&mut left, &mut right, None, None);
-        // write it out
-    }
+let (mut engine, mut control) = Engine::new(48_000.0);
+
+// control thread
+let params = CoreParams { stages: StageSet::of(&[Stage::Eq, Stage::Reverb]), ..CoreParams::default() };
+control.send(Command::Params(params)).ok();
+let wet = Stage::Reverb.param_index("wet").unwrap();
+control.send(Command::Param { stage: Stage::Reverb, index: wet, value: 0.2 }).ok();
+let mut bank = ParametricEqBank::new();          // keep this one to draw the curve
+bank.configure_bands(control.sample_rate(), &bands);
+control.send(Command::Eq(Box::new(bank))).ok();
+
+// audio thread
+loop {
+    // read one block into left/right
+    engine.process(&mut left, &mut right);
+    // write it out
 }
 ```
 
-Swapping impulse responses without allocating on that thread needs workspaces that outlive it (for example two leaked `'static` buffers, used alternately).
+- `send` returns the command when the queue (256) is full, which means the audio thread is not running. Keep the last value and send it again.
+- Build `StereoIr::new(&left_ir, &right_ir)` and `FaustLiveNode` off the audio thread; both allocate. A Faust program compiles in milliseconds, so use a worker if the UI must not stall.
+- Replaced responses and programs are freed inside `send` (or `collect()`), never on the audio thread.
+- Replacing an impulse response or a program while its stage plays fades the output out 5 ms and back 5 ms, swaps at the silent point, and the new one starts empty.
+- `AtomicCoreParams` still exists for code that drives `AureliaCore` directly; with `Engine` you do not need it.
+
+| Change | Command |
+| :--- | :--- |
+| Switches, post gain, order | `Params(CoreParams)` |
+| EQ | `Eq(Box<ParametricEqBank>)` |
+| Any other control of a stage | `Param { stage, index, value }` |
+| Leveler, loudness reset | `Leveler`, `ResetLoudness` |
+| Limiter, dither | `Limiter`, `Dither` |
+| Impulse response, live program, its sliders | `ImpulseResponse`, `LiveNode`, `LiveParam { name, value }` |
 
 ## The strip: input on top, output at the bottom
 
-- Movable modules: `Stage::{Saturator, Eq, Convolver, Live, Crossfeed, Widener, Reverb}`, one of each.
+- Movable modules: `Stage::ALL` (`Saturator, Eq, Convolver, Live, VirtualBass, Crossfeed, Widener, Reverb, Compressor`), one of each. Build the strip from `Stage::ALL` and `stage.name()`, so that new modules appear by themselves.
+- Pinned at the top, not draggable: the leveler (`leveler_enabled`).
 - Pinned at the bottom, not draggable: post gain + limiter, then dither.
 - Drag and drop: `params.order = params.order.moved(from, to)` with positions `0..STAGE_COUNT`.
 - Presets: `ChainOrder::to_bits()` / `from_bits()` is one `u64`; `from_bits` rejects invalid words.
 - A change of order or of a stage switch fades out 5 ms and back in 5 ms. A stage switched back on starts empty, so a reverb or convolver rebuilds its tail.
+- Switches are `params.stages`: `params.stages.set(Stage::Reverb, true)`.
 - Switching the limiter or the dither acts at once.
 
 ## Parameters
 
-None of these are smoothed: ramp or rate-limit while a control is dragged.
+`stage.params()` describes every scalar control of a stage: `name`, `unit`, `min`, `max`, `default` and `smooth`. Build the sliders from it. Send `Command::Param { stage, index, value }`; out of range is clamped and non-finite is ignored.
 
-| Module | Call | Ranges | Notes |
+While the stage plays, a `smooth` control travels to the new value over 20 ms, the post gain does so sample by sample and an EQ bank glides, so sliders can be sent as they are dragged. Controls that are not `smooth` (compressor attack and release) act at once.
+
+| Stage | Controls (`name`: range, default) | Notes |
+| :--- | :--- | :--- |
+| Saturator | `drive`: 0..12 dB, 0 · `warmth`: 0..1, 0.2 | Delays the signal by 39.75 samples. Hard drive on loud highs aliases (README) |
+| VirtualBass | `cutoff`: 50..250 Hz, 120 · `harmonics`: −24..12 dB, 0 · `slope`: 0..18 dB, 6 · `remove bass`: 0..1, 0 | Set `cutoff` to where the loudspeaker gives up. `remove bass` at 1 spares a small speaker |
+| Crossfeed | `cutoff`: 300..2000 Hz, 700 · `feed`: 1..15 dB, 4.5 | Presets are pairs: default 700 / 4.5, Cmoy 700 / 6, Jan Meier 650 / 9.5 |
+| Widener | `width`: 0..2, 1 · `mono below`: 40..400 Hz, 120 | |
+| Reverb | `decay`: 0.1..20 s, 1.8 · `damping`: 200..20000 Hz, 6500 · `wet`: 0..1, 0.25 | Offer at most 2 s: above that the network has too few modes (see the literature review) |
+| Compressor | `low`, `mid`, `high` × (`threshold` −60..0 dB, `ratio` 1..20, `lift below` −70..0 dB, `lift ratio` 1..10, `makeup` ±12 dB) · `attack` 0.5..500 ms · `release` 5..5000 ms | Named `"mid ratio"` and so on. Bands split at 150 Hz and 4 kHz; levels are dBFS with a full-scale sine at 0 |
+
+Everything else:
+
+| Control | Values | Ranges | Notes |
 | :--- | :--- | :--- | :--- |
-| Saturator | `core.analog.set_params(drive_db, warmth)` | 0..12 dB, 0..1 | Aliases on loud high tones |
-| EQ | `core.eq.configure_bands(fs, &[EqBand])` | 10 Hz..0.49 fs, Q 0.1..24, 64 sections | See below |
-| Convolver | `HybridNupcConvolver::memory_requirements`, then `prepare` | tested to 65536 taps | `DEFAULT_HEAD_LEN`, `RtFftBackend::new()` at setup only |
-| Live | `FaustLiveNode::from_source(name, code, fs, block, backend)`, `params()`, `set_param` | | 2→2 and 1→1 process stereo; 0→1/2 are sources; other shapes pass the input through |
-| Crossfeed | `core.crossfeed.configure(fs, preset)` | `Default`, `Cmoy`, `JMeier`, `Custom` 300..2000 Hz, 1..15 dB | |
-| Widener | `core.widener.configure(fs, width, bass_mono_hz)` | 0..2, 40..400 Hz | |
-| Reverb | `core.reverb.set_params(rt60_s, damp_hz, wet)` | 0.1..20 s, 200 Hz..0.45 fs, 0..1 | Offer at most 2 s: above that the network has too few modes (see the literature review) |
-| Limiter | `core.limiter.configure(fs, ceiling_db, release_ms, lookahead_ms)` | −24..0 dB, 5..2000 ms, 0.5..5 ms | Resets its delay line: apply on release of the control |
-| Dither | `core.dither = StereoDither::new(bits, profile)` | 8..24 bits | Off by default |
+| EQ | `EqBand` list | 10 Hz..0.49 fs, Q 0.1..24, 64 sections | See below |
+| Convolver | `StereoIr` | tested to 65536 taps | |
+| Live | `FaustLiveNode::from_source(name, code, fs, block, backend)`, `params()` | respect each slider's `min`/`max` | 2→2 and 1→1 process stereo; 0→1/2 are sources; other shapes pass the input through |
+| Leveler | target, boost cap | −30..−8 LUFS (default −16), 0..20 dB (12) | Follows the 3 s loudness: rises 1 dB/s, falls 6 dB/s, holds through pauses. Keep the limiter on |
+| Limiter | ceiling, release, lookahead | −24..0 dB, 5..2000 ms, 0.5..5 ms | Ceiling and release can be dragged; a new lookahead empties the delay line. Latency = lookahead (2.5 ms default) |
+| Dither | bits, profile | 8..24 bits | Off by default |
 | Post gain | `params.post_gain_lin` | linear | `db_to_lin` converts |
 
 EQ low-pass and high-pass orders: Butterworth 2 to 12; Linkwitz-Riley only 4, 8 and 12 (2, 6 and 10 are rounded **up**); Bessel 2, 4 and 6 (higher gives 6). Offer only those.
 
-For drawing the EQ curve, keep a second `ParametricEqBank` on the UI side and call `combined_magnitude_at(fs, f)`.
+For bells and shelves, `family: FilterFamily::Matched` keeps the analog shape up to 20 kHz (the default follows the RBJ cookbook, which narrows near Nyquist). Make it a per-band choice and keep RBJ as default: AutoEq presets are computed for RBJ.
 
-Meters: only `core.limiter.gain_reduction_db()`. There is no level, spectrum or loudness meter.
+For drawing the EQ curve, call `combined_magnitude_at(fs, f)` on the bank you built.
+
+`Meters`: limiter gain reduction; compressor gain of the three bands; leveler gain; momentary, short-term and integrated loudness of the **input** (minus infinity for silence).
 
 FIR design (off the audio thread): `design_eq_linear_phase_fir`, `design_eq_minimum_phase_fir`, `design_eq_wls_fir`, `design_eq_arbitrary_phase_fir`; AutoEq "GraphicEQ" text goes through `parse_graphic_eq` and `design_minimum_phase_fir` (at most 8192 taps).
 

@@ -17,6 +17,11 @@ pub trait LiveDspNode {
 
     /// Processes planar stereo audio in-place (`left.len() == right.len()`).
     fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32]);
+
+    /// Sets a named control from the audio thread, between blocks; `false` if there is none.
+    fn set_control(&mut self, _name: &str, _value: f64) -> bool {
+        false
+    }
 }
 
 /// No-op pass-through node used when no Faust/Liveprog script is attached.
