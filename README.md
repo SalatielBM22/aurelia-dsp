@@ -30,7 +30,9 @@ params.order = params.order.moved(6, 0);    // drag the reverb to the top
 published.store(params);
 ```
 
-A change while audio runs fades to silence over 5 ms, switches, and fades back over 5 ms. Moving a stage that is switched off changes nothing.
+A change of order or of a stage switch while audio runs fades to silence over 5 ms, applies, and fades back over 5 ms; a stage switched back on starts empty. Moving a stage that is switched off changes nothing.
+
+For the app layer see [`docs/UI_HANDOFF.md`](./docs/UI_HANDOFF.md). The stages are checked against the literature in [`docs/LITERATURE_REVIEW.md`](./docs/LITERATURE_REVIEW.md); candidate algorithms are in [`docs/FLUIDEQ_ALGORITHMS.md`](./docs/FLUIDEQ_ALGORITHMS.md).
 
 `AureliaCore::process_f32_planar` and `process_q31_planar` accept any block length.
 
@@ -110,7 +112,8 @@ Measured limits:
 - Low-frequency Q31 accuracy is set by its 32-bit coefficients (85 dB SNR for a 30 Hz, Q 2 low-pass).
 - There is no loudness meter, so BS.1770 loudness and gating tests do not apply. Nothing was measured on Cortex-M hardware.
 - There is no compressor, expander or gate yet. Each stage exists once in the chain.
-- Switching a stage on or off takes effect at once, without a fade.
+- Only the stage switches, post gain and order can be changed from another thread while audio runs; effect parameters cannot yet, and are not smoothed.
+- The limiter and dither switches take effect at once, without a fade.
 
 ## License
 
