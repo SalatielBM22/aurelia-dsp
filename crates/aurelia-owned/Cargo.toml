@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+[package]
+name = "aurelia-owned"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "A block of f32 together with the value that borrows it: the only unsafe code of AureliaDSP."
+
+[dependencies]
