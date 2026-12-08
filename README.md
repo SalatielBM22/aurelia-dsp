@@ -97,24 +97,24 @@ cargo run --release -p aurelia-host --example block_sizing # cost per stage and 
 
 ## Block Size
 
-Measured with `block_sizing` on one ARM64 Android phone (2.5 GHz performance core and 2.0 GHz efficiency core, pinned with `taskset`, other processes running), 48 kHz, every native stage enabled, 10-band EQ, no Faust node, 8 s per row. Each cell is *mean load of one core / 99.9th-percentile block as a share of its deadline*, the median of three runs.
+Measured with `block_sizing` on one ARM64 Android phone (2.5 GHz performance core and 2.0 GHz efficiency core, pinned with `taskset`, other processes running), 48 kHz, every native stage enabled, 10-band EQ, no Faust node, 8 s per row. Each cell is *mean load of one core / 99.9th-percentile block as a share of its deadline*, the median of five runs.
 
 | Frames | ms | Fast core, IR 4096 | Fast core, IR 65536 | Slow core, IR 4096 | Slow core, IR 65536 |
 | ---: | ---: | :--- | :--- | :--- | :--- |
-| 32 | 0.67 | 8.0 % / 20 % | 8.6 % / 20 % | 27 % / 121 % | 32 % / 107 % |
-| 64 | 1.33 | 7.7 % / 12 % | 8.6 % / 15 % | 28 % / 78 % | 31 % / 80 % |
-| 128 | 2.67 | 7.6 % / 10 % | 8.5 % / 12 % | 27 % / 56 % | 34 % / 83 % |
-| 192 | 4.00 | 7.5 % / 9 % | 8.5 % / 11 % | 26 % / 78 % | 32 % / 74 % |
-| 256 | 5.33 | 7.5 % / 9 % | 8.4 % / 11 % | 27 % / 46 % | 32 % / 83 % |
-| 512 | 10.67 | 7.5 % / 8 % | 8.4 % / 10 % | 26 % / 37 % | 34 % / 54 % |
-| 1024 | 21.33 | 7.5 % / 8 % | 8.4 % / 10 % | 26 % / 32 % | 32 % / 44 % |
+| 32 | 0.67 | 6.3 % / 11 % | 7.2 % / 18 % | 28 % / 132 % | 32 % / 123 % |
+| 64 | 1.33 | 6.3 % / 9 % | 7.1 % / 12 % | 28 % / 91 % | 33 % / 106 % |
+| 128 | 2.67 | 6.3 % / 8 % | 7.1 % / 10 % | 27 % / 168 % | 34 % / 84 % |
+| 192 | 4.00 | 6.3 % / 8 % | 7.1 % / 9 % | 27 % / 60 % | 32 % / 72 % |
+| 256 | 5.33 | 6.3 % / 7 % | 7.1 % / 9 % | 27 % / 50 % | 36 % / 136 % |
+| 512 | 10.67 | 6.2 % / 7 % | 7.1 % / 8 % | 26 % / 47 % | 33 % / 82 % |
+| 1024 | 21.33 | 6.2 % / 6 % | 7.0 % / 8 % | 27 % / 34 % | 32 % / 69 % |
 
 - The mean hardly depends on the block size. The peaks do.
-- Use 256 frames or more. At 32 frames the slow core misses its deadline in the 99.9th percentile.
+- On the fast core the 99.9th percentile stays under a fifth of the deadline at every size. On the slow one it passed the deadline in some cells up to 256 frames, without falling steadily as the block grows: keep the audio thread off the slow cores, or use 512 frames or more.
 - Peaks differ widely between runs, and single blocks of many deadlines have appeared even on the fast core. Other processes are the likely cause (not verified); an app needs buffering that absorbs it.
-- Mean load at 192 frames, fast / slow core: convolver 4096 taps 2.1 / 11 %, 65536 taps 3.0 / 15 %, virtual bass 2.2 / 5.0 %, saturator 1.2 / 4.2 %, 10-band EQ 1.0 / 1.8 %, limiter 0.7 / 1.7 %, reverb 0.5 / 1.9 %, compressor in the time domain 0.4 / 1.0 %, widener 0.4 / 1.0 %, dither 0.4 / 1.2 %, crossfeed 0.3 / 0.6 %, leveler 0.2 / 0.5 %.
-- The compressor in the frequency domain, alone, costs 1.1 / 4.8 % on average. Its frame falls due every 256 samples, so at 64 frames one block in four carries it: the 99.9th percentile there is 5 / 24 % of the deadline.
-- Memory: convolver workspace 142 KiB per channel for 4096 taps and 1.25 MiB for 65536, reverb 60 KiB, compressor 90 KiB (needed in either domain), core state 29 KiB.
+- With every movable stage off the chain costs 0.6 / 1.9 % (fast / slow core): the delay lines that keep the latency fixed, and the limiter's detector, which runs whether it limits or not. On top of that, mean load at 192 frames: convolver 4096 taps 1.6 / 9.9 %, 65536 taps 2.3 / 14 %, virtual bass 1.6 / 4.7 %, saturator 0.9 / 3.8 %, 10-band EQ 0.7 / 1.3 %, reverb 0.3 / 1.3 %, compressor in the time domain 0.2 / 0.7 %, widener 0.2 / 0.6 %, dither 0.1 / 0.7 %; crossfeed, leveler and limiting under 0.2 %.
+- The compressor in the frequency domain, alone (that floor included), costs 1.4 / 6.5 % on average. Its frame falls due every 256 samples, so at 64 frames one block in four carries it: the 99.9th percentile there is 4 / 42 % of the deadline.
+- Memory: convolver workspace 142 KiB per channel for 4096 taps and 1.25 MiB for 65536 (an impulse response in the engine holds two per channel), core workspace 342 KiB (reverb 60 KiB and compressor 100 KiB, each twice, and the delay lines), core state 43 KiB.
 
 ## Verification
 

@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use aurelia_core::{
     AureliaCore, BypassLiveNode, CoreParams, DEFAULT_HEAD_LEN, EqBand, HybridNupcConvolver,
-    core_workspace_len, fdn_workspace_len, SplitDomain, Stage, StageSet,
+    compressor_workspace_len, core_workspace_len, fdn_workspace_len, SplitDomain, Stage, StageSet,
 };
 use aurelia_host::RtFftBackend;
 use rtconv_simd::fft::Backend as SimdBackend;
@@ -124,7 +124,9 @@ fn main() {
         println!("convolver {ir_len:6} taps: {:6} KiB per channel", req.total_f32 * 4 / 1024);
     }
     println!("reverb workspace      : {:6} KiB", fdn_workspace_len(FS) * 4 / 1024);
-    println!("compressor workspace  : {:6} KiB", (core_workspace_len(FS) - fdn_workspace_len(FS)) * 4 / 1024);
+    println!("compressor workspace  : {:6} KiB", compressor_workspace_len(FS) * 4 / 1024);
+    // Reverb and compressor twice, and the delay lines of the chain.
+    println!("core workspace, all   : {:6} KiB", core_workspace_len(FS) * 4 / 1024);
     println!("core state            : {:6} KiB", size_of::<AureliaCore>() / 1024);
 
     println!("\nOne stage at a time, 192 frames, mean load % of one core");
