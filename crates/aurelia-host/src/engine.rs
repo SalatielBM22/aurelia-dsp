@@ -273,7 +273,7 @@ impl Engine {
         let mut done = 0;
         while done < n {
             // A replacement starts, and its outgoing processor is let go, on an exact sample.
-            let len = self.exchange().map_or(n - done, |wait| wait.min(n - done));
+            let len = self.exchange().map_or(n - done, |wait| wait.clamp(1, n - done));
             self.run(&mut left[done..done + len], &mut right[done..done + len]);
             done += len;
         }
@@ -283,7 +283,7 @@ impl Engine {
     /// Lets go of what has been crossfaded out and starts the replacements waiting. Returns how
     /// many samples to run, at most, before calling again.
     fn exchange(&mut self) -> Option<usize> {
-        if !self.core.with(|core| core.is_replacing()) {
+        if self.core.with(|core| core.replacing().is_none()) {
             if let Some(old) = self.old_ir.take() {
                 self.retire(Retired::Ir(old));
             }
@@ -294,11 +294,7 @@ impl Engine {
         if let Some(next) = self.next_ir.take() {
             let spare = self.core.with(|core| core.uses_spare(Stage::Convolver));
             let warm_up = next.as_ref().map_or(0, |ir| ir.warm_up);
-            let answer = self.core.with_mut(|core| {
-                core.set_warm_up(Stage::Convolver, warm_up);
-                core.replace(Stage::Convolver)
-            });
-            match answer {
+            match self.core.with_mut(|core| core.replace(Stage::Convolver, warm_up)) {
                 Replacement::After(wait) => {
                     self.next_ir = Some(next);
                     return Some(wait);
@@ -315,7 +311,7 @@ impl Engine {
         }
         if let Some(next) = self.next_live.take() {
             let spare = self.core.with(|core| core.uses_spare(Stage::Live));
-            match self.core.with_mut(|core| core.replace(Stage::Live)) {
+            match self.core.with_mut(|core| core.replace(Stage::Live, 0)) {
                 Replacement::After(wait) => {
                     self.next_live = Some(next);
                     return Some(wait);
@@ -330,7 +326,7 @@ impl Engine {
                 }
             }
         }
-        self.core.with(|core| core.is_replacing().then(|| core.change_remaining()).flatten())
+        self.core.with(|core| core.replacing().and(core.change_remaining()))
     }
 
     fn apply(&mut self, command: Command) {
@@ -400,17 +396,20 @@ impl Engine {
         let live = self.live.as_deref_mut();
         // The outgoing node's instance that was playing.
         let spare_live: Option<&mut dyn LiveDspNode> = match &mut self.old_live {
-            Some(old) if self.old_live_spare => old.twin(),
-            Some(old) => Some(&mut **old),
+            Some(old) => {
+                if self.old_live_spare && old.twin().is_some() { old.twin() } else { Some(&mut **old) }
+            }
             None => None,
         };
+        // A first response has nothing to be crossfaded from, not even its own spare.
+        let incoming_ir = self.core.with(|core| core.replacing() == Some(Stage::Convolver));
         self.core.with_mut(|core| {
             type Fft = RtFftBackend;
             match (ir, old_ir) {
                 (Some(ir), None) => ir.pairs.with_mut(|p| {
                     let convolver = (&mut p.left, &mut p.right, &mut *p.scratch_l, &mut *p.scratch_r);
-                    let spare = (&mut p.spare_left, &mut p.spare_right);
-                    core.process_with_spares(left, right, Some(convolver), Some(spare), live, spare_live);
+                    let spare = (!incoming_ir).then_some((&mut p.spare_left, &mut p.spare_right));
+                    core.process_with_spares(left, right, Some(convolver), spare, live, spare_live);
                 }),
                 (Some(ir), Some(old)) => ir.pairs.with_mut(|p| {
                     old.pairs.with_mut(|o| {

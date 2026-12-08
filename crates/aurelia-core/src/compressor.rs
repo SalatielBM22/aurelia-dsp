@@ -201,7 +201,7 @@ impl<'a> Compressor3<'a> {
             heard: SplitDomain::Time,
             progress: 0,
             fresh: true,
-            fade: ((fs * 0.005) as usize).max(1),
+            fade: ((fs * 0.005) as usize).clamp(1, 3_840),
             crossover_hz: CROSSOVER_HZ,
             split: [0.0; 2],
             low: [[0.0; 2]; 2],

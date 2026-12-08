@@ -114,14 +114,8 @@ impl<F: FftEngine, L: LiveDspNode + ?Sized> Block<'_, '_, '_, '_, '_, '_, '_, '_
         let spare = self.spare_convolver.as_mut().filter(|_| second);
         match (spare, self.convolver.as_mut()) {
             (Some((l, r)), Some((_, _, tmp_l, tmp_r))) => run_pair(l, r, tmp_l, tmp_r, left, right),
-            // The response being removed fades out with no other pair beside it, in stretches the
-            // kernel keeps short.
-            (Some((l, r)), None) => {
-                let (mut tmp_l, mut tmp_r) = ([0.0; CHUNK], [0.0; CHUNK]);
-                run_pair(l, r, &mut tmp_l, &mut tmp_r, left, right);
-            }
             (None, Some((l, r, tmp_l, tmp_r))) => run_pair(l, r, tmp_l, tmp_r, left, right),
-            (None, None) => {}
+            (_, None) => {}
         }
     }
 
@@ -169,6 +163,26 @@ impl<F: FftEngine, L: LiveDspNode + ?Sized> Rack for Block<'_, '_, '_, '_, '_, '
                     module.process(left, right);
                 }
             }
+        }
+    }
+
+    fn process_outgoing(&mut self, node: usize, left: &mut [f32], right: &mut [f32]) {
+        match Stage::ALL[node] {
+            Stage::Convolver => {
+                if let Some((l, r)) = self.spare_convolver.as_mut() {
+                    // The response being removed may have no other pair, nor its scratch, beside it.
+                    let (mut tmp_l, mut tmp_r) = ([0.0; CHUNK], [0.0; CHUNK]);
+                    run_pair(l, r, &mut tmp_l, &mut tmp_r, left, right);
+                }
+            }
+            Stage::Live => {
+                if let Some(spare) = self.spare_live.as_deref_mut() {
+                    spare.process_in_place(left, right);
+                    scrub(left, right);
+                }
+            }
+            // Only the host's processors are replaced.
+            _ => {}
         }
     }
 

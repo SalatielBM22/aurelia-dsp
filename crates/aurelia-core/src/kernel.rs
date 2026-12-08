@@ -23,6 +23,9 @@ pub(crate) trait Rack {
     /// Runs the node in place; with `old`, the instance left behind by [`Self::fork`].
     fn process(&mut self, node: usize, old: bool, left: &mut [f32], right: &mut [f32]);
 
+    /// Runs what the node's processor is replacing: nothing, if there was none before.
+    fn process_outgoing(&mut self, node: usize, left: &mut [f32], right: &mut [f32]);
+
     /// Forgets what the node has heard.
     fn reset(&mut self, node: usize);
 
@@ -50,7 +53,7 @@ pub(crate) struct Kernel<'a, const N: usize> {
     /// Order being run; `None` until the first block, which applies everything at once.
     order: Option<[u8; N]>,
     /// How far each node is into being heard: 0 is off. Up to `prime` it runs unheard (its delay,
-    /// and the fading in of its input), then it is crossfaded in until `full`.
+    /// what `settle` asks, and the fading in of its input), then it is crossfaded in until `full`.
     slots: [usize; N],
     /// Nodes of a single instance standing aside to change places, one bit each.
     aside: u16,
@@ -112,13 +115,9 @@ impl<'a, const N: usize> Kernel<'a, N> {
         self.lines.iter_mut().chain(&mut self.old_lines).for_each(Delay::reset);
     }
 
-    pub(crate) fn set_settle(&mut self, node: usize, samples: usize) {
-        self.settle[node] = samples;
-    }
-
-    /// Whether a processor is being replaced.
-    pub(crate) fn is_replacing(&self) -> bool {
-        self.moving.is_some_and(|m| m.from == m.to)
+    /// The node whose processor is being replaced.
+    pub(crate) fn replacing(&self) -> Option<usize> {
+        self.moving.filter(|m| m.from == m.to).map(|m| usize::from(m.from[m.first]))
     }
 
     /// Samples left of the move or replacement under way.
@@ -126,14 +125,15 @@ impl<'a, const N: usize> Kernel<'a, N> {
         self.moving.map(|m| m.len - m.progress)
     }
 
-    /// Starts handing `node` over to a replacement: until [`Self::is_replacing`] turns false the
-    /// rack must run the outgoing processor as the `old` instance and the incoming one as the node.
-    /// `Ok(false)` if the node is not heard, so that the processor can simply be exchanged.
-    /// `Err(wait)` while something else is under way: ask again after `wait` samples.
-    pub(crate) fn replace(&mut self, node: usize, on: u16) -> Result<bool, usize> {
+    /// Starts handing `node` over to a processor that needs `settle` samples beyond its delay:
+    /// until [`Self::replacing`] turns `None` the rack runs the incoming one as the node and the
+    /// other through [`Rack::process_outgoing`]. `Ok(false)` if the node is not heard, so that the
+    /// processor can simply be exchanged. `Err(wait)` while something else is under way: ask again
+    /// after `wait` samples.
+    pub(crate) fn replace(&mut self, node: usize, on: u16, settle: usize) -> Result<bool, usize> {
         if self.slots[node] <= self.prime(node) {
             // The node starts over, with the incoming processor.
-            self.slots[node] = 0;
+            (self.slots[node], self.settle[node]) = (0, settle);
             return Ok(false);
         }
         if let Some(wait) = self.remaining() {
@@ -145,13 +145,16 @@ impl<'a, const N: usize> Kernel<'a, N> {
         let Some(order) = self.order else { return Ok(false) };
         let Some(at) = order.iter().position(|&other| usize::from(other) == node) else { return Ok(false) };
         self.old_lines[node].copy_from(&self.lines[node]);
-        let len = self.fade + self.lines[node].len() + self.settle[node] + self.fade;
+        self.settle[node] = settle;
+        // Heard before, heard still.
+        self.slots[node] = self.full(node);
+        let len = self.fade + self.lines[node].len() + settle + self.fade;
         self.moving = Some(Move { from: order, to: order, first: at, last: at, progress: 0, len });
         Ok(true)
     }
 
     fn prime(&self, node: usize) -> usize {
-        self.lines[node].len() + self.fade
+        self.lines[node].len() + self.settle[node] + self.fade
     }
 
     fn full(&self, node: usize) -> usize {
@@ -294,10 +297,15 @@ impl<'a, const N: usize> Kernel<'a, N> {
     /// A node between the two orders: its switch holds still until the move is over.
     fn run_in_move(&mut self, rack: &mut impl Rack, node: usize, old: bool, l: &mut [f32], r: &mut [f32]) {
         let on = self.slots[node] == self.full(node);
+        let outgoing = old && self.replacing().is_some();
         let line = if old { &mut self.old_lines[node] } else { &mut self.lines[node] };
         if on {
             line.feed(l, r);
-            rack.process(node, old, l, r);
+            if outgoing {
+                rack.process_outgoing(node, l, r);
+            } else {
+                rack.process(node, old, l, r);
+            }
         } else {
             line.process(l, r);
         }

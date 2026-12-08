@@ -201,6 +201,57 @@ fn dragging_the_convolver_in_the_engine_leaves_no_hole() {
     }
 }
 
+/// A 200 Hz tone of 0.3 through `stage`, `change` sent at its crest: the output once under way.
+fn changed_at_a_crest(stages: &[Stage], before: Vec<Command>, change: Command) -> Vec<f32> {
+    let (mut engine, mut ctl) = Engine::new(FS);
+    let params = CoreParams { stages: StageSet::of(stages), limiter_enabled: false, ..CoreParams::default() };
+    send(&mut ctl, Command::Params(params));
+    before.into_iter().for_each(|command| send(&mut ctl, command));
+    let mut l = tone(28_800, 200.0, 0.3);
+    let mut r = l.clone();
+    run(&mut engine, &mut l[..9_660], &mut r[..9_660], 192);
+    send(&mut ctl, change);
+    run(&mut engine, &mut l[9_660..], &mut r[9_660..], 192);
+    l.split_off(3_000)
+}
+
+/// Neither a jump (a 0.6 tone at 200 Hz moves 0.016 a sample) nor a hole.
+fn assert_comes_in_smoothly(heard: &[f32], ends_at: f32) {
+    let step = heard.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+    assert!(step < 0.018, "step {step}");
+    for (i, period) in heard.as_chunks::<240>().0.iter().enumerate() {
+        let peak = period.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!((0.29..0.61).contains(&peak), "period {i}: {peak}");
+    }
+    let last = heard[heard.len() - 240..].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!((last - ends_at).abs() < 0.01, "ends at {last}");
+}
+
+fn impulse_response(ir: &[f32]) -> Command {
+    Command::ImpulseResponse(Some(Box::new(StereoIr::new(ir, ir).unwrap())))
+}
+
+#[test]
+fn the_first_impulse_response_is_crossfaded_in() {
+    let heard = changed_at_a_crest(&[Stage::Convolver], vec![], impulse_response(&tap(0, 2.0)));
+    assert_comes_in_smoothly(&heard, 0.6);
+}
+
+#[test]
+fn the_first_program_is_crossfaded_in() {
+    let node = Tattle(2.0, mpsc::channel().0);
+    let heard = changed_at_a_crest(&[Stage::Live], vec![], Command::LiveNode(Some(Box::new(node))));
+    assert_comes_in_smoothly(&heard, 0.6);
+}
+
+#[test]
+fn a_response_with_a_delay_of_its_own_is_switched_on_without_a_hole() {
+    // 50 ms, as a long linear-phase filter would have: ten periods, so it lines up again.
+    let params = CoreParams { stages: StageSet::of(&[Stage::Convolver]), limiter_enabled: false, ..CoreParams::default() };
+    let heard = changed_at_a_crest(&[], vec![impulse_response(&tap(2_400, 1.0))], Command::Params(params));
+    assert_comes_in_smoothly(&heard, 0.3);
+}
+
 /// Reports the thread it is dropped on.
 struct Tattle(f32, mpsc::Sender<ThreadId>);
 

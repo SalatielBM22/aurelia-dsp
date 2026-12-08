@@ -66,7 +66,7 @@ fn movable_latency(fs: f64) -> usize {
 pub enum Replacement {
     /// The slot is not heard: exchange the processor.
     Now,
-    /// Exchange it, keeping the outgoing one as spare while [`AureliaCore::is_replacing`].
+    /// Exchange it, keeping the outgoing one, if any, as spare until [`AureliaCore::replacing`] turns `None`.
     Crossfade,
     /// Something else is under way: ask again after this many samples.
     After(usize),
@@ -219,11 +219,16 @@ impl<'a> AureliaCore<'a> {
     }
 
     /// Tells the chain that the processor of a host slot (convolver, live node) is about to be
-    /// exchanged. On [`Replacement::Crossfade`], pass the incoming processor as the slot's and the
-    /// outgoing one as its spare to [`Self::process_with_spares`], until [`Self::is_replacing`]
-    /// turns false: the chain then goes from one to the other without a hole.
-    pub fn replace(&mut self, stage: Stage) -> Replacement {
-        match self.kernel.replace(stage as usize, self.params.stages.bits()) {
+    /// exchanged, the first one and its removal included, and how many samples the new one needs
+    /// before its output means something (`warm_up`: the delay built into a linear-phase response,
+    /// else 0). On [`Replacement::Crossfade`], pass the incoming processor as the slot's and the
+    /// outgoing one, if there was one, as its spare to [`Self::process_with_spares`] until
+    /// [`Self::replacing`] turns `None`: the chain goes from one to the other without a hole.
+    pub fn replace(&mut self, stage: Stage, warm_up: usize) -> Replacement {
+        if !matches!(stage, Stage::Convolver | Stage::Live) {
+            return Replacement::Now;
+        }
+        match self.kernel.replace(stage as usize, self.params.stages.bits(), warm_up) {
             Ok(false) => Replacement::Now,
             Ok(true) => {
                 self.flipped &= !(1 << stage as u16);
@@ -233,8 +238,9 @@ impl<'a> AureliaCore<'a> {
         }
     }
 
-    pub fn is_replacing(&self) -> bool {
-        self.kernel.is_replacing()
+    /// The host slot whose processor is being crossfaded out.
+    pub fn replacing(&self) -> Option<Stage> {
+        self.kernel.replacing().map(|node| Stage::ALL[node])
     }
 
     /// Samples left of the change of order or of processor under way, if any.
@@ -246,12 +252,6 @@ impl<'a> AureliaCore<'a> {
     /// host has to hand over as outgoing when it exchanges them.
     pub fn uses_spare(&self, stage: Stage) -> bool {
         self.flipped & (1 << stage as u16) != 0
-    }
-
-    /// Samples the processor of a host slot needs before its output means something, such as the
-    /// delay built into a linear-phase response. A change then waits that long before it turns to it.
-    pub fn set_warm_up(&mut self, stage: Stage, samples: usize) {
-        self.kernel.set_settle(stage as usize, samples);
     }
 
     pub fn process_f32_planar<F, L>(
@@ -270,7 +270,7 @@ impl<'a> AureliaCore<'a> {
     /// [`Self::process_f32_planar`] with spares for the host slots. A second pair of convolvers with
     /// the same responses lets the convolver be moved in the chain without dropping out (which pair
     /// plays is up to the core, so pass both on every call); a live node brings its own through
-    /// [`LiveDspNode::twin`]. During a [`Self::replace`], the spare is the outgoing processor.
+    /// [`LiveDspNode::twin`]. During a [`Self::replace`], the spare is the outgoing processor, absent if there was none.
     pub fn process_with_spares<F, L>(
         &mut self,
         left: &mut [f32],

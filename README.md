@@ -41,7 +41,7 @@ The chain is run by a small real-time kernel (`aurelia-core/src/kernel.rs`) that
 
 - **One latency.** Every stage costs its delay whether it runs or not (a delay line stands in), so switching, reordering and changing the compressor's domain never move the audio in time: 1560 samples at 48 kHz (32.5 ms), of which the compressor's frame is 1280, the limiter 240 and the saturator 40.
 - **No holes, no clicks.** A switch crossfades its stage with that delay line. A new order is run beside the old one on second instances carrying on from the same state; the old one is heard until the new one has filled up, then they are crossfaded. A new impulse response or Faust program is crossfaded from the old one the same way.
-- **Cost.** The stretch of the chain that changes runs twice for 20 to 47 ms, so allow twice the load of the chain for that long.
+- **Cost.** The stretch of the chain that changes runs twice for 20 to 47 ms, so allow twice the load of the chain for that long. An impulse response with a delay of its own (the position of its loudest tap, as in a long linear-phase filter) lengthens by that much the changes that involve it.
 
 While a stage plays, a change to one of its controls travels there over 20 ms (in steps of 16 samples, whatever the block size), the post gain moves every sample and an EQ change glides its coefficients.
 
@@ -148,7 +148,7 @@ Measured limits:
 - Nothing was measured on Cortex-M hardware, and nothing was listened to.
 - There is no gate or expander. Each stage exists once in the chain.
 - Virtual bass makes sum and difference tones of two bass notes. Against the harmonics: −13 dB for 45 + 100 Hz, −7 dB for 40 + 70 Hz, −3 to −5 dB for notes a fifth apart, and about as loud for two notes within one band.
-- Stages switched on, and a convolver or Faust program that is moved or replaced, start with an empty memory: their tails build up again. A change asked for while another is under way waits for it (at most about 50 ms).
+- Stages switched on, and a convolver or Faust program that is moved or replaced, start with an empty memory: their tails build up again. A change asked for while another is under way waits for it (about 50 ms, plus the delay built into an impulse response).
 - The compressor's frequency domain at unit ratios returns the input delayed, within 2e-6 of full scale (44.1 to 192 kHz), and its detector is within 0.5 dB of the static curve at 50 Hz, 1, 10 and 18 kHz (steady tones). On a tone jumping 28 dB, nothing is ducked ahead of time, the frame smears up to 3.3 dB backwards onto the milliseconds before the jump (bass), and the gain is already 4 to 7 dB down 1 ms after it, where the time domain has hardly moved: it behaves as with a lookahead.
 - Compressor attack and release and the dither (with its switch) take effect at once. After the limiter's ceiling is lowered, the output may reach the old one for up to the lookahead.
 

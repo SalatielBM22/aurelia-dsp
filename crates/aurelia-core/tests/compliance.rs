@@ -654,6 +654,13 @@ fn non_finite_parameters_are_ignored() {
     let (mut l, mut r) = (vec![0.5f32; 512], vec![0.5f32; 512]);
     lim.process_in_place(&mut l, &mut r, 1.0);
     assert_eq!(l[511], 0.5);
+
+    // Nor may the compressor's change of domain, whose length comes from the rate, panic.
+    let mut ws = vec![0.0; compressor_workspace_len(f64::INFINITY)];
+    let mut compressor = Compressor3::prepare(f64::INFINITY, &mut ws).unwrap();
+    compressor.process_in_place(&mut l, &mut r);
+    compressor.set_domain(aurelia_core::SplitDomain::Frequency);
+    compressor.process_in_place(&mut l, &mut r);
 }
 
 #[test]

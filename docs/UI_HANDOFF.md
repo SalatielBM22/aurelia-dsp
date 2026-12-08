@@ -4,7 +4,7 @@ For whoever builds the Android app (Kotlin and/or Slint). State: 2026-12-07, wit
 
 **If you built against the previous `main`:** the per-stage `*_enabled` booleans of `CoreParams` became `stages: StageSet`; there are nine stages instead of seven, so saved order words are rejected and have to be rebuilt; drive the audio through `Engine`/`Controller` (below) instead of `AureliaCore` and `AtomicCoreParams`.
 
-**Changed in the next one:** the chain has a fixed latency (below), and no change of order, switch, response or program leaves a hole any more. `Engine`/`Controller` code keeps compiling. Code on `AureliaCore` itself: size the memory with `core_workspace_len`, and `dip`/`dip_remaining` gave way to `replace`.
+**Changed in the next one:** the chain has a fixed latency (below), and no change of order, switch, response or program leaves a hole any more. `Engine`/`Controller` code keeps compiling. Code on `AureliaCore` itself: size the memory with `core_workspace_len`, and `dip`/`dip_remaining` gave way to `replace`/`replacing`.
 
 ## What exists and what does not
 
@@ -66,7 +66,7 @@ loop {
 - Drag and drop: `params.order = params.order.moved(from, to)` with positions `0..STAGE_COUNT`.
 - Presets: save the order as a list of `stage.name()` and each control by stage and parameter name; rebuild the order with `ChainOrder::new`. Positions and indices change when modules or controls are added, so do not store them (nor the `u64` of `ChainOrder::to_bits()`, which holds positions).
 - **A drag is heard as a crossfade, never as a hole or a click.** The old order keeps playing while the new one fills up beside it, then one turns into the other: about 20 ms, or 47 ms when the dragged stretch includes the compressor. A drag made during another is taken up after it. The convolver and Faust programs move the same way (the engine keeps a second instance of each, so an impulse response takes twice its memory); their tails start again.
-- A switch crossfades that stage alone over 10 ms; the others do not notice. Switching on, the stage first fills up unheard (10 ms, plus its delay), then fades in. It starts empty, so a reverb or convolver builds its tail again.
+- A switch crossfades that stage alone over 10 ms; the others do not notice. Switching on, the stage first fills up unheard (10 ms, plus its delay and, for a linear-phase impulse response, the delay built into it), then fades in. It starts empty, so a reverb or convolver builds its tail again.
 - Switches are `params.stages`: `params.stages.set(Stage::Reverb, true)`.
 - The limiter's switch is crossfaded too, over 5 ms. The dither's acts at once.
 

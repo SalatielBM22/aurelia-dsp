@@ -209,8 +209,8 @@ impl TruePeakLimiter {
     fn size_for_rate(&mut self) {
         let fs = self.fs as f32;
         self.delay_len = (libm::roundf(5.0 * fs / 1000.0) as usize).clamp(MIN_LOOKAHEAD, MAX_LOOKAHEAD);
-        // The 5 ms of the chain's other crossfades.
-        self.blend_len = (libm::roundf(5.0 * fs / 1000.0) as usize).max(1);
+        // The 5 ms of the chain's other crossfades, bounded for a nonsense rate (5 ms at 768 kHz).
+        self.blend_len = (libm::roundf(5.0 * fs / 1000.0) as usize).clamp(1, 3_840);
         self.blend = if self.enabled { self.blend_len } else { 0 };
         self.peak_hold = PeakHold::new(self.delay_len + 1);
         self.reset();
