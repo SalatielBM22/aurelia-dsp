@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use aurelia_core::{
     AureliaCore, CoreParams, DitherProfile, EqBand, HybridNupcConvolver, ParametricEqBank, Stage,
-    StageSet, fdn_workspace_len,
+    StageSet, core_workspace_len,
 };
 use aurelia_host::{
     AtomicCoreParams, Command, Engine, FaustBackend, FaustLiveNode, RtFftBackend, StereoIr,
@@ -60,7 +60,7 @@ fn full_chain_never_touches_the_heap_while_processing() {
             backend,
         )
         .unwrap_or_else(|e| panic!("{e:?}"));
-        let mut ws = vec![0.0; fdn_workspace_len(FS)];
+        let mut ws = vec![0.0; core_workspace_len(FS)];
         let mut core = AureliaCore::prepare(FS, &mut ws).unwrap();
         let published = AtomicCoreParams::new(CoreParams {
             stages: StageSet::of(&Stage::ALL),
@@ -152,6 +152,8 @@ fn the_engine_takes_every_command_without_touching_the_heap() {
             vec![param(Stage::Reverb, "wet", 0.2), Command::ResetLoudness],
             vec![param(Stage::VirtualBass, "harmonics", -3.0)],
             vec![param(Stage::Compressor, "high threshold", -30.0), param(Stage::Compressor, "attack", 5.0)],
+            vec![param(Stage::Compressor, "frequency domain", 1.0)],
+            vec![param(Stage::Compressor, "low crossover", 300.0), param(Stage::Compressor, "high crossover", 6_000.0)],
             vec![
                 Command::Leveler { target_lufs: -18.0, max_boost_db: 6.0 },
                 Command::Limiter { ceiling_db: -2.0, release_ms: 60.0, lookahead_ms: 3.0 },
@@ -167,7 +169,7 @@ fn the_engine_takes_every_command_without_touching_the_heap() {
         .into_iter();
         let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
         let mut calls = 0;
-        for block in 0..600 {
+        for block in 0..700 {
             if block % 40 == 0
                 && let Some(batch) = changes.next()
             {
@@ -185,7 +187,7 @@ fn the_engine_takes_every_command_without_touching_the_heap() {
             assert!(l.iter().chain(&r).all(|v| v.is_finite()));
         }
         assert!(changes.next().is_none());
-        println!("engine, Faust {name}: {calls} heap calls in 600 blocks of commands");
+        println!("engine, Faust {name}: {calls} heap calls in 700 blocks of commands");
         assert_eq!(calls, 0);
     }
 }

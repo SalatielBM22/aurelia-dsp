@@ -7,7 +7,7 @@
 
 use aurelia_core::{
     AureliaCore, ChainOrder, CoreParams, EqBand, HybridNupcConvolver, LiveDspNode, STAGE_COUNT,
-    Stage, StageSet, fdn_workspace_len,
+    Stage, StageSet, core_workspace_len,
 };
 use rtconv_simd::fft::{Backend as SimdBackend, MicroFft};
 
@@ -44,7 +44,7 @@ fn with_rig<R>(run: impl for<'w> FnOnce(&mut AureliaCore<'_>, &mut Conv<'w>, &mu
     let (mut wa, mut wb) = (vec![0.0; req.total_f32], vec![0.0; req.total_f32]);
     let mut ca = Conv::prepare(&ir, 64, 64, &mut wa, simd, MicroFft).unwrap();
     let mut cb = Conv::prepare(&ir, 64, 64, &mut wb, simd, MicroFft).unwrap();
-    let mut ws = vec![0.0; fdn_workspace_len(FS)];
+    let mut ws = vec![0.0; core_workspace_len(FS)];
     let mut core = AureliaCore::prepare(FS, &mut ws).unwrap();
     core.eq.configure_bands(
         FS,

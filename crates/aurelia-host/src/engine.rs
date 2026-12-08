@@ -13,7 +13,7 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 
 use aurelia_core::{
     AureliaCore, CoreParams, DEFAULT_HEAD_LEN, DitherProfile, HybridNupcConvolver, LiveDspNode,
-    ParametricEqBank, Stage, StereoDither, fdn_workspace_len,
+    ParametricEqBank, Stage, StereoDither, core_workspace_len,
 };
 use aurelia_owned::{Borrower, Owned};
 use rtconv_simd::ConvError;
@@ -201,8 +201,8 @@ impl Engine {
     /// audio thread.
     #[allow(clippy::new_ret_no_self)]
     pub fn new(fs: f64) -> (Self, Controller) {
-        let core = Owned::new(fdn_workspace_len(fs), |workspace| {
-            AureliaCore::prepare(fs, workspace).expect("sized by fdn_workspace_len")
+        let core = Owned::new(core_workspace_len(fs), |workspace| {
+            AureliaCore::prepare(fs, workspace).expect("sized by core_workspace_len")
         });
         let (commands, command_rx) = sync_channel(QUEUE);
         // Room for one return per queued change, plus what the engine holds.

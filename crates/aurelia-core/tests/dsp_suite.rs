@@ -8,7 +8,7 @@
 use aurelia_core::{
     AnalogSaturator, AureliaCore, BiquadQ31, Bs2bCrossfeed, Bs2bPreset, BypassLiveNode,
     DitherProfile, EqBand, EqMode, FdnReverb, FilterFamily, FilterOrder, HybridNupcConvolver,
-    ParametricEqBank, StereoDither, StereoWidener, TruePeakLimiter, fdn_workspace_len,
+    ParametricEqBank, StereoDither, StereoWidener, TruePeakLimiter, core_workspace_len, fdn_workspace_len,
     hadamard8_in_place, householder_in_place,
 };
 use rtconv_simd::fft::{Backend as SimdBackend, MicroFft};
@@ -534,7 +534,7 @@ fn stateful_stages_recover_after_a_non_finite_sample() {
 #[test]
 fn core_processes_whole_block_when_scratch_is_shorter() {
     let fs = 48_000.0;
-    let mut ws = vec![0.0; fdn_workspace_len(fs)];
+    let mut ws = vec![0.0; core_workspace_len(fs)];
     let mut core = AureliaCore::prepare(fs, &mut ws).unwrap();
     core.params.limiter_enabled = false;
     core.params.post_gain_lin = 0.5;
@@ -575,7 +575,7 @@ fn core_processes_whole_block_when_scratch_is_shorter() {
 #[test]
 fn core_uses_flat_tpdf_when_no_shaper_matches_the_sample_rate() {
     let fs = 96_000.0;
-    let mut ws = vec![0.0; fdn_workspace_len(fs)];
+    let mut ws = vec![0.0; core_workspace_len(fs)];
     let mut core = AureliaCore::prepare(fs, &mut ws).unwrap();
     core.params.limiter_enabled = false;
     core.params.dither_enabled = true;

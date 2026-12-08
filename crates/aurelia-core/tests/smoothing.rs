@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use aurelia_core::{
-    AureliaCore, BypassLiveNode, EqBand, ParametricEqBank, Stage, StageSet, fdn_workspace_len,
+    AureliaCore, BypassLiveNode, EqBand, ParametricEqBank, Stage, StageSet, core_workspace_len,
 };
 use rtconv_simd::fft::MicroFft;
 
@@ -31,7 +31,7 @@ fn largest_step(signal: &[f32]) -> f32 {
 
 /// Only `stages` run, with neither limiter nor dither.
 fn with_core<R>(stages: &[Stage], f: impl FnOnce(&mut AureliaCore<'_>) -> R) -> R {
-    let mut workspace = vec![0.0; fdn_workspace_len(FS)];
+    let mut workspace = vec![0.0; core_workspace_len(FS)];
     let mut core = AureliaCore::prepare(FS, &mut workspace).unwrap();
     core.params.stages = StageSet::of(stages);
     core.params.limiter_enabled = false;

@@ -5,13 +5,13 @@
 
 #![forbid(unsafe_code)]
 
-use aurelia_core::{AureliaCore, BypassLiveNode, Stage, StageSet, fdn_workspace_len};
+use aurelia_core::{AureliaCore, BypassLiveNode, Stage, StageSet, core_workspace_len};
 use rtconv_simd::fft::MicroFft;
 
 const FS: f64 = 48_000.0;
 
 fn with_core<R>(f: impl FnOnce(&mut AureliaCore<'_>) -> R) -> R {
-    let mut workspace = vec![0.0; fdn_workspace_len(FS)];
+    let mut workspace = vec![0.0; core_workspace_len(FS)];
     f(&mut AureliaCore::prepare(FS, &mut workspace).unwrap())
 }
 

@@ -19,7 +19,7 @@ input  (NaN/Inf replaced by 0)
   6  binaural crossfeed        │
   7  stereo widener            │
   8  FDN reverb                │
-  9  three-band compressor     ┘
+  9  three-band compressor     ┘ time or frequency domain
  10  post gain + true-peak limiter
  11  dither
 output
@@ -75,7 +75,7 @@ Every source file carries explicit SPDX headers and full license attributions ar
 - **Hybrid Direct + NUPC Convolver** (`aurelia-core/src/convolver.rs`, powered by [`SM-Acoustics/rtconv-simd`](https://github.com/SM-Acoustics/rtconv-simd) + `rtfft`).
 - **True-Peak Lookahead Limiter** (`aurelia-core/src/limiter.rs`, ITU-R BS.1770-5 Annex 2 4× polyphase detector; the held gain requirement is released exponentially and averaged over the lookahead, 24 samples minimum; concepts from `bogware/damp` & `Signalsmith DSP`).
 - **8-Channel FDN Reverb** (`aurelia-core/src/reverb.rs`, `Signalsmith DSP` Hadamard/Householder orthogonal diffusion; damping proportional to each delay length, after Jot & Chaigne).
-- **Loudness meter and leveler** (`aurelia-core/src/loudness.rs`, ITU-R BS.1770-5 gating) and **three-band compressor** (`aurelia-core/src/compressor.rs`, after Giannoulis, Massberg & Reiss 2012).
+- **Loudness meter and leveler** (`aurelia-core/src/loudness.rs`, ITU-R BS.1770-5 gating) and **three-band compressor** (`aurelia-core/src/compressor.rs`, after Giannoulis, Massberg & Reiss 2012) with movable crossovers and a choice of split: first-order filters without delay, or pseudo multiresolution on an undersampled STFT frame (`compressor/spectral.rs`, an independent implementation of the technique JamesDSP's compander offers under that name; 1280 samples of delay at 48 kHz).
 - **4× oversampled saturator** (`aurelia-core/src/analog.rs`, `oversample.rs`).
 - **Virtual bass** (`aurelia-core/src/vbass.rs`): harmonics 2 to 5 of the missing fundamental by Chebyshev polynomials on three peak-normalized bands (after Oo & Gan 2008, Lee, Lee & Park 2013, Moon, Park & Whang 2016); no added latency.
 - **TPDF + Psychoacoustic Noise-Shaped Dither** (`aurelia-core/src/dither.rs`, coefficients from `CamillaDSP`).
@@ -108,8 +108,9 @@ Measured with `block_sizing` on one ARM64 Android phone (2.5 GHz performance cor
 - The mean hardly depends on the block size. The peaks do.
 - Use 256 frames or more. At 32 frames the slow core misses its deadline in the 99.9th percentile.
 - Peaks differ widely between runs, and single blocks of many deadlines have appeared even on the fast core. Other processes are the likely cause (not verified); an app needs buffering that absorbs it.
-- Mean load at 192 frames, fast / slow core: convolver 4096 taps 2.1 / 11 %, 65536 taps 3.0 / 15 %, virtual bass 2.2 / 5.0 %, saturator 1.2 / 4.2 %, 10-band EQ 1.0 / 1.8 %, limiter 0.7 / 1.7 %, reverb 0.5 / 1.9 %, compressor 0.4 / 1.0 %, widener 0.4 / 1.0 %, dither 0.4 / 1.2 %, crossfeed 0.3 / 0.6 %, leveler 0.2 / 0.5 %.
-- Memory: convolver workspace 142 KiB per channel for 4096 taps and 1.25 MiB for 65536, reverb 60 KiB, core state 28 KiB.
+- Mean load at 192 frames, fast / slow core: convolver 4096 taps 2.1 / 11 %, 65536 taps 3.0 / 15 %, virtual bass 2.2 / 5.0 %, saturator 1.2 / 4.2 %, 10-band EQ 1.0 / 1.8 %, limiter 0.7 / 1.7 %, reverb 0.5 / 1.9 %, compressor in the time domain 0.4 / 1.0 %, widener 0.4 / 1.0 %, dither 0.4 / 1.2 %, crossfeed 0.3 / 0.6 %, leveler 0.2 / 0.5 %.
+- The compressor in the frequency domain, alone, costs 1.1 / 4.8 % on average. Its frame falls due every 256 samples, so at 64 frames one block in four carries it: the 99.9th percentile there is 5 / 24 % of the deadline.
+- Memory: convolver workspace 142 KiB per channel for 4096 taps and 1.25 MiB for 65536, reverb 60 KiB, compressor 90 KiB (needed in either domain), core state 29 KiB.
 
 ## Verification
 
@@ -144,6 +145,7 @@ Measured limits:
 - There is no gate or expander. Each stage exists once in the chain.
 - Virtual bass makes sum and difference tones of two bass notes. Against the harmonics: −13 dB for 45 + 100 Hz, −7 dB for 40 + 70 Hz, −3 to −5 dB for notes a fifth apart, and about as loud for two notes within one band.
 - Changing the order or a switch fades the output, but a delay line also keeps the splice between the two arrangements and can repeat it after the fade (measured about −34 dB with a single strong echo as the impulse response).
+- The compressor's frequency domain at unit ratios returns the input delayed, within 2e-6 of full scale (44.1 to 192 kHz), and its detector is within 0.5 dB of the static curve at 50 Hz, 1, 10 and 18 kHz (steady tones; transients were not characterized).
 - Compressor attack and release, the limiter, the dither and their switches take effect at once. A new limiter lookahead empties its delay line; after lowering the ceiling the output may reach the old one for up to the lookahead.
 
 ## License

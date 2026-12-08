@@ -183,6 +183,7 @@ impl AureliaCore<'_> {
                 Fade::Steady => Fade::Steady,
                 Fade::Out(k) if k + len < total => Fade::Out(k + len),
                 Fade::Out(_) => {
+                    self.apply_restarts();
                     // A stage that was off still holds audio from when it was switched off.
                     for stage in wanted.running().filter(|&s| !active.has(s)) {
                         self.reset_stage(stage, convolver_lr, live_node);

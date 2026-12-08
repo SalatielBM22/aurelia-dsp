@@ -1,6 +1,6 @@
 # UI handoff: what the app layer gets from the engine
 
-For whoever builds the Android app (Kotlin and/or Slint). State: 2026-12-07, with `Engine`/`Controller`, compressor, leveler, virtual bass and smoothed controls.
+For whoever builds the Android app (Kotlin and/or Slint). State: 2026-12-07, with `Engine`/`Controller`, compressor (time or frequency domain), leveler, virtual bass and smoothed controls.
 
 **If you built against the previous `main`:** the per-stage `*_enabled` booleans of `CoreParams` became `stages: StageSet`; there are nine stages instead of seven, so saved order words are rejected and have to be rebuilt; drive the audio through `Engine`/`Controller` (below) instead of `AureliaCore` and `AtomicCoreParams`.
 
@@ -62,16 +62,16 @@ loop {
 - Pinned at the top, not draggable: the leveler (`leveler_enabled`).
 - Pinned at the bottom, not draggable: post gain + limiter, then dither.
 - Drag and drop: `params.order = params.order.moved(from, to)` with positions `0..STAGE_COUNT`.
-- Presets: `ChainOrder::to_bits()` / `from_bits()` is one `u64`; `from_bits` rejects invalid words.
+- Presets: save the order as a list of `stage.name()` and each control by stage and parameter name; rebuild the order with `ChainOrder::new`. Positions and indices change when modules or controls are added, so do not store them (nor the `u64` of `ChainOrder::to_bits()`, which holds positions).
 - A change of order or of a stage switch fades out 5 ms and back in 5 ms. A stage switched back on starts empty, so a reverb or convolver rebuilds its tail.
 - Switches are `params.stages`: `params.stages.set(Stage::Reverb, true)`.
 - Switching the limiter or the dither acts at once.
 
 ## Parameters
 
-`stage.params()` describes every scalar control of a stage: `name`, `unit`, `min`, `max`, `default` and `smooth`. Build the sliders from it. Send `Command::Param { stage, index, value }`; out of range is clamped and non-finite is ignored.
+`stage.params()` describes every scalar control of a stage: `name`, `unit`, `min`, `max`, `default`, `smooth` and `restart`. Build the sliders from it. Send `Command::Param { stage, index, value }`; out of range is clamped and non-finite is ignored.
 
-While the stage plays, a `smooth` control travels to the new value over 20 ms, the post gain does so sample by sample and an EQ bank glides, so sliders can be sent as they are dragged. Controls that are not `smooth` (compressor attack and release) act at once.
+While the stage plays, a `smooth` control travels to the new value over 20 ms, the post gain does so sample by sample and an EQ bank glides, so sliders can be sent as they are dragged. A `restart` control is a choice (draw a switch): the core rounds it, fades out, applies it, resets the module and fades back in. The others (compressor attack and release) act at once.
 
 | Stage | Controls (`name`: range, default) | Notes |
 | :--- | :--- | :--- |
@@ -80,7 +80,22 @@ While the stage plays, a `smooth` control travels to the new value over 20 ms, t
 | Crossfeed | `cutoff`: 300..2000 Hz, 700 · `feed`: 1..15 dB, 4.5 | Presets are pairs: default 700 / 4.5, Cmoy 700 / 6, Jan Meier 650 / 9.5 |
 | Widener | `width`: 0..2, 1 · `mono below`: 40..400 Hz, 120 | |
 | Reverb | `decay`: 0.1..20 s, 1.8 · `damping`: 200..20000 Hz, 6500 · `wet`: 0..1, 0.25 | Offer at most 2 s: above that the network has too few modes (see the literature review) |
-| Compressor | `low`, `mid`, `high` × (`threshold` −60..0 dB, `ratio` 1..20, `lift below` −70..0 dB, `lift ratio` 1..10, `makeup` ±12 dB) · `attack` 0.5..500 ms · `release` 5..5000 ms | Named `"mid ratio"` and so on. Bands split at 150 Hz and 4 kHz; levels are dBFS with a full-scale sine at 0 |
+| Compressor | `low`, `mid`, `high` × (`threshold` −60..0 dB, `ratio` 1..20, `lift below` −70..0 dB, `lift ratio` 1..10, `makeup` ±12 dB) · `attack` 0.5..500 ms · `release` 5..5000 ms · `low crossover` 40..1000 Hz, 150 · `high crossover` 1000..16000 Hz, 4000 · `frequency domain` 0..1, 0 | Named `"mid ratio"` and so on. Levels are dBFS with a full-scale sine at 0. See below |
+
+### Compressor: time or frequency domain
+
+`frequency domain` at 0 splits the bands in time, at 1 in frequency. Both follow the two crossover controls, which can be dragged while it plays.
+
+| | Time (0, default) | Frequency (1) |
+| :--- | :--- | :--- |
+| Crossovers | First order: soft, bands overlap widely | Two thirds of an octave wide (wider below about 180 Hz) |
+| Delay | None | 1280 samples at 44.1 and 48 kHz (27 to 29 ms), 2560 at 96 kHz, 5120 at 192 kHz |
+| Attack | From 0.5 ms | Not faster than one frame hop, about 5 ms |
+
+- The same settings sound different: the sharper split keeps a tone in one band, so it is compressed more fully.
+- Switching leaves a gap of about 10 ms towards time and about 65 ms towards frequency.
+- While the frequency domain is on, every change of order or of a stage switch also mutes about 55 ms longer.
+- Video apps: the delay is not reported by `Meters`. Take it from the table.
 
 Everything else:
 

@@ -29,7 +29,7 @@ pub mod vbass;
 pub use analog::{AnalogSaturator, StereoWidener};
 pub use chain::ChainOrder;
 use chain::{Fade, Layout};
-pub use compressor::{Compressor3, CompressorBand};
+pub use compressor::{Compressor3, CompressorBand, SplitDomain, compressor_workspace_len};
 pub use convolver::{DEFAULT_HEAD_LEN, HybridNupcConvolver, HybridNupcMemoryReq, build_nupc_plan};
 pub use crossfeed::{Bs2bCrossfeed, Bs2bPreset};
 pub use dither::{DitherProfile, StereoDither};
@@ -48,6 +48,11 @@ pub use simd::{
     DENORMAL_GUARD, cheap_energy_crossfade, db_to_lin, detect_level, f32_to_q31, flush_denormal,
     lin_to_db, q31_add, q31_mul, q31_to_f32,
 };
+
+/// `f32` words [`AureliaCore::prepare`] needs at `fs`: the reverb's and the compressor's.
+pub fn core_workspace_len(fs: f64) -> usize {
+    fdn_workspace_len(fs) + compressor_workspace_len(fs)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct CoreParams {
@@ -100,7 +105,7 @@ pub struct AureliaCore<'a> {
     pub crossfeed: Bs2bCrossfeed,
     pub widener: StereoWidener,
     pub reverb: FdnReverb<'a>,
-    pub compressor: Compressor3,
+    pub compressor: Compressor3<'a>,
     pub limiter: TruePeakLimiter,
     pub dither: StereoDither,
     /// Order and switches being run; `None` until the first block, which applies them at once.
@@ -113,7 +118,12 @@ pub struct AureliaCore<'a> {
 }
 
 impl<'a> AureliaCore<'a> {
-    pub fn prepare(fs: f64, reverb_workspace: &'a mut [f32]) -> Option<Self> {
+    /// `None` if `workspace` is shorter than [`core_workspace_len`] or `fs` is not usable.
+    pub fn prepare(fs: f64, workspace: &'a mut [f32]) -> Option<Self> {
+        if workspace.len() < core_workspace_len(fs) {
+            return None;
+        }
+        let (reverb_workspace, compressor_workspace) = workspace.split_at_mut(fdn_workspace_len(fs));
         let reverb = FdnReverb::prepare(fs, reverb_workspace)?;
         // Shapers are designed for one rate each; anywhere else they put the noise in the wrong band.
         let dither_profile = if libm::fabs(fs - 44_100.0) < 0.5 {
@@ -132,7 +142,7 @@ impl<'a> AureliaCore<'a> {
             crossfeed: Bs2bCrossfeed::new(fs, Bs2bPreset::Default),
             widener: StereoWidener::new(fs),
             reverb,
-            compressor: Compressor3::new(fs),
+            compressor: Compressor3::prepare(fs, compressor_workspace)?,
             limiter: TruePeakLimiter::new(fs),
             dither: StereoDither::new(24, dither_profile),
             active: None,

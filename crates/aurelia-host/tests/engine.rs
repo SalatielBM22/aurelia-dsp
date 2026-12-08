@@ -11,7 +11,7 @@ use std::thread::{self, ThreadId};
 use aurelia_core::{
     AureliaCore, Bs2bPreset, CompressorBand, CoreParams, DitherProfile, EqBand, FilterFamily,
     HybridNupcConvolver, LiveDspNode, ParametricEqBank, Stage, StageSet, StereoDither,
-    fdn_workspace_len,
+    core_workspace_len,
 };
 use aurelia_host::{Command, Controller, Engine, RtFftBackend, StereoIr};
 use rtconv_simd::fft::Backend as SimdBackend;
@@ -101,7 +101,7 @@ fn commands_have_exactly_the_effect_of_the_direct_calls() {
     let (mut wa, mut wb) = (vec![0.0; req.total_f32], vec![0.0; req.total_f32]);
     let mut ca = HybridNupcConvolver::prepare(&ir, 64, 256, &mut wa, simd, RtFftBackend::new()).unwrap();
     let mut cb = HybridNupcConvolver::prepare(&ir, 64, 256, &mut wb, simd, RtFftBackend::new()).unwrap();
-    let mut ws = vec![0.0; fdn_workspace_len(FS)];
+    let mut ws = vec![0.0; core_workspace_len(FS)];
     let mut core = AureliaCore::prepare(FS, &mut ws).unwrap();
     core.params = all_on();
     core.eq.configure_bands(FS, &bands);
