@@ -73,6 +73,8 @@ fn without_compression_the_frequency_mode_only_delays() {
             neutral(core);
             set(core, "frequency domain", FREQUENCY);
             assert_eq!(core.module(Stage::Compressor).unwrap().latency(), latency as f32, "{fs}");
+            // The saturator (off) and the limiter delay as well.
+            let total = core.latency_samples();
             let mut state = 5u32;
             let input: Vec<f32> = (0..24_000)
                 .map(|_| {
@@ -83,7 +85,7 @@ fn without_compression_the_frequency_mode_only_delays() {
             let (mut left, mut right) = (input.clone(), input.clone());
             run(core, &mut left, &mut right, 192);
             for n in 0..input.len() {
-                let expected = if n < latency { 0.0 } else { input[n - latency] };
+                let expected = if n < total { 0.0 } else { input[n - total] };
                 assert!((left[n] - expected).abs() < 2e-6, "{fs}: sample {n}: {} vs {expected}", left[n]);
             }
             assert_eq!(left, right);
@@ -196,31 +198,21 @@ fn moving_a_crossover_while_playing_does_not_click() {
 }
 
 #[test]
-fn switching_domains_while_playing_goes_through_the_fade() {
+fn switching_domains_while_playing_cannot_be_heard_when_it_does_nothing() {
     with_core(FS, |core| {
         neutral(core);
-        set(core, "mid makeup", 6.0);
-        let mut left = sine(1_000.0, 0.2, 168_000);
-        let mut right = left.clone();
-        run(core, &mut left[..24_000], &mut right[..24_000], 64);
-        set(core, "frequency domain", FREQUENCY);
-        run(core, &mut left[24_000..96_000], &mut right[24_000..96_000], 64);
-        assert_eq!(core.module(Stage::Compressor).unwrap().latency(), LATENCY as f32);
-        let in_frequency = amplitude(&left[..96_000], 1_000.0);
-        // The switch is a choice: a value that rounds to the present one asks for no fade.
-        set(core, "frequency domain", 0.7);
-        assert_eq!(core.dip_remaining(), None);
-        set(core, "frequency domain", TIME);
-        run(core, &mut left[96_000..], &mut right[96_000..], 64);
-        // The fade is 240 samples a side; its corners are all that may show.
-        let steady = roughness(&left[16_000..24_000]);
-        for range in [23_900..29_000, 95_900..101_000] {
-            let heard = roughness(&left[range.clone()]);
-            assert!(heard < steady + 0.4 / 240.0, "{range:?}: {heard} against {steady}");
+        let input = sine(1_000.0, 0.2, 48_000);
+        let (mut left, mut right) = (input.clone(), input.clone());
+        // To the frequency domain, back, and to it again before the second change is over.
+        for (from, to, mode) in [(0, 12_000, TIME), (12_000, 24_000, FREQUENCY), (24_000, 24_640, TIME), (24_640, 48_000, FREQUENCY)] {
+            set(core, "frequency domain", mode);
+            run(core, &mut left[from..to], &mut right[from..to], 64);
         }
-        assert_eq!(left[24_000 + 239], 0.0, "silent where the domain changes");
-        assert!(db(in_frequency / (0.2 * 10f64.powf(6.0 / 20.0))).abs() < 0.3, "{in_frequency}");
-        assert!(db(amplitude(&left, 1_000.0) / in_frequency).abs() < 0.5);
+        let late = core.latency_samples();
+        for n in late..input.len() {
+            assert!((left[n] - input[n - late]).abs() < 2e-6, "sample {n}: {} vs {}", left[n], input[n - late]);
+        }
+        assert_eq!(core.module(Stage::Compressor).unwrap().latency(), LATENCY as f32);
     });
 }
 
@@ -277,4 +269,35 @@ fn asking_for_the_domain_already_in_use_changes_nothing() {
         })
     };
     assert!(render(false) == render(true));
+}
+
+/// A tone jumping from under the threshold to 18 dB over it, in the frequency domain.
+#[test]
+fn a_jump_in_level_is_not_ducked_ahead_of_time_and_echoes_little() {
+    const ONSET: usize = 48_000;
+    for hz in [60.0, 1_000.0, 8_000.0] {
+        with_core(FS, |core| {
+            set(core, "frequency domain", FREQUENCY);
+            for name in ["low", "mid", "high"] {
+                set(core, &format!("{name} lift ratio"), 1.0);
+                set(core, &format!("{name} ratio"), 4.0);
+            }
+            let input: Vec<f32> = (0..60_000).map(|i| (if i < ONSET { 0.02 } else { 0.5 } * (TAU * hz * i as f64 / FS).sin()) as f32).collect();
+            let (mut left, mut right) = (input.clone(), input.clone());
+            run(core, &mut left, &mut right, 256);
+            let late = core.latency_samples();
+            // Gain over one period of the tone (2 ms at least) ending at `end` of the input.
+            let width = ((FS / hz) as usize).max(96);
+            let gain = |end: usize| {
+                let peak = |s: &[f32]| s.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                db(f64::from(peak(&left[end - width + late..end + late])) / f64::from(peak(&input[end - width..end])))
+            };
+            for ahead in [1_536, 1_024, 512, 256] {
+                assert!(gain(ONSET - ahead).abs() < 0.5, "{hz} Hz, {ahead} samples ahead: {}", gain(ONSET - ahead));
+            }
+            // Right up to the jump the frame smears some of it backwards.
+            assert!((-0.5..4.0).contains(&gain(ONSET)), "{hz} Hz pre-echo: {}", gain(ONSET));
+            assert!((gain(ONSET + width + 960) + 12.0).abs() < 2.0, "{hz} Hz at 20 ms: {}", gain(ONSET + width + 960));
+        });
+    }
 }

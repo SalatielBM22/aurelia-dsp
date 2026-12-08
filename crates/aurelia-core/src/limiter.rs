@@ -5,7 +5,12 @@
 
 //! Zero-allocation 4× True-Peak Lookahead Brickwall Limiter (`#![no_std]`, `#![forbid(unsafe_code)]`).
 //! Detects with the ITU-R BS.1770-5 Annex 2 bank by default; a custom 4×12 bank may be supplied.
+//!
+//! The delay is the longest lookahead (5 ms, at most [`MAX_LOOKAHEAD`] samples) whatever the
+//! lookahead set, which only says how long the gain takes to come down, and whether it limits or
+//! not: neither changing it nor switching the limiter off moves the audio in time.
 
+use crate::fade::smooth_step;
 use crate::simd::{db_to_lin, flush_denormal};
 
 pub const MAX_LOOKAHEAD: usize = 256;
@@ -150,6 +155,12 @@ pub struct TruePeakLimiter {
     release_ms: f32,
     release_coef: f32,
     lookahead_samples: usize,
+    /// Length of the delay line, set by the sample rate alone.
+    delay_len: usize,
+    enabled: bool,
+    /// How much of the gain reduction is applied: from 0 (off) to `blend_len` (on).
+    blend: usize,
+    blend_len: usize,
     tp_l: TruePeakDetector4x,
     tp_r: TruePeakDetector4x,
     delay_l: [f32; MAX_LOOKAHEAD],
@@ -173,6 +184,10 @@ impl TruePeakLimiter {
             release_ms: 50.0,
             release_coef: 0.999,
             lookahead_samples: MIN_LOOKAHEAD,
+            delay_len: MIN_LOOKAHEAD,
+            enabled: true,
+            blend: 1,
+            blend_len: 1,
             tp_l: TruePeakDetector4x::default(),
             tp_r: TruePeakDetector4x::default(),
             delay_l: [0.0; MAX_LOOKAHEAD],
@@ -186,8 +201,28 @@ impl TruePeakLimiter {
             ramp_sum: (MIN_LOOKAHEAD - (DETECTOR_SPAN - 1)) as f64,
             gain_reduction_db: 0.0,
         };
+        lim.size_for_rate();
         lim.configure(lim.fs, -1.0, 50.0, 2.5);
         lim
+    }
+
+    fn size_for_rate(&mut self) {
+        let fs = self.fs as f32;
+        self.delay_len = (libm::roundf(5.0 * fs / 1000.0) as usize).clamp(MIN_LOOKAHEAD, MAX_LOOKAHEAD);
+        // The 5 ms of the chain's other crossfades.
+        self.blend_len = (libm::roundf(5.0 * fs / 1000.0) as usize).max(1);
+        self.blend = if self.enabled { self.blend_len } else { 0 };
+        self.peak_hold = PeakHold::new(self.delay_len + 1);
+        self.reset();
+    }
+
+    /// Whether the gain reduction is applied. The change is crossfaded over 5 ms, or made at once
+    /// with `at_once`; the delay stays either way.
+    pub fn set_enabled(&mut self, enabled: bool, at_once: bool) {
+        self.enabled = enabled;
+        if at_once {
+            self.blend = if enabled { self.blend_len } else { 0 };
+        }
     }
 
     /// Replaces the detector bank. It should be a linear-phase interpolator: a minimum-phase bank
@@ -199,9 +234,8 @@ impl TruePeakLimiter {
 
     /// A call with any non-finite argument is ignored: a NaN ceiling would switch limiting off.
     ///
-    /// Ceiling and release may change while audio runs; for up to the lookahead after the ceiling
-    /// is lowered, the output may still reach the old one. A new lookahead (or sample rate)
-    /// empties the delay line.
+    /// All three may change while audio runs; for up to the lookahead after the ceiling is lowered,
+    /// the output may still reach the old one. A new sample rate empties the delay line.
     pub fn configure(&mut self, fs: f64, ceiling_db: f32, release_ms: f32, lookahead_ms: f32) {
         if !(fs.is_finite() && [ceiling_db, release_ms, lookahead_ms].iter().all(|v| v.is_finite())) {
             return;
@@ -213,14 +247,12 @@ impl TruePeakLimiter {
         self.release_ms = release_ms.clamp(5.0, 2000.0);
         self.release_coef = libm::expf(-1000.0 / (self.release_ms * (self.fs as f32)));
 
-        let la = (libm::roundf((lookahead_ms.clamp(0.5, 5.0) * (self.fs as f32)) / 1000.0) as usize)
-            .clamp(MIN_LOOKAHEAD, MAX_LOOKAHEAD);
-        if la != self.lookahead_samples || rate_changed {
-            self.lookahead_samples = la;
-            self.ramp_len = la - (DETECTOR_SPAN - 1);
-            self.peak_hold = PeakHold::new(la + 1);
-            self.reset();
+        if rate_changed {
+            self.size_for_rate();
         }
+        // A new lookahead is taken up by the processing, between two attacks.
+        self.lookahead_samples = (libm::roundf((lookahead_ms.clamp(0.5, 5.0) * (self.fs as f32)) / 1000.0) as usize)
+            .clamp(MIN_LOOKAHEAD, self.delay_len);
     }
 
     pub fn set_sample_rate(&mut self, fs: f64) {
@@ -230,7 +262,7 @@ impl TruePeakLimiter {
 
     #[inline]
     pub const fn latency_samples(&self) -> usize {
-        self.lookahead_samples
+        self.delay_len
     }
 
     #[inline]
@@ -248,16 +280,19 @@ impl TruePeakLimiter {
         self.env_gain = 1.0;
         self.ramp = [1.0; MAX_LOOKAHEAD];
         self.ramp_pos = 0;
+        self.ramp_len = self.lookahead_samples - (DETECTOR_SPAN - 1);
         self.ramp_sum = self.ramp_len as f64;
         self.gain_reduction_db = 0.0;
+        self.blend = if self.enabled { self.blend_len } else { 0 };
     }
 
     #[inline]
     pub fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32], post_gain: f32) {
         let n = left.len().min(right.len());
-        let la = self.lookahead_samples;
+        let delay = self.delay_len;
         let ceil = self.ceiling_lin;
-        let mut gain = (self.ramp_sum / self.ramp_len as f64) as f32;
+        let wanted_ramp = self.lookahead_samples - (DETECTOR_SPAN - 1);
+        let mut applied = 1.0f32;
 
         for i in 0..n {
             let xl = flush_denormal(left[i] * post_gain);
@@ -270,13 +305,13 @@ impl TruePeakLimiter {
             self.delay_l[self.delay_pos] = xl;
             self.delay_r[self.delay_pos] = xr;
             self.delay_pos += 1;
-            if self.delay_pos >= la {
+            if self.delay_pos >= delay {
                 self.delay_pos = 0;
             }
 
             // Gain smoothing as in Signalsmith's limiter: hold the requirement over the whole
-            // lookahead, follow it down at once and back up with the release, then average. The
-            // ramp finishes `DETECTOR_SPAN` samples before the peak leaves the delay line.
+            // delay line, follow it down at once and back up with the release, then average. The
+            // ramp finishes before the peak leaves the delay line.
             let window_peak = self.peak_hold.push_and_max(tp);
             let required_gain = if window_peak > ceil {
                 ceil / window_peak
@@ -290,6 +325,17 @@ impl TruePeakLimiter {
                 required_gain + self.release_coef * (self.env_gain - required_gain)
             };
 
+            // A new ramp length starts from the present gain, once no attack is under way: that gain
+            // is then low enough for every peak still inside, and nothing steps.
+            if self.ramp_len != wanted_ramp {
+                let present = (self.ramp_sum / self.ramp_len as f64) as f32;
+                if present <= self.env_gain {
+                    self.ramp_len = wanted_ramp;
+                    self.ramp[..wanted_ramp].fill(present);
+                    self.ramp_sum = f64::from(present) * wanted_ramp as f64;
+                    self.ramp_pos = 0;
+                }
+            }
             // Exact in f64: every term is an f32 gain, so the running sum does not drift.
             self.ramp_sum += f64::from(self.env_gain) - f64::from(self.ramp[self.ramp_pos]);
             self.ramp[self.ramp_pos] = self.env_gain;
@@ -297,13 +343,24 @@ impl TruePeakLimiter {
             if self.ramp_pos >= self.ramp_len {
                 self.ramp_pos = 0;
             }
-            gain = (self.ramp_sum / self.ramp_len as f64) as f32;
+            let gain = (self.ramp_sum / self.ramp_len as f64) as f32;
 
-            left[i] = flush_denormal(dl * gain);
-            right[i] = flush_denormal(dr * gain);
+            if self.enabled {
+                self.blend = (self.blend + 1).min(self.blend_len);
+            } else {
+                self.blend = self.blend.saturating_sub(1);
+            }
+            applied = if self.blend == self.blend_len {
+                gain
+            } else {
+                1.0 + (gain - 1.0) * smooth_step(self.blend as f32 / self.blend_len as f32)
+            };
+
+            left[i] = flush_denormal(dl * applied);
+            right[i] = flush_denormal(dr * applied);
         }
 
-        self.gain_reduction_db = 20.0 * libm::log10f(gain.max(1e-6));
+        self.gain_reduction_db = 20.0 * libm::log10f(applied.max(1e-6));
     }
 
     pub fn measure_true_peak_db(signal: &[f32]) -> f32 {

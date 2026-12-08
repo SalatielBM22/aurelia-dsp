@@ -54,7 +54,8 @@ fn with_unit_ratios_the_three_bands_add_up_to_the_input() {
         .collect();
     let (mut l, mut r) = (x.clone(), x.clone());
     c.process_in_place(&mut l, &mut r);
-    let worst = x.iter().zip(&l).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    let late = c.latency_samples();
+    let worst = x.iter().zip(&l[late..]).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
     println!("compressor at unit ratios: largest difference {worst:.1e}");
     assert!(worst < 5e-7, "{worst:e}");
 }

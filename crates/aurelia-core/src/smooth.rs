@@ -30,8 +30,6 @@ struct Ramp {
     from: f32,
     to: f32,
     tick: u32,
-    /// Not a ramp: a restart waiting for the output to be silent.
-    waiting: bool,
 }
 
 pub(crate) struct Smoother {
@@ -48,7 +46,7 @@ pub(crate) struct Smoother {
 impl Smoother {
     pub(crate) fn new(fs: f64) -> Self {
         let samples = ((fs * RAMP_SECONDS) as u32).max(1);
-        let idle = Ramp { stage: Stage::ALL[0], index: 0, from: 0.0, to: 0.0, tick: 0, waiting: false };
+        let idle = Ramp { stage: Stage::ALL[0], index: 0, from: 0.0, to: 0.0, tick: 0 };
         Self {
             ramps: [idle; CONTROLS],
             len: 0,
@@ -61,17 +59,6 @@ impl Smoother {
 
     fn position(&self, stage: Stage, index: usize) -> Option<usize> {
         self.ramps[..self.len].iter().position(|r| r.stage == stage && r.index == index)
-    }
-
-    /// Adds `ramp`, or replaces the one of the same control.
-    fn put(&mut self, ramp: Ramp) {
-        match self.position(ramp.stage, ramp.index) {
-            Some(at) => self.ramps[at] = ramp,
-            None => {
-                self.ramps[self.len] = ramp;
-                self.len += 1;
-            }
-        }
     }
 
     fn cancel(&mut self, stage: Stage, index: usize) {
@@ -104,10 +91,9 @@ impl AureliaCore<'_> {
     /// Sets a scalar control of a stage's module, see [`Stage::params`]. Out of range is clamped;
     /// `false` if there is no such control or the value is not finite.
     ///
-    /// While the stage runs, a control marked `smooth` travels there over 20 ms of audio and one
-    /// marked `restart` waits for the fade to reach silence; otherwise it takes the value at once.
-    /// Until it arrives, do not set the same control through the module's own methods: it would be
-    /// overwritten.
+    /// While the stage runs, a control marked `smooth` travels there over 20 ms of audio;
+    /// otherwise it takes the value at once. Until it arrives, do not set the same control through
+    /// the module's own methods: the ramp would overwrite it.
     pub fn set_param(&mut self, stage: Stage, index: usize, value: f32) -> bool {
         let Some(&param) = stage.params().get(index) else {
             return false;
@@ -116,48 +102,25 @@ impl AureliaCore<'_> {
             return false;
         }
         let value = value.clamp(param.min, param.max);
-        // A choice has no in-between values.
-        let value = if param.restart { libm::roundf(value) } else { value };
-        let running = self.is_running(stage);
-        let queued = self.smoother.position(stage, index).is_some();
+        let ramped = param.smooth && self.is_running(stage);
         let Some(module) = self.module_mut(stage) else {
             return true;
         };
-        if running && (param.smooth || param.restart) {
-            let from = module.get(index);
-            // Nothing to restart for the value it already has.
-            if param.restart && !queued && from == value {
-                return true;
-            }
-            self.smoother.put(Ramp { stage, index, from, to: value, tick: 0, waiting: param.restart });
-            if param.restart {
-                self.dip(stage);
+        if ramped {
+            let ramp = Ramp { stage, index, from: module.get(index), to: value, tick: 0 };
+            let smoother = &mut self.smoother;
+            match smoother.position(stage, index) {
+                Some(at) => smoother.ramps[at] = ramp,
+                None => {
+                    smoother.ramps[smoother.len] = ramp;
+                    smoother.len += 1;
+                }
             }
         } else {
             module.set(index, value);
-            if param.restart {
-                module.reset();
-            }
             self.smoother.cancel(stage, index);
         }
         true
-    }
-
-    /// Applies what was waiting for silence.
-    pub(crate) fn apply_restarts(&mut self) {
-        let mut at = 0;
-        while at < self.smoother.len {
-            let Ramp { stage, index, to, waiting, .. } = self.smoother.ramps[at];
-            if !waiting {
-                at += 1;
-                continue;
-            }
-            if let Some(module) = self.module_mut(stage) {
-                module.set(index, to);
-                module.reset();
-            }
-            self.smoother.remove(at);
-        }
     }
 
     /// Plays a bank designed elsewhere with [`ParametricEqBank::configure_bands`]. While the
@@ -199,12 +162,8 @@ impl AureliaCore<'_> {
         let ticks = self.smoother.ticks;
         let mut at = 0;
         while at < self.smoother.len {
-            if self.smoother.ramps[at].waiting {
-                at += 1;
-                continue;
-            }
             self.smoother.ramps[at].tick += 1;
-            let Ramp { stage, index, from, to, tick, .. } = self.smoother.ramps[at];
+            let Ramp { stage, index, from, to, tick } = self.smoother.ramps[at];
             let arrived = tick >= ticks;
             let value = if arrived { to } else { from + (to - from) * (tick as f32 / ticks as f32) };
             if let Some(module) = self.module_mut(stage) {

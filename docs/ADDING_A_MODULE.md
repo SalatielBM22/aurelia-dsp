@@ -1,6 +1,6 @@
 # Adding a DSP module
 
-A stage of the chain is a type that implements `DspModule`, a field of the core and one line in the registry. Switching, ordering, fades, smoothing, the engine command, the UI description and the conformance tests follow from that line.
+A stage of the chain is a type that implements `DspModule`, a field of the core and one line in the registry. Switching, ordering, fades, smoothing, the engine command, the UI description and the conformance tests follow from that line. The compiler then asks for one more thing, in `rack.rs`: how the kernel reaches the module and, to move it without dropping out, its second instance.
 
 ## 1. Write the module
 
@@ -60,7 +60,7 @@ Add a test that measures what the module does, and a row to `aurelia-host/exampl
 - `reset` forgets the signal, not the controls.
 - `set` gets a finite value already clamped to the `Param` range. For a `smooth` control it is called every 16 samples while a change is under way, so it must be cheap and must not clear filter state.
 - `get` returns what `set` was last given, and `Param::default` on a fresh module.
-- Use `Param::stepped` for values that should not be ramped, and `Param::restart` for a choice that changes the module so much (its delay, say) that it has to happen in silence: the core rounds the value, fades out, sets it, calls `reset` and fades in.
-- Report any delay in `latency`: the chain waits it out before fading back in after a change of order.
+- Use `Param::stepped` for choices and for values that should not be ramped. A choice that changes what the module does a lot must be crossfaded by the module itself, as the compressor does between its two domains.
+- `latency` is a whole number of samples fixed by the sample rate, whatever the controls: the core spends it even when the module is off. Add it to `movable_latency` in `lib.rs`, which sizes the delay lines.
 - Memory the size of which depends on the sample rate is lent to the core by the caller, as the reverb's is.
 - No `unsafe`: the core forbids it. The only unsafe code of the project is in `aurelia-owned`.

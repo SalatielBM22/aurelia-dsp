@@ -37,7 +37,11 @@ control.send(Command::Param { stage: Stage::VirtualBass, index: cutoff, value: 9
 control.send(Command::ImpulseResponse(Some(Box::new(StereoIr::new(&left, &right)?)))).ok();
 ```
 
-A change of order or of a stage switch while audio runs fades to silence over 5 ms, applies, and fades back over 5 ms; a stage switched back on starts empty. A new impulse response or Faust program is swapped at the silent point of the same fade. Moving a stage that is switched off changes nothing.
+The chain is run by a small real-time kernel (`aurelia-core/src/kernel.rs`) that knows its stages only by number, the way a console strip knows its inserts. It does not allocate, and its worst case is bounded.
+
+- **One latency.** Every stage costs its delay whether it runs or not (a delay line stands in), so switching, reordering and changing the compressor's domain never move the audio in time: 1560 samples at 48 kHz (32.5 ms), of which the compressor's frame is 1280, the limiter 240 and the saturator 40.
+- **No holes, no clicks.** A switch crossfades its stage with that delay line. A new order is run beside the old one on second instances carrying on from the same state; the old one is heard until the new one has filled up, then they are crossfaded. A new impulse response or Faust program is crossfaded from the old one the same way.
+- **Cost.** The stretch of the chain that changes runs twice for 20 to 47 ms, so allow twice the load of the chain for that long.
 
 While a stage plays, a change to one of its controls travels there over 20 ms (in steps of 16 samples, whatever the block size), the post gain moves every sample and an EQ change glides its coefficients.
 
@@ -75,7 +79,7 @@ Every source file carries explicit SPDX headers and full license attributions ar
 - **Hybrid Direct + NUPC Convolver** (`aurelia-core/src/convolver.rs`, powered by [`SM-Acoustics/rtconv-simd`](https://github.com/SM-Acoustics/rtconv-simd) + `rtfft`).
 - **True-Peak Lookahead Limiter** (`aurelia-core/src/limiter.rs`, ITU-R BS.1770-5 Annex 2 4× polyphase detector; the held gain requirement is released exponentially and averaged over the lookahead, 24 samples minimum; concepts from `bogware/damp` & `Signalsmith DSP`).
 - **8-Channel FDN Reverb** (`aurelia-core/src/reverb.rs`, `Signalsmith DSP` Hadamard/Householder orthogonal diffusion; damping proportional to each delay length, after Jot & Chaigne).
-- **Loudness meter and leveler** (`aurelia-core/src/loudness.rs`, ITU-R BS.1770-5 gating) and **three-band compressor** (`aurelia-core/src/compressor.rs`, after Giannoulis, Massberg & Reiss 2012) with movable crossovers and a choice of split: first-order filters without delay, or pseudo multiresolution on an undersampled STFT frame (`compressor/spectral.rs`, an independent implementation of the technique JamesDSP's compander offers under that name; 1280 samples of delay at 48 kHz).
+- **Loudness meter and leveler** (`aurelia-core/src/loudness.rs`, ITU-R BS.1770-5 gating) and **three-band compressor** (`aurelia-core/src/compressor.rs`, after Giannoulis, Massberg & Reiss 2012) with movable crossovers and a choice of split: first-order filters without delay, or pseudo multiresolution on an undersampled STFT frame (`compressor/spectral.rs`, an independent implementation of the technique JamesDSP's compander offers under that name). Both splits delay by the same 1280 samples at 48 kHz.
 - **4× oversampled saturator** (`aurelia-core/src/analog.rs`, `oversample.rs`).
 - **Virtual bass** (`aurelia-core/src/vbass.rs`): harmonics 2 to 5 of the missing fundamental by Chebyshev polynomials on three peak-normalized bands (after Oo & Gan 2008, Lee, Lee & Park 2013, Moon, Park & Whang 2016); no added latency.
 - **TPDF + Psychoacoustic Noise-Shaped Dither** (`aurelia-core/src/dither.rs`, coefficients from `CamillaDSP`).
@@ -144,9 +148,9 @@ Measured limits:
 - Nothing was measured on Cortex-M hardware, and nothing was listened to.
 - There is no gate or expander. Each stage exists once in the chain.
 - Virtual bass makes sum and difference tones of two bass notes. Against the harmonics: −13 dB for 45 + 100 Hz, −7 dB for 40 + 70 Hz, −3 to −5 dB for notes a fifth apart, and about as loud for two notes within one band.
-- Changing the order or a switch fades the output, but a delay line also keeps the splice between the two arrangements and can repeat it after the fade (measured about −34 dB with a single strong echo as the impulse response).
-- The compressor's frequency domain at unit ratios returns the input delayed, within 2e-6 of full scale (44.1 to 192 kHz), and its detector is within 0.5 dB of the static curve at 50 Hz, 1, 10 and 18 kHz (steady tones; transients were not characterized).
-- Compressor attack and release, the limiter, the dither and their switches take effect at once. A new limiter lookahead empties its delay line; after lowering the ceiling the output may reach the old one for up to the lookahead.
+- Stages switched on, and a convolver or Faust program that is moved or replaced, start with an empty memory: their tails build up again. A change asked for while another is under way waits for it (at most about 50 ms).
+- The compressor's frequency domain at unit ratios returns the input delayed, within 2e-6 of full scale (44.1 to 192 kHz), and its detector is within 0.5 dB of the static curve at 50 Hz, 1, 10 and 18 kHz (steady tones). On a tone jumping 28 dB, nothing is ducked ahead of time, the frame smears up to 3.3 dB backwards onto the milliseconds before the jump (bass), and the gain is already 4 to 7 dB down 1 ms after it, where the time domain has hardly moved: it behaves as with a lookahead.
+- Compressor attack and release and the dither (with its switch) take effect at once. After the limiter's ceiling is lowered, the output may reach the old one for up to the lookahead.
 
 ## License
 

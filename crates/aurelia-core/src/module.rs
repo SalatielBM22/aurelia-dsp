@@ -15,25 +15,17 @@ pub struct Param {
     pub default: f32,
     /// A change is ramped by the core; `false` for values that take effect at once.
     pub smooth: bool,
-    /// A change alters what the module does so much (its delay, say) that the core fades the
-    /// output out, applies it, resets the module and fades back in.
-    pub restart: bool,
 }
 
 impl Param {
     /// A continuous control.
     pub const fn new(name: &'static str, unit: &'static str, min: f32, max: f32, default: f32) -> Self {
-        Self { name, unit, min, max, default, smooth: true, restart: false }
+        Self { name, unit, min, max, default, smooth: true }
     }
 
     /// A control that is not ramped: a choice among `0..=max`, or a time constant.
     pub const fn stepped(name: &'static str, unit: &'static str, min: f32, max: f32, default: f32) -> Self {
-        Self { name, unit, min, max, default, smooth: false, restart: false }
-    }
-
-    /// A choice among `0..=max` that restarts the module, behind a fade.
-    pub const fn restart(name: &'static str, unit: &'static str, min: f32, max: f32, default: f32) -> Self {
-        Self { name, unit, min, max, default, smooth: false, restart: true }
+        Self { name, unit, min, max, default, smooth: false }
     }
 }
 
@@ -58,7 +50,9 @@ pub trait DspModule {
     /// Sets a control to a finite value inside the range its [`Param`] gives.
     fn set(&mut self, _index: usize, _value: f32) {}
 
-    /// Delay the module adds, in samples.
+    /// Delay the module adds, in samples: a whole number, set by the sample rate alone, whatever
+    /// the controls. The core spends it even while the module is off, so that the latency of the
+    /// chain never moves.
     fn latency(&self) -> f32 {
         0.0
     }

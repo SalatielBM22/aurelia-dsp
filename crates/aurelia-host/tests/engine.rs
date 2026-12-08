@@ -159,13 +159,45 @@ fn replacing_the_impulse_response_while_playing_does_not_click() {
     let swapped = render(192, true);
     println!("IR swap: largest step {:.4} against {:.4} when steady", step(&swapped), step(&render(192, false)));
     assert!(step(&swapped) < 1.1 * step(&render(192, false)));
-    // The new response is in force once the 5 ms out and 5 ms back are over.
+    // The new response is in force once the crossfade is over and the chain's delay has passed.
     let input = tone(19_200, 200.0, 0.5);
-    for i in 12_000..19_200 {
-        assert!((swapped[i] + 0.8 * input[i - 100]).abs() < 1e-3, "sample {i}: {}", swapped[i]);
+    let late = 1_560;
+    for i in 12_500..19_200 {
+        assert!((swapped[i] + 0.8 * input[i - 100 - late]).abs() < 1e-3, "sample {i}: {}", swapped[i]);
+    }
+    // Never silent on the way: from one response straight into the other.
+    for period in swapped[late + 240..].as_chunks::<240>().0 {
+        let peak = period.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!((0.36..0.42).contains(&peak), "{peak}");
     }
     for block in [1, 64, 960] {
         assert_eq!(render(block, true), swapped, "block {block}");
+    }
+}
+
+#[test]
+fn dragging_the_convolver_in_the_engine_leaves_no_hole() {
+    // Twice the signal, so that the level would show the convolver missing.
+    let params = CoreParams {
+        stages: StageSet::of(&[Stage::Convolver, Stage::Widener]),
+        limiter_enabled: false,
+        ..CoreParams::default()
+    };
+    let (mut engine, mut ctl) = Engine::new(FS);
+    let ir = tap(0, 2.0);
+    send(&mut ctl, Command::Params(params));
+    send(&mut ctl, Command::ImpulseResponse(Some(Box::new(StereoIr::new(&ir, &ir).unwrap()))));
+    let mut l = tone(19_200, 200.0, 0.3);
+    let mut r = l.clone();
+    run(&mut engine, &mut l[..9_600], &mut r[..9_600], 192);
+    send(&mut ctl, Command::Params(CoreParams { order: params.order.moved(2, 7), ..params }));
+    run(&mut engine, &mut l[9_600..], &mut r[9_600..], 192);
+    let late = ctl.latency_samples();
+    assert_eq!(late, 1_560);
+    // Past the start-up of the widener's filter.
+    for (i, period) in l[late + 960..].as_chunks::<240>().0.iter().enumerate() {
+        let peak = period.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!((peak - 0.6).abs() < 0.01, "period {i}: {peak}");
     }
 }
 
@@ -202,9 +234,10 @@ fn replaced_objects_are_handed_back_and_dropped_on_the_control_thread() {
     let (done_tx, done) = mpsc::channel::<f32>();
     let audio = thread::spawn(move || {
         while from_control.recv().is_ok() {
-            let (mut l, mut r) = (vec![0.5f32; 2_048], vec![0.5f32; 2_048]);
+            // Long enough for a crossfade and the chain's delay.
+            let (mut l, mut r) = (vec![0.5f32; 4_096], vec![0.5f32; 4_096]);
             engine.process(&mut l, &mut r);
-            done_tx.send(l[2_047]).unwrap();
+            done_tx.send(l[4_095]).unwrap();
         }
     });
     let block = || {

@@ -4,6 +4,8 @@ For whoever builds the Android app (Kotlin and/or Slint). State: 2026-12-07, wit
 
 **If you built against the previous `main`:** the per-stage `*_enabled` booleans of `CoreParams` became `stages: StageSet`; there are nine stages instead of seven, so saved order words are rejected and have to be rebuilt; drive the audio through `Engine`/`Controller` (below) instead of `AureliaCore` and `AtomicCoreParams`.
 
+**Changed in the next one:** the chain has a fixed latency (below), and no change of order, switch, response or program leaves a hole any more. `Engine`/`Controller` code keeps compiling. Code on `AureliaCore` itself: size the memory with `core_workspace_len`, and `dip`/`dip_remaining` gave way to `replace`.
+
 ## What exists and what does not
 
 | Exists | Does not exist |
@@ -44,7 +46,7 @@ loop {
 - `send` returns the command when the queue (256) is full, which means the audio thread is not running. Keep the last value and send it again.
 - Build `StereoIr::new(&left_ir, &right_ir)` and `FaustLiveNode` off the audio thread; both allocate. A Faust program compiles in milliseconds, so use a worker if the UI must not stall.
 - Replaced responses and programs are freed inside `send` (or `collect()`), never on the audio thread.
-- Replacing an impulse response or a program while its stage plays fades the output out 5 ms and back 5 ms, swaps at the silent point, and the new one starts empty.
+- Replacing an impulse response or a program while its stage plays crossfades from the old one to the new, without a hole. The new one starts empty, so its tail builds up again.
 - `AtomicCoreParams` still exists for code that drives `AureliaCore` directly; with `Engine` you do not need it.
 
 | Change | Command |
@@ -63,15 +65,27 @@ loop {
 - Pinned at the bottom, not draggable: post gain + limiter, then dither.
 - Drag and drop: `params.order = params.order.moved(from, to)` with positions `0..STAGE_COUNT`.
 - Presets: save the order as a list of `stage.name()` and each control by stage and parameter name; rebuild the order with `ChainOrder::new`. Positions and indices change when modules or controls are added, so do not store them (nor the `u64` of `ChainOrder::to_bits()`, which holds positions).
-- A change of order or of a stage switch fades out 5 ms and back in 5 ms. A stage switched back on starts empty, so a reverb or convolver rebuilds its tail.
+- **A drag is heard as a crossfade, never as a hole or a click.** The old order keeps playing while the new one fills up beside it, then one turns into the other: about 20 ms, or 47 ms when the dragged stretch includes the compressor. A drag made during another is taken up after it. The convolver and Faust programs move the same way (the engine keeps a second instance of each, so an impulse response takes twice its memory); their tails start again.
+- A switch crossfades that stage alone over 10 ms; the others do not notice. Switching on, the stage first fills up unheard (10 ms, plus its delay), then fades in. It starts empty, so a reverb or convolver builds its tail again.
 - Switches are `params.stages`: `params.stages.set(Stage::Reverb, true)`.
-- Switching the limiter or the dither acts at once.
+- The limiter's switch is crossfaded too, over 5 ms. The dither's acts at once.
+
+## Latency
+
+Fixed for each sample rate: it does not change with what is on, with the order, with the compressor's domain or with the limiter. Read it with `Controller::latency_samples()` to keep picture and sound together.
+
+| fs | 44.1 kHz | 48 kHz | 96 kHz | 192 kHz |
+| :--- | ---: | ---: | ---: | ---: |
+| Samples | 1541 | 1560 | 2856 | 5416 |
+| ms | 34.9 | 32.5 | 29.8 | 28.2 |
+
+An impulse response or a Faust program with a delay of its own (a linear-phase filter, say) adds that on top.
 
 ## Parameters
 
-`stage.params()` describes every scalar control of a stage: `name`, `unit`, `min`, `max`, `default`, `smooth` and `restart`. Build the sliders from it. Send `Command::Param { stage, index, value }`; out of range is clamped and non-finite is ignored.
+`stage.params()` describes every scalar control of a stage: `name`, `unit`, `min`, `max`, `default` and `smooth`. Build the sliders from it. Send `Command::Param { stage, index, value }`; out of range is clamped and non-finite is ignored.
 
-While the stage plays, a `smooth` control travels to the new value over 20 ms, the post gain does so sample by sample and an EQ bank glides, so sliders can be sent as they are dragged. A `restart` control is a choice (draw a switch): the core rounds it, fades out, applies it, resets the module and fades back in. The others (compressor attack and release) act at once.
+While the stage plays, a `smooth` control travels to the new value over 20 ms, the post gain does so sample by sample and an EQ bank glides, so sliders can be sent as they are dragged. The others (compressor attack and release, and its domain, a switch from 0 to 1) are not ramped.
 
 | Stage | Controls (`name`: range, default) | Notes |
 | :--- | :--- | :--- |
@@ -89,13 +103,11 @@ While the stage plays, a `smooth` control travels to the new value over 20 ms, t
 | | Time (0, default) | Frequency (1) |
 | :--- | :--- | :--- |
 | Crossovers | First order: soft, bands overlap widely | Two thirds of an octave wide (wider below about 180 Hz) |
-| Delay | None | 1280 samples at 44.1 and 48 kHz (27 to 29 ms), 2560 at 96 kHz, 5120 at 192 kHz |
+| Delay | 1280 samples at 44.1 and 48 kHz, 2560 at 96 kHz, 5120 at 192 kHz | The same |
 | Attack | From 0.5 ms | Not faster than one frame hop, about 5 ms |
 
 - The same settings sound different: the sharper split keeps a tone in one band, so it is compressed more fully.
-- Switching leaves a gap of about 10 ms towards time and about 65 ms towards frequency.
-- While the frequency domain is on, every change of order or of a stage switch also mutes about 55 ms longer.
-- Video apps: the delay is not reported by `Meters`. Take it from the table.
+- Switching is a crossfade with no hole: the new split fills up unheard for about 32 ms, then takes over in 5 ms.
 
 Everything else:
 
@@ -105,7 +117,7 @@ Everything else:
 | Convolver | `StereoIr` | tested to 65536 taps | |
 | Live | `FaustLiveNode::from_source(name, code, fs, block, backend)`, `params()` | respect each slider's `min`/`max` | 2→2 and 1→1 process stereo; 0→1/2 are sources; other shapes pass the input through |
 | Leveler | target, boost cap | −30..−8 LUFS (default −16), 0..20 dB (12) | Follows the 3 s loudness: rises 1 dB/s, falls 6 dB/s, holds through pauses. Keep the limiter on |
-| Limiter | ceiling, release, lookahead | −24..0 dB, 5..2000 ms, 0.5..5 ms | Ceiling and release can be dragged; a new lookahead empties the delay line. Latency = lookahead (2.5 ms default) |
+| Limiter | ceiling, release, lookahead | −24..0 dB, 5..2000 ms, 0.5..5 ms | All can be dragged. Its delay is fixed at 5 ms, or 256 samples above 51 kHz (part of the latency); the lookahead only says how fast the gain comes down |
 | Dither | bits, profile | 8..24 bits | Off by default |
 | Post gain | `params.post_gain_lin` | linear | `db_to_lin` converts |
 

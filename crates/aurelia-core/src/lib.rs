@@ -12,14 +12,18 @@ pub mod chain;
 pub mod compressor;
 pub mod convolver;
 pub mod crossfeed;
+mod delay;
 pub mod dither;
 pub mod eq;
+mod fade;
+mod kernel;
 pub mod limiter;
 pub mod live;
 pub mod loudness;
 mod matched;
 pub mod module;
 mod oversample;
+mod rack;
 pub mod reverb;
 pub mod simd;
 mod smooth;
@@ -28,7 +32,10 @@ pub mod vbass;
 
 pub use analog::{AnalogSaturator, StereoWidener};
 pub use chain::ChainOrder;
-use chain::{Fade, Layout};
+pub use rack::SpareConvolvers;
+use compressor::compressor_latency;
+use kernel::Kernel;
+use rack::{Block, Nodes, Spares};
 pub use compressor::{Compressor3, CompressorBand, SplitDomain, compressor_workspace_len};
 pub use convolver::{DEFAULT_HEAD_LEN, HybridNupcConvolver, HybridNupcMemoryReq, build_nupc_plan};
 pub use crossfeed::{Bs2bCrossfeed, Bs2bPreset};
@@ -49,9 +56,27 @@ pub use simd::{
     lin_to_db, q31_add, q31_mul, q31_to_f32,
 };
 
-/// `f32` words [`AureliaCore::prepare`] needs at `fs`: the reverb's and the compressor's.
+/// Delay of the movable stages together at `fs`.
+fn movable_latency(fs: f64) -> usize {
+    AnalogSaturator::LATENCY_SAMPLES as usize + compressor_latency(fs)
+}
+
+/// What [`AureliaCore::replace`] asks of the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replacement {
+    /// The slot is not heard: exchange the processor.
+    Now,
+    /// Exchange it, keeping the outgoing one as spare while [`AureliaCore::is_replacing`].
+    Crossfade,
+    /// Something else is under way: ask again after this many samples.
+    After(usize),
+}
+
+/// `f32` words [`AureliaCore::prepare`] needs at `fs`: the reverb's and the compressor's, twice
+/// each (the second ones run while the order changes), and the stereo delay lines standing in for
+/// stages that are off, for either order.
 pub fn core_workspace_len(fs: f64) -> usize {
-    fdn_workspace_len(fs) + compressor_workspace_len(fs)
+    2 * (fdn_workspace_len(fs) + compressor_workspace_len(fs)) + 4 * movable_latency(fs)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -108,12 +133,11 @@ pub struct AureliaCore<'a> {
     pub compressor: Compressor3<'a>,
     pub limiter: TruePeakLimiter,
     pub dither: StereoDither,
-    /// Order and switches being run; `None` until the first block, which applies them at once.
-    active: Option<Layout>,
-    fade: Fade,
-    fade_len: usize,
-    /// A fade has been asked for with no change of layout.
-    dip: bool,
+    /// Runs the movable stages, see [`kernel`].
+    kernel: Kernel<'a, STAGE_COUNT>,
+    spare: Spares<'a>,
+    /// Host processors whose second instance is the one in use, one bit each.
+    flipped: u16,
     smoother: smooth::Smoother,
 }
 
@@ -123,7 +147,10 @@ impl<'a> AureliaCore<'a> {
         if workspace.len() < core_workspace_len(fs) {
             return None;
         }
-        let (reverb_workspace, compressor_workspace) = workspace.split_at_mut(fdn_workspace_len(fs));
+        let (reverb_workspace, rest) = workspace.split_at_mut(fdn_workspace_len(fs));
+        let (spare_reverb_workspace, rest) = rest.split_at_mut(fdn_workspace_len(fs));
+        let (compressor_workspace, rest) = rest.split_at_mut(compressor_workspace_len(fs));
+        let (spare_compressor_workspace, lines) = rest.split_at_mut(compressor_workspace_len(fs));
         let reverb = FdnReverb::prepare(fs, reverb_workspace)?;
         // Shapers are designed for one rate each; anywhere else they put the noise in the wrong band.
         let dither_profile = if libm::fabs(fs - 44_100.0) < 0.5 {
@@ -133,7 +160,7 @@ impl<'a> AureliaCore<'a> {
         } else {
             DitherProfile::FlatTpdf
         };
-        Some(Self {
+        let mut core = Self {
             params: CoreParams::default(),
             leveler: Leveler::new(fs),
             analog: AnalogSaturator::new(fs),
@@ -145,13 +172,30 @@ impl<'a> AureliaCore<'a> {
             compressor: Compressor3::prepare(fs, compressor_workspace)?,
             limiter: TruePeakLimiter::new(fs),
             dither: StereoDither::new(24, dither_profile),
-            active: None,
-            fade: Fade::Steady,
-            // 5 ms down and 5 ms up around a change of order or switches.
-            fade_len: ((fs * 0.005) as usize).max(1),
-            dip: false,
+            kernel: Kernel::new([0; STAGE_COUNT], 1, &mut [])?,
+            spare: Spares {
+                analog: AnalogSaturator::new(fs),
+                eq: ParametricEqBank::new(),
+                bass: VirtualBass::new(fs),
+                crossfeed: Bs2bCrossfeed::new(fs, Bs2bPreset::Default),
+                widener: StereoWidener::new(fs),
+                reverb: FdnReverb::prepare(fs, spare_reverb_workspace)?,
+                compressor: Compressor3::prepare(fs, spare_compressor_workspace)?,
+            },
+            flipped: 0,
             smoother: smooth::Smoother::new(fs),
-        })
+        };
+        let delays = Stage::ALL.map(|stage| core.module(stage).map_or(0, |module| module.latency() as usize));
+        // 10 ms for every crossfade of the chain.
+        core.kernel = Kernel::new(delays, (fs * 0.010) as usize, lines)?;
+        Some(core)
+    }
+
+    /// Samples from input to output at this sample rate. It does not change with what is switched
+    /// on or off, reordered or set: each stage spends its delay whether it runs or not. (A delay
+    /// built into an impulse response or into a live program comes on top.)
+    pub fn latency_samples(&self) -> usize {
+        self.kernel.latency() + self.limiter.latency_samples()
     }
 
     /// Forgets the signal history. Controls keep their values, ramps included.
@@ -165,17 +209,76 @@ impl<'a> AureliaCore<'a> {
         }
         self.limiter.reset();
         self.dither.reset();
-        self.active = None;
-        self.fade = Fade::Steady;
-        self.dip = false;
+        self.kernel.reset();
+        self.flipped = 0;
+    }
+
+    /// Whether the stage is processing audio. Nothing is until the first block.
+    pub(crate) fn is_running(&self, stage: Stage) -> bool {
+        self.kernel.is_running(stage as usize)
+    }
+
+    /// Tells the chain that the processor of a host slot (convolver, live node) is about to be
+    /// exchanged. On [`Replacement::Crossfade`], pass the incoming processor as the slot's and the
+    /// outgoing one as its spare to [`Self::process_with_spares`], until [`Self::is_replacing`]
+    /// turns false: the chain then goes from one to the other without a hole.
+    pub fn replace(&mut self, stage: Stage) -> Replacement {
+        match self.kernel.replace(stage as usize, self.params.stages.bits()) {
+            Ok(false) => Replacement::Now,
+            Ok(true) => {
+                self.flipped &= !(1 << stage as u16);
+                Replacement::Crossfade
+            }
+            Err(wait) => Replacement::After(wait),
+        }
+    }
+
+    pub fn is_replacing(&self) -> bool {
+        self.kernel.is_replacing()
+    }
+
+    /// Samples left of the change of order or of processor under way, if any.
+    pub fn change_remaining(&self) -> Option<usize> {
+        self.kernel.remaining()
+    }
+
+    /// Whether the slot is running its spare rather than the processor passed as its own: what a
+    /// host has to hand over as outgoing when it exchanges them.
+    pub fn uses_spare(&self, stage: Stage) -> bool {
+        self.flipped & (1 << stage as u16) != 0
+    }
+
+    /// Samples the processor of a host slot needs before its output means something, such as the
+    /// delay built into a linear-phase response. A change then waits that long before it turns to it.
+    pub fn set_warm_up(&mut self, stage: Stage, samples: usize) {
+        self.kernel.set_settle(stage as usize, samples);
     }
 
     pub fn process_f32_planar<F, L>(
         &mut self,
         left: &mut [f32],
         right: &mut [f32],
+        convolver_lr: Option<StereoConvolverPair<'_, '_, F>>,
+        live_node: Option<&mut L>,
+    ) where
+        F: rtconv_simd::fft::FftEngine,
+        L: LiveDspNode + ?Sized,
+    {
+        self.process_with_spares(left, right, convolver_lr, None, live_node, None);
+    }
+
+    /// [`Self::process_f32_planar`] with spares for the host slots. A second pair of convolvers with
+    /// the same responses lets the convolver be moved in the chain without dropping out (which pair
+    /// plays is up to the core, so pass both on every call); a live node brings its own through
+    /// [`LiveDspNode::twin`]. During a [`Self::replace`], the spare is the outgoing processor.
+    pub fn process_with_spares<F, L>(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
         mut convolver_lr: Option<StereoConvolverPair<'_, '_, F>>,
+        mut spare_convolvers: Option<SpareConvolvers<'_, '_, F>>,
         mut live_node: Option<&mut L>,
+        mut spare_live: Option<&mut dyn LiveDspNode>,
     ) where
         F: rtconv_simd::fft::FftEngine,
         L: LiveDspNode + ?Sized,
@@ -193,17 +296,31 @@ impl<'a> AureliaCore<'a> {
         while done < n {
             let len = self.advance_ramps(n - done);
             let (l, r) = (&mut l[done..done + len], &mut r[done..done + len]);
-            let fresh = self.active.is_none();
+            let fresh = self.kernel.is_fresh();
             self.leveler.process_in_place(l, r, self.params.leveler_enabled);
-            self.run_chain(l, r, &mut convolver_lr, &mut live_node);
+            let order = self.params.order.stages().map(|stage| stage as u8);
+            let mut block = Block {
+                nodes: Nodes {
+                    analog: &mut self.analog,
+                    eq: &mut self.eq,
+                    bass: &mut self.bass,
+                    crossfeed: &mut self.crossfeed,
+                    widener: &mut self.widener,
+                    reverb: &mut self.reverb,
+                    compressor: &mut self.compressor,
+                    spares: &mut self.spare,
+                    flipped: &mut self.flipped,
+                },
+                convolver: &mut convolver_lr,
+                spare_convolver: &mut spare_convolvers,
+                live: &mut live_node,
+                spare_live: &mut spare_live,
+            };
+            self.kernel.process(&mut block, order, self.params.stages.bits(), l, r);
             let gain = self.ramp_post_gain(fresh, l, r);
-            if self.params.limiter_enabled {
-                self.limiter.process_in_place(l, r, gain);
-            } else if (gain - 1.0).abs() > 1e-6 {
-                let level = detect_level();
-                simd::scale_in_place(level, l, gain);
-                simd::scale_in_place(level, r, gain);
-            }
+            // Runs even when off: its delay is part of the latency.
+            self.limiter.set_enabled(self.params.limiter_enabled, fresh);
+            self.limiter.process_in_place(l, r, gain);
             if self.params.dither_enabled {
                 self.dither.process_in_place(l, r);
             }

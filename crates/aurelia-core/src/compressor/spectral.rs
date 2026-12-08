@@ -184,6 +184,16 @@ impl<'a> Spectral<'a> {
         }
     }
 
+    /// Takes over the signal and the crossovers of `other`; the windows depend only on the rate.
+    pub(super) fn copy_from(&mut self, other: &Spectral<'_>) {
+        self.history.copy_from_slice(other.history);
+        self.overlap.copy_from_slice(other.overlap);
+        self.output.copy_from_slice(other.output);
+        self.low.copy_from_slice(other.low);
+        self.high.copy_from_slice(other.high);
+        (self.pos, self.oldest) = (other.pos, other.oldest);
+    }
+
     pub(super) fn reset(&mut self) {
         self.history.fill(0.0);
         self.overlap.fill(0.0);
