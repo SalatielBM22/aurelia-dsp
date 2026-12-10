@@ -1,4 +1,4 @@
-# AureliaDSP
+**[WIP]** # AureliaDSP
 
 **AureliaDSP** is an open-source (`AGPL-3.0-or-later`) real-time stereo audio DSP engine written in Rust, designed as a ground-up successor to JamesDSP. The DSP is safe Rust; the project's only `unsafe` code is isolated in one small crate (see [Unsafe code](#unsafe-code)).
 
