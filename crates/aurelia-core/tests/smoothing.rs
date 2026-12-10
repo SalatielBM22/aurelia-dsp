@@ -7,11 +7,14 @@
 #![forbid(unsafe_code)]
 
 use aurelia_core::{
-    AureliaCore, BypassLiveNode, EqBand, ParametricEqBank, Stage, StageSet, fdn_workspace_len,
+    AureliaCore, BypassLiveNode, EqBand, ParametricEqBank, Stage, StageSet, core_workspace_len,
 };
 use rtconv_simd::fft::MicroFft;
 
 const FS: f64 = 48_000.0;
+
+/// Input to output at 48 kHz: saturator, compressor and limiter.
+const LATENCY: usize = 40 + 1_280 + 240;
 
 fn run(core: &mut AureliaCore<'_>, left: &mut [f32], right: &mut [f32], block: usize) {
     for (l, r) in left.chunks_mut(block).zip(right.chunks_mut(block)) {
@@ -31,7 +34,7 @@ fn largest_step(signal: &[f32]) -> f32 {
 
 /// Only `stages` run, with neither limiter nor dither.
 fn with_core<R>(stages: &[Stage], f: impl FnOnce(&mut AureliaCore<'_>) -> R) -> R {
-    let mut workspace = vec![0.0; fdn_workspace_len(FS)];
+    let mut workspace = vec![0.0; core_workspace_len(FS)];
     let mut core = AureliaCore::prepare(FS, &mut workspace).unwrap();
     core.params.stages = StageSet::of(stages);
     core.params.limiter_enabled = false;
@@ -121,8 +124,8 @@ fn the_post_gain_ramps_sample_by_sample() {
             run(core, &mut left[..4_000], &mut right[..4_000], 64);
             core.params.post_gain_lin = 2.0;
             run(core, &mut left[4_000..], &mut right[4_000..], 64);
-            // Past the limiter's start-up; a constant input shows the gain itself.
-            let heard = &left[1_000..];
+            // Past the chain's delay; a constant input shows the gain itself.
+            let heard = &left[core.latency_samples()..];
             assert!(largest_step(heard) < 0.25 / 900.0, "limiter {limiter}: {}", largest_step(heard));
             assert_eq!(left[7_999], 0.5);
         });
@@ -133,9 +136,10 @@ fn the_post_gain_ramps_sample_by_sample() {
 fn the_first_block_takes_the_post_gain_at_once() {
     with_core(&[], |core| {
         core.params.post_gain_lin = 2.0;
-        let (mut left, mut right) = ([0.25f32; 8], [0.25f32; 8]);
+        let (mut left, mut right) = (vec![0.25f32; 2_000], vec![0.25f32; 2_000]);
         run(core, &mut left, &mut right, 8);
-        assert_eq!(left, [0.5; 8]);
+        let late = core.latency_samples();
+        assert_eq!(left[late..late + 8], [0.5; 8]);
     });
 }
 
@@ -192,7 +196,7 @@ fn a_removed_band_rings_out_before_it_is_dropped() {
         let moving = roughness(&heard[47_000..232_000]);
         assert!(moving < 1.2 * steady, "{hz} Hz: {moving} against {steady} when steady");
         assert_eq!(sections, 0, "{hz} Hz: the removed band still runs");
-        assert!((heard[239_999] - sine(hz, 0.2, 240_000)[239_999]).abs() < 1e-5);
+        assert!((heard[239_999] - sine(hz, 0.2, 240_000)[239_999 - LATENCY]).abs() < 1e-5);
     }
 }
 

@@ -50,7 +50,9 @@ pub trait DspModule {
     /// Sets a control to a finite value inside the range its [`Param`] gives.
     fn set(&mut self, _index: usize, _value: f32) {}
 
-    /// Delay the module adds, in samples.
+    /// Delay the module adds, in samples: a whole number, set by the sample rate alone, whatever
+    /// the controls. The core spends it even while the module is off, so that the latency of the
+    /// chain never moves.
     fn latency(&self) -> f32 {
         0.0
     }

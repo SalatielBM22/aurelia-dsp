@@ -8,7 +8,7 @@
 use aurelia_core::{
     AnalogSaturator, AureliaCore, BiquadQ31, Bs2bCrossfeed, Bs2bPreset, BypassLiveNode,
     DitherProfile, EqBand, EqMode, FdnReverb, FilterFamily, FilterOrder, HybridNupcConvolver,
-    ParametricEqBank, StereoDither, StereoWidener, TruePeakLimiter, fdn_workspace_len,
+    ParametricEqBank, StereoDither, StereoWidener, TruePeakLimiter, core_workspace_len, fdn_workspace_len,
     hadamard8_in_place, householder_in_place,
 };
 use rtconv_simd::fft::{Backend as SimdBackend, MicroFft};
@@ -534,7 +534,7 @@ fn stateful_stages_recover_after_a_non_finite_sample() {
 #[test]
 fn core_processes_whole_block_when_scratch_is_shorter() {
     let fs = 48_000.0;
-    let mut ws = vec![0.0; fdn_workspace_len(fs)];
+    let mut ws = vec![0.0; core_workspace_len(fs)];
     let mut core = AureliaCore::prepare(fs, &mut ws).unwrap();
     core.params.limiter_enabled = false;
     core.params.post_gain_lin = 0.5;
@@ -547,7 +547,8 @@ fn core_processes_whole_block_when_scratch_is_shorter() {
     let mut ca = HybridNupcConvolver::prepare(&ir, 64, 64, &mut wa, backend, MicroFft).unwrap();
     let mut cb = HybridNupcConvolver::prepare(&ir, 64, 64, &mut wb, backend, MicroFft).unwrap();
 
-    let (mut l, mut r) = (vec![1 << 28; 300], vec![1 << 28; 300]);
+    let late = core.latency_samples();
+    let (mut l, mut r) = (vec![1 << 28; late + 300], vec![1 << 28; late + 300]);
     let (mut sl, mut sr) = (vec![0.0; 128], vec![0.0; 128]);
     let (mut tl, mut tr) = (vec![0.0; 50], vec![0.0; 50]);
     core.process_q31_planar::<MicroFft, BypassLiveNode>(
@@ -559,15 +560,16 @@ fn core_processes_whole_block_when_scratch_is_shorter() {
         None,
     );
     // convolver (x2) then post gain (x0.5) = unity, on every sample
-    assert!(l.iter().chain(&r).all(|&v| v == 1 << 28));
+    assert!(l[late..].iter().chain(&r[late..]).all(|&v| v == 1 << 28));
     core.params.stages.set(aurelia_core::Stage::Convolver, false);
+    (l, r) = (vec![1 << 28; late + 300], vec![1 << 28; late + 300]);
     // A switch fades while audio runs; after a reset it applies from the first sample.
     core.reset();
     core.process_q31_planar::<MicroFft, BypassLiveNode>(
         &mut l, &mut r, &mut sl, &mut sr, None, None,
     );
     assert!(
-        l.iter().chain(&r).all(|&v| v == 1 << 27),
+        l[late..].iter().chain(&r[late..]).all(|&v| v == 1 << 27),
         "tail of the block bypassed the chain"
     );
 }
@@ -575,7 +577,7 @@ fn core_processes_whole_block_when_scratch_is_shorter() {
 #[test]
 fn core_uses_flat_tpdf_when_no_shaper_matches_the_sample_rate() {
     let fs = 96_000.0;
-    let mut ws = vec![0.0; fdn_workspace_len(fs)];
+    let mut ws = vec![0.0; core_workspace_len(fs)];
     let mut core = AureliaCore::prepare(fs, &mut ws).unwrap();
     core.params.limiter_enabled = false;
     core.params.dither_enabled = true;

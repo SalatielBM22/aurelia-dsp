@@ -32,3 +32,20 @@ fn a_shape_the_chain_cannot_feed_keeps_the_signal() {
         assert_eq!((l, r), ([0.5; LEN], [-0.25; LEN]), "{source}");
     }
 }
+
+#[test]
+fn a_faust_node_brings_the_second_instance_a_move_needs() {
+    let mut node = FaustLiveNode::from_source(
+        "g",
+        "g = hslider(\"gain\", 0.5, 0, 1, 0.01); process = *(g), *(g);",
+        48_000.0,
+        64,
+        FaustBackend::Interp,
+    )
+    .unwrap();
+    // A control set on the node reaches both.
+    assert!(node.set_control("gain", 0.25));
+    let (mut l, mut r) = ([1.0f32; 8], [1.0f32; 8]);
+    node.twin().expect("a second instance").process_in_place(&mut l, &mut r);
+    assert_eq!(l, [0.25; 8]);
+}

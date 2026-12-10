@@ -10,7 +10,7 @@ use std::time::Instant;
 use aurelia_core::{
     AureliaCore, Bs2bPreset, CoreParams, DEFAULT_HEAD_LEN, EqBand, EqMode, FilterFamily,
     FilterOrder, HybridNupcConvolver, ParametricEqBank, TruePeakLimiter, db_to_lin,
-    fdn_workspace_len, Stage, StageSet,
+    core_workspace_len, Stage, StageSet,
 };
 use aurelia_host::{
     ArbitraryPhaseSpec, AtomicCoreParams, FaustBackend, FaustLiveNode, FirWindow, RtFftBackend,
@@ -214,7 +214,7 @@ fn main() {
         faust_backend_name, faust_compile_ms, faust_node.num_inputs(), faust_node.num_outputs(),
     );
 
-    let mut rv_ws = vec![0.0f32; fdn_workspace_len(fs)];
+    let mut rv_ws = vec![0.0f32; core_workspace_len(fs)];
     let mut core = AureliaCore::prepare(fs, &mut rv_ws).unwrap();
     core.analog.set_params(3.0, 0.35);
     core.eq.configure_bands(fs, &eq_bands);

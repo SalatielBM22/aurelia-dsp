@@ -7,13 +7,12 @@
 
 use aurelia_core::{
     AureliaCore, ChainOrder, CoreParams, EqBand, HybridNupcConvolver, LiveDspNode, STAGE_COUNT,
-    Stage, StageSet, fdn_workspace_len,
+    Stage, StageSet, TruePeakLimiter, core_workspace_len,
 };
 use rtconv_simd::fft::{Backend as SimdBackend, MicroFft};
 
 const FS: f64 = 48_000.0;
 const LEN: usize = 12_000;
-const FADE: usize = 240;
 
 type Conv<'a> = HybridNupcConvolver<'a, MicroFft>;
 
@@ -21,6 +20,10 @@ type Conv<'a> = HybridNupcConvolver<'a, MicroFft>;
 struct Bend;
 
 impl LiveDspNode for Bend {
+    // Stateless: it is its own second instance, and so can be moved without dropping out.
+    fn twin(&mut self) -> Option<&mut dyn LiveDspNode> {
+        Some(self)
+    }
     fn set_sample_rate(&mut self, _fs: f64) {}
     fn reset(&mut self) {}
     fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32]) {
@@ -44,7 +47,7 @@ fn with_rig<R>(run: impl for<'w> FnOnce(&mut AureliaCore<'_>, &mut Conv<'w>, &mu
     let (mut wa, mut wb) = (vec![0.0; req.total_f32], vec![0.0; req.total_f32]);
     let mut ca = Conv::prepare(&ir, 64, 64, &mut wa, simd, MicroFft).unwrap();
     let mut cb = Conv::prepare(&ir, 64, 64, &mut wb, simd, MicroFft).unwrap();
-    let mut ws = vec![0.0; fdn_workspace_len(FS)];
+    let mut ws = vec![0.0; core_workspace_len(FS)];
     let mut core = AureliaCore::prepare(FS, &mut ws).unwrap();
     core.eq.configure_bands(
         FS,
@@ -237,28 +240,73 @@ fn the_engine_matches_the_stages_applied_by_hand_in_that_order() {
             left
         });
         let engine = render(64, order, &[], |_| {});
-        assert_eq!(engine, by_hand, "{order:?}");
+        // The limiter is off, but its delay is part of the latency all the same.
+        let late = TruePeakLimiter::new(FS).latency_samples();
+        assert_eq!(engine[late..], by_hand[..LEN - late], "{order:?}");
         outputs.push(engine);
     }
     assert!(outputs.windows(2).all(|w| w[0] != w[1]), "orders must be audibly different");
 }
 
+/// Like [`render`], with a second pair of convolvers if `spares`, and only `stages` on.
+fn dragged(stages: &[Stage], spares: bool, at: usize, to: ChainOrder) -> Vec<f32> {
+    // Twice the signal, so that a level is heard that a missing convolver would not give.
+    let ir: Vec<f32> = (0..256).map(|i| if i == 0 { 1.6 } else if i == 100 { 0.5 } else { 0.0 }).collect();
+    let simd = SimdBackend::detect_or_baseline();
+    let req = Conv::memory_requirements(ir.len(), 64, 64, &MicroFft).unwrap();
+    let mut memory: Vec<Vec<f32>> = (0..4).map(|_| vec![0.0; req.total_f32]).collect();
+    let mut convolvers: Vec<Conv<'_>> =
+        memory.iter_mut().map(|w| Conv::prepare(&ir, 64, 64, w, simd, MicroFft).unwrap()).collect();
+    let [ca, cb, sa, sb] = convolvers.as_mut_slice() else { unreachable!() };
+    let mut ws = vec![0.0; core_workspace_len(FS)];
+    let mut core = AureliaCore::prepare(FS, &mut ws).unwrap();
+    core.params = CoreParams { stages: StageSet::of(stages), limiter_enabled: false, ..CoreParams::default() };
+    core.widener.configure(FS, 1.4, 120.0);
+    let (mut left, mut right) = signal();
+    let (mut tl, mut tr) = ([0.0f32; 64], [0.0f32; 64]);
+    for (i, (l, r)) in left.chunks_mut(64).zip(right.chunks_mut(64)).enumerate() {
+        if i * 64 >= at {
+            core.params.order = to;
+        }
+        let pair = Some((&mut *ca, &mut *cb, &mut tl[..], &mut tr[..]));
+        let spare = spares.then_some((&mut *sa, &mut *sb));
+        core.process_with_spares(l, r, pair, spare, Some(&mut Bend), None);
+    }
+    left
+}
+
+/// Largest second difference past the start, and the smallest peak over a period of the tone.
+fn heard(y: &[f32]) -> (f32, f32) {
+    let rough = y[4_000..].windows(3).fold(0.0f32, |m, w| m.max((w[2] - 2.0 * w[1] + w[0]).abs()));
+    let weakest = y[4_000..].as_chunks::<240>().0.iter().map(|p| p.iter().fold(0.0f32, |m, v| m.max(v.abs()))).fold(f32::MAX, f32::min);
+    (rough, weakest)
+}
+
 #[test]
-fn reordering_while_playing_does_not_click() {
+fn the_convolver_moves_without_dropping_out_when_it_has_a_second_instance() {
+    let stages = [Stage::Convolver, Stage::Widener];
+    // The convolver goes past the widener, and its echo would replay a splice in its input.
+    let (a, b) = (ChainOrder::default(), ChainOrder::default().moved(2, 7));
+    let steady = [heard(&dragged(&stages, true, LEN, b)), heard(&dragged(&stages, true, 0, b))];
+    let (rough, weakest) = heard(&dragged(&stages, true, 4_800, b));
+    let (limit, level) = (steady[0].0.max(steady[1].0), steady[0].1.min(steady[1].1));
+    assert!(rough < 1.3 * limit, "second difference {rough} against {limit} when steady");
+    assert!(weakest > 0.9 * level, "level {weakest} against {level} when steady");
+    // With a single instance it steps aside for a moment instead, still without a click.
+    let alone = dragged(&stages, false, 4_800, b);
+    assert!(heard(&alone).0 < 1.3 * limit, "second difference {} when stepping aside", heard(&alone).0);
+    assert!(a != b);
+}
+
+#[test]
+fn reordering_everything_while_playing_does_not_click() {
     let (a, b) = (ChainOrder::default(), reversed());
     let steady = largest_step(&render(64, a, &[], |_| {}))
         .max(largest_step(&render(64, b, &[], |_| {})));
     let changed = render(64, a, &[(4_800, b)], |_| {});
     let step = largest_step(&changed);
-    // The convolver's echo replays, 100 samples later, the splice between the two arrangements that
-    // went into its delay line; no fade at the moment of the switch can hide that.
-    assert!(step < 2.0 * steady, "step {step} against {steady} when steady");
-    assert_eq!(changed[4_800 + FADE - 1], 0.0, "silent at the switch point");
+    assert!(step < 1.3 * steady, "step {step} against {steady} when steady");
     assert_eq!(changed[..4_800], render(64, a, &[], |_| {})[..4_800]);
-    // With no echo to replay it, all that is left is the corner of the fade itself.
-    let clean = render(64, a, &[(4_800, b)], |p| p.stages.set(Stage::Convolver, false));
-    let corner = (4_800..5_700).fold(0.0f32, |m, i| m.max((clean[i] - 2.0 * clean[i - 1] + clean[i - 2]).abs()));
-    assert!(corner < 0.002, "second difference {corner} around the switch");
 }
 
 #[test]
@@ -302,8 +350,9 @@ fn a_stage_switched_back_on_does_not_replay_old_audio() {
             ..CoreParams::default()
         };
         let mut peak = 0.0f32;
-        // Long enough for the fade, then back on with nothing at the input.
-        for (params, blocks) in [(off, 16), (with_memory(), 100)] {
+        // Long enough for the fade and for the chain's delay to empty, then back on with nothing at
+        // the input.
+        for (params, blocks) in [(off, 64), (with_memory(), 100)] {
             core.params = params;
             for _ in 0..blocks {
                 let (mut l, mut r) = ([0.0f32; 64], [0.0f32; 64]);

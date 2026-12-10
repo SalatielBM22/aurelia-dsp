@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use aurelia_core::{
     AureliaCore, BypassLiveNode, CoreParams, DEFAULT_HEAD_LEN, EqBand, HybridNupcConvolver,
-    fdn_workspace_len, Stage, StageSet,
+    compressor_workspace_len, core_workspace_len, fdn_workspace_len, SplitDomain, Stage, StageSet,
 };
 use aurelia_host::RtFftBackend;
 use rtconv_simd::fft::Backend as SimdBackend;
@@ -25,7 +25,7 @@ const BLOCKS: [usize; 11] = [32, 64, 96, 128, 192, 240, 256, 480, 512, 1024, 204
 
 /// Returns the mean load in % of one core, then the 99.9th percentile and the worst block
 /// in % of the block deadline.
-fn run(params: CoreParams, ir_len: usize, block: usize) -> (f64, f64, f64) {
+fn run(params: CoreParams, domain: SplitDomain, ir_len: usize, block: usize) -> (f64, f64, f64) {
     let ir: Vec<f32> = (0..ir_len)
         .map(|i| {
             let decay = (-(i as f32) * 6.0 / ir_len as f32).exp();
@@ -42,7 +42,7 @@ fn run(params: CoreParams, ir_len: usize, block: usize) -> (f64, f64, f64) {
     let mut cb = HybridNupcConvolver::prepare(&ir, DEFAULT_HEAD_LEN, block, &mut wb, simd, fft_r)
         .expect("right convolver");
 
-    let mut ws = vec![0.0; fdn_workspace_len(FS)];
+    let mut ws = vec![0.0; core_workspace_len(FS)];
     let mut core = AureliaCore::prepare(FS, &mut ws).expect("core");
     let bands: Vec<EqBand> = (0..10)
         .map(|i| EqBand {
@@ -57,6 +57,7 @@ fn run(params: CoreParams, ir_len: usize, block: usize) -> (f64, f64, f64) {
     core.analog.set_params(6.0, 0.5);
     core.widener.configure(FS, 1.3, 120.0);
     core.reverb.set_params(1.8, 6000.0, 0.25);
+    core.compressor.set_domain(domain);
     core.params = params;
 
     let (mut l, mut r) = (vec![0.0f32; block], vec![0.0f32; block]);
@@ -107,7 +108,7 @@ fn main() {
         println!("\nFull native chain, {ir_len}-tap stereo convolver, 48 kHz, {SECONDS} s per row");
         println!("frames |    ms | mean load % | p99.9 % of deadline | worst %");
         for block in BLOCKS {
-            let (mean, p999, worst) = run(full, ir_len, block);
+            let (mean, p999, worst) = run(full, SplitDomain::Time, ir_len, block);
             println!(
                 "{block:6} | {:5.2} | {mean:11.1} | {p999:19.1} | {worst:7.1}",
                 block as f64 / FS * 1e3
@@ -123,6 +124,9 @@ fn main() {
         println!("convolver {ir_len:6} taps: {:6} KiB per channel", req.total_f32 * 4 / 1024);
     }
     println!("reverb workspace      : {:6} KiB", fdn_workspace_len(FS) * 4 / 1024);
+    println!("compressor workspace  : {:6} KiB", compressor_workspace_len(FS) * 4 / 1024);
+    // Reverb and compressor twice, and the delay lines of the chain.
+    println!("core workspace, all   : {:6} KiB", core_workspace_len(FS) * 4 / 1024);
     println!("core state            : {:6} KiB", size_of::<AureliaCore>() / 1024);
 
     println!("\nOne stage at a time, 192 frames, mean load % of one core");
@@ -142,7 +146,16 @@ fn main() {
         ("dither", CoreParams { dither_enabled: true, ..off }, 64),
     ];
     for (name, params, ir_len) in stages {
-        let (mean, _, _) = run(params, ir_len, 192);
+        let (mean, _, _) = run(params, SplitDomain::Time, ir_len, 192);
         println!("{name:18} {mean:6.2}");
+    }
+
+    // A frame comes due every 256 samples: short blocks take turns carrying it.
+    println!("\nCompressor in the frequency domain, alone");
+    println!("frames | mean load % | p99.9 % of deadline");
+    let compressor = CoreParams { stages: StageSet::of(&[Stage::Compressor]), ..off };
+    for block in [64, 192, 256] {
+        let (mean, p999, _) = run(compressor, SplitDomain::Frequency, 64, block);
+        println!("{block:6} | {mean:11.2} | {p999:19.2}");
     }
 }

@@ -11,7 +11,7 @@ use std::thread::{self, ThreadId};
 use aurelia_core::{
     AureliaCore, Bs2bPreset, CompressorBand, CoreParams, DitherProfile, EqBand, FilterFamily,
     HybridNupcConvolver, LiveDspNode, ParametricEqBank, Stage, StageSet, StereoDither,
-    fdn_workspace_len,
+    core_workspace_len,
 };
 use aurelia_host::{Command, Controller, Engine, RtFftBackend, StereoIr};
 use rtconv_simd::fft::Backend as SimdBackend;
@@ -101,7 +101,7 @@ fn commands_have_exactly_the_effect_of_the_direct_calls() {
     let (mut wa, mut wb) = (vec![0.0; req.total_f32], vec![0.0; req.total_f32]);
     let mut ca = HybridNupcConvolver::prepare(&ir, 64, 256, &mut wa, simd, RtFftBackend::new()).unwrap();
     let mut cb = HybridNupcConvolver::prepare(&ir, 64, 256, &mut wb, simd, RtFftBackend::new()).unwrap();
-    let mut ws = vec![0.0; fdn_workspace_len(FS)];
+    let mut ws = vec![0.0; core_workspace_len(FS)];
     let mut core = AureliaCore::prepare(FS, &mut ws).unwrap();
     core.params = all_on();
     core.eq.configure_bands(FS, &bands);
@@ -159,14 +159,97 @@ fn replacing_the_impulse_response_while_playing_does_not_click() {
     let swapped = render(192, true);
     println!("IR swap: largest step {:.4} against {:.4} when steady", step(&swapped), step(&render(192, false)));
     assert!(step(&swapped) < 1.1 * step(&render(192, false)));
-    // The new response is in force once the 5 ms out and 5 ms back are over.
+    // The new response is in force once the crossfade is over and the chain's delay has passed.
     let input = tone(19_200, 200.0, 0.5);
-    for i in 12_000..19_200 {
-        assert!((swapped[i] + 0.8 * input[i - 100]).abs() < 1e-3, "sample {i}: {}", swapped[i]);
+    let late = 1_560;
+    for i in 12_500..19_200 {
+        assert!((swapped[i] + 0.8 * input[i - 100 - late]).abs() < 1e-3, "sample {i}: {}", swapped[i]);
+    }
+    // Never silent on the way: from one response straight into the other.
+    for period in swapped[late + 240..].as_chunks::<240>().0 {
+        let peak = period.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!((0.36..0.42).contains(&peak), "{peak}");
     }
     for block in [1, 64, 960] {
         assert_eq!(render(block, true), swapped, "block {block}");
     }
+}
+
+#[test]
+fn dragging_the_convolver_in_the_engine_leaves_no_hole() {
+    // Twice the signal, so that the level would show the convolver missing.
+    let params = CoreParams {
+        stages: StageSet::of(&[Stage::Convolver, Stage::Widener]),
+        limiter_enabled: false,
+        ..CoreParams::default()
+    };
+    let (mut engine, mut ctl) = Engine::new(FS);
+    let ir = tap(0, 2.0);
+    send(&mut ctl, Command::Params(params));
+    send(&mut ctl, Command::ImpulseResponse(Some(Box::new(StereoIr::new(&ir, &ir).unwrap()))));
+    let mut l = tone(19_200, 200.0, 0.3);
+    let mut r = l.clone();
+    run(&mut engine, &mut l[..9_600], &mut r[..9_600], 192);
+    send(&mut ctl, Command::Params(CoreParams { order: params.order.moved(2, 7), ..params }));
+    run(&mut engine, &mut l[9_600..], &mut r[9_600..], 192);
+    let late = ctl.latency_samples();
+    assert_eq!(late, 1_560);
+    // Past the start-up of the widener's filter.
+    for (i, period) in l[late + 960..].as_chunks::<240>().0.iter().enumerate() {
+        let peak = period.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!((peak - 0.6).abs() < 0.01, "period {i}: {peak}");
+    }
+}
+
+/// A 200 Hz tone of 0.3 through `stage`, `change` sent at its crest: the output once under way.
+fn changed_at_a_crest(stages: &[Stage], before: Vec<Command>, change: Command) -> Vec<f32> {
+    let (mut engine, mut ctl) = Engine::new(FS);
+    let params = CoreParams { stages: StageSet::of(stages), limiter_enabled: false, ..CoreParams::default() };
+    send(&mut ctl, Command::Params(params));
+    before.into_iter().for_each(|command| send(&mut ctl, command));
+    let mut l = tone(28_800, 200.0, 0.3);
+    let mut r = l.clone();
+    run(&mut engine, &mut l[..9_660], &mut r[..9_660], 192);
+    send(&mut ctl, change);
+    run(&mut engine, &mut l[9_660..], &mut r[9_660..], 192);
+    l.split_off(3_000)
+}
+
+/// Neither a jump (a 0.6 tone at 200 Hz moves 0.016 a sample) nor a hole.
+fn assert_comes_in_smoothly(heard: &[f32], ends_at: f32) {
+    let step = heard.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+    assert!(step < 0.018, "step {step}");
+    for (i, period) in heard.as_chunks::<240>().0.iter().enumerate() {
+        let peak = period.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!((0.29..0.61).contains(&peak), "period {i}: {peak}");
+    }
+    let last = heard[heard.len() - 240..].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!((last - ends_at).abs() < 0.01, "ends at {last}");
+}
+
+fn impulse_response(ir: &[f32]) -> Command {
+    Command::ImpulseResponse(Some(Box::new(StereoIr::new(ir, ir).unwrap())))
+}
+
+#[test]
+fn the_first_impulse_response_is_crossfaded_in() {
+    let heard = changed_at_a_crest(&[Stage::Convolver], vec![], impulse_response(&tap(0, 2.0)));
+    assert_comes_in_smoothly(&heard, 0.6);
+}
+
+#[test]
+fn the_first_program_is_crossfaded_in() {
+    let node = Tattle(2.0, mpsc::channel().0);
+    let heard = changed_at_a_crest(&[Stage::Live], vec![], Command::LiveNode(Some(Box::new(node))));
+    assert_comes_in_smoothly(&heard, 0.6);
+}
+
+#[test]
+fn a_response_with_a_delay_of_its_own_is_switched_on_without_a_hole() {
+    // 50 ms, as a long linear-phase filter would have: ten periods, so it lines up again.
+    let params = CoreParams { stages: StageSet::of(&[Stage::Convolver]), limiter_enabled: false, ..CoreParams::default() };
+    let heard = changed_at_a_crest(&[], vec![impulse_response(&tap(2_400, 1.0))], Command::Params(params));
+    assert_comes_in_smoothly(&heard, 0.3);
 }
 
 /// Reports the thread it is dropped on.
@@ -202,9 +285,10 @@ fn replaced_objects_are_handed_back_and_dropped_on_the_control_thread() {
     let (done_tx, done) = mpsc::channel::<f32>();
     let audio = thread::spawn(move || {
         while from_control.recv().is_ok() {
-            let (mut l, mut r) = (vec![0.5f32; 2_048], vec![0.5f32; 2_048]);
+            // Long enough for a crossfade and the chain's delay.
+            let (mut l, mut r) = (vec![0.5f32; 4_096], vec![0.5f32; 4_096]);
             engine.process(&mut l, &mut r);
-            done_tx.send(l[2_047]).unwrap();
+            done_tx.send(l[4_095]).unwrap();
         }
     });
     let block = || {

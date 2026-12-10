@@ -13,7 +13,7 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 
 use aurelia_core::{
     AureliaCore, CoreParams, DEFAULT_HEAD_LEN, DitherProfile, HybridNupcConvolver, LiveDspNode,
-    ParametricEqBank, Stage, StereoDither, fdn_workspace_len,
+    ParametricEqBank, Replacement, Stage, StereoDither, core_workspace_len,
 };
 use aurelia_owned::{Borrower, Owned};
 use rtconv_simd::ConvError;
@@ -29,6 +29,9 @@ const CONVOLVER_BLOCK: usize = 256;
 struct Pair<'a> {
     left: HybridNupcConvolver<'a, RtFftBackend>,
     right: HybridNupcConvolver<'a, RtFftBackend>,
+    /// The same responses again, for the convolver to be moved in the chain without dropping out.
+    spare_left: HybridNupcConvolver<'a, RtFftBackend>,
+    spare_right: HybridNupcConvolver<'a, RtFftBackend>,
     scratch_l: &'a mut [f32],
     scratch_r: &'a mut [f32],
 }
@@ -44,9 +47,20 @@ impl Borrower for Core {
     type At<'a> = AureliaCore<'a>;
 }
 
+/// Where the loudest tap of either response sits: what a linear-phase filter delays by.
+fn main_delay(left: &[f32], right: &[f32]) -> usize {
+    let peak = |ir: &[f32]| ir.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).map_or((0, 0.0), |(i, v)| (i, v.abs()));
+    let (a, b) = (peak(left), peak(right));
+    if a.1 >= b.1 { a.0 } else { b.0 }
+}
+
 /// A stereo impulse response, transformed and ready to play, with its own memory. Build it on any
-/// thread but the audio one (it allocates and runs FFTs) and send it to the engine.
-pub struct StereoIr(Owned<Convolvers>);
+/// thread but the audio one (it allocates and runs FFTs) and send it to the engine. It holds two
+/// convolvers per channel, one of them in use only while the order of the chain changes.
+pub struct StereoIr {
+    pairs: Owned<Convolvers>,
+    warm_up: usize,
+}
 
 impl StereoIr {
     /// Fails on an empty or non-finite response.
@@ -61,16 +75,25 @@ impl StereoIr {
         };
         let (a, b) = (size(left)?, size(right)?);
         let simd = SimdBackend::detect_or_baseline();
-        Owned::try_new(a + b + 2 * CONVOLVER_BLOCK, |memory| {
+        Owned::try_new(2 * (a + b + CONVOLVER_BLOCK), |memory| {
             let (wa, rest) = memory.split_at_mut(a);
             let (wb, rest) = rest.split_at_mut(b);
+            let (spare_a, rest) = rest.split_at_mut(a);
+            let (spare_b, rest) = rest.split_at_mut(b);
             let (scratch_l, scratch_r) = rest.split_at_mut(CONVOLVER_BLOCK);
             let build = |ir, workspace| {
                 HybridNupcConvolver::prepare(ir, DEFAULT_HEAD_LEN, CONVOLVER_BLOCK, workspace, simd, fft)
             };
-            Ok(Pair { left: build(left, wa)?, right: build(right, wb)?, scratch_l, scratch_r })
+            Ok(Pair {
+                left: build(left, wa)?,
+                right: build(right, wb)?,
+                spare_left: build(left, spare_a)?,
+                spare_right: build(right, spare_b)?,
+                scratch_l,
+                scratch_r,
+            })
         })
-        .map(Self)
+        .map(|pairs| Self { pairs, warm_up: main_delay(left, right) })
     }
 }
 
@@ -89,9 +112,9 @@ pub enum Command {
     /// Ceiling and release can be dragged; a new lookahead empties the limiter's delay line.
     Limiter { ceiling_db: f32, release_ms: f32, lookahead_ms: f32 },
     Dither { bits: u32, profile: DitherProfile },
-    /// Replaces (or removes) the convolver's response, behind a 5 ms fade each way.
+    /// Replaces (or removes) the convolver's response, crossfading from the old one to the new.
     ImpulseResponse(Option<Box<StereoIr>>),
-    /// Replaces (or removes) the live node, behind the same fade.
+    /// Replaces (or removes) the live node, the same way.
     LiveNode(Option<Box<dyn LiveDspNode + Send>>),
     /// A control of the live node, such as a Faust slider.
     LiveParam { name: Box<str>, value: f64 },
@@ -155,7 +178,12 @@ pub struct Engine {
     fs: f64,
     ir: Option<Box<StereoIr>>,
     live: Option<Box<dyn LiveDspNode + Send>>,
-    /// Replacements waiting for the output to reach silence.
+    /// The processors being crossfaded out, until the chain is done with them.
+    old_ir: Option<Box<StereoIr>>,
+    old_ir_spare: bool,
+    old_live: Option<Box<dyn LiveDspNode + Send>>,
+    old_live_spare: bool,
+    /// Replacements waiting for the chain to be free.
     next_ir: Option<Option<Box<StereoIr>>>,
     next_live: Option<Option<Box<dyn LiveDspNode + Send>>>,
     commands: Receiver<Command>,
@@ -166,6 +194,7 @@ pub struct Engine {
 /// The control side of an [`Engine`]. Keep it on one thread; nothing here waits for the audio.
 pub struct Controller {
     fs: f64,
+    latency: usize,
     commands: SyncSender<Command>,
     retired: Receiver<Retired>,
     meters: Arc<SharedMeters>,
@@ -174,6 +203,12 @@ pub struct Controller {
 impl Controller {
     pub fn sample_rate(&self) -> f64 {
         self.fs
+    }
+
+    /// Samples from input to output, for a player to keep picture and sound together. Fixed for
+    /// the sample rate, see [`AureliaCore::latency_samples`].
+    pub fn latency_samples(&self) -> usize {
+        self.latency
     }
 
     /// Queues a change. Gives it back if the queue is full (the audio thread is not running; try
@@ -201,8 +236,8 @@ impl Engine {
     /// audio thread.
     #[allow(clippy::new_ret_no_self)]
     pub fn new(fs: f64) -> (Self, Controller) {
-        let core = Owned::new(fdn_workspace_len(fs), |workspace| {
-            AureliaCore::prepare(fs, workspace).expect("sized by fdn_workspace_len")
+        let core = Owned::new(core_workspace_len(fs), |workspace| {
+            AureliaCore::prepare(fs, workspace).expect("sized by core_workspace_len")
         });
         let (commands, command_rx) = sync_channel(QUEUE);
         // Room for one return per queued change, plus what the engine holds.
@@ -213,6 +248,10 @@ impl Engine {
             fs,
             ir: None,
             live: None,
+            old_ir: None,
+            old_ir_spare: false,
+            old_live: None,
+            old_live_spare: false,
             next_ir: None,
             next_live: None,
             commands: command_rx,
@@ -220,12 +259,12 @@ impl Engine {
             meters: Arc::clone(&meters),
         };
         engine.publish();
-        (engine, Controller { fs, commands, retired: retired_rx, meters })
+        let latency = engine.core.with(|core| core.latency_samples());
+        (engine, Controller { fs, latency, commands, retired: retired_rx, meters })
     }
 
     /// Processes one block of any length in place. No locks, no heap.
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
-        self.swap_if_silent();
         for _ in 0..QUEUE {
             let Ok(command) = self.commands.try_recv() else { break };
             self.apply(command);
@@ -233,16 +272,61 @@ impl Engine {
         let n = left.len().min(right.len());
         let mut done = 0;
         while done < n {
-            self.swap_if_silent();
-            // A pending replacement happens exactly at the silent point of the fade.
-            let wait = (self.next_ir.is_some() || self.next_live.is_some())
-                .then(|| self.core.with(|core| core.dip_remaining()))
-                .flatten();
-            let len = wait.map_or(n - done, |wait| wait.min(n - done));
+            // A replacement starts, and its outgoing processor is let go, on an exact sample.
+            let len = self.exchange().map_or(n - done, |wait| wait.clamp(1, n - done));
             self.run(&mut left[done..done + len], &mut right[done..done + len]);
             done += len;
         }
         self.publish();
+    }
+
+    /// Lets go of what has been crossfaded out and starts the replacements waiting. Returns how
+    /// many samples to run, at most, before calling again.
+    fn exchange(&mut self) -> Option<usize> {
+        if self.core.with(|core| core.replacing().is_none()) {
+            if let Some(old) = self.old_ir.take() {
+                self.retire(Retired::Ir(old));
+            }
+            if let Some(old) = self.old_live.take() {
+                self.retire(Retired::Live(old));
+            }
+        }
+        if let Some(next) = self.next_ir.take() {
+            let spare = self.core.with(|core| core.uses_spare(Stage::Convolver));
+            let warm_up = next.as_ref().map_or(0, |ir| ir.warm_up);
+            match self.core.with_mut(|core| core.replace(Stage::Convolver, warm_up)) {
+                Replacement::After(wait) => {
+                    self.next_ir = Some(next);
+                    return Some(wait);
+                }
+                Replacement::Now => {
+                    if let Some(old) = std::mem::replace(&mut self.ir, next) {
+                        self.retire(Retired::Ir(old));
+                    }
+                }
+                Replacement::Crossfade => {
+                    (self.old_ir, self.old_ir_spare) = (std::mem::replace(&mut self.ir, next), spare);
+                }
+            }
+        }
+        if let Some(next) = self.next_live.take() {
+            let spare = self.core.with(|core| core.uses_spare(Stage::Live));
+            match self.core.with_mut(|core| core.replace(Stage::Live, 0)) {
+                Replacement::After(wait) => {
+                    self.next_live = Some(next);
+                    return Some(wait);
+                }
+                Replacement::Now => {
+                    if let Some(old) = std::mem::replace(&mut self.live, next) {
+                        self.retire(Retired::Live(old));
+                    }
+                }
+                Replacement::Crossfade => {
+                    (self.old_live, self.old_live_spare) = (std::mem::replace(&mut self.live, next), spare);
+                }
+            }
+        }
+        self.core.with(|core| core.replacing().and(core.change_remaining()))
     }
 
     fn apply(&mut self, command: Command) {
@@ -252,13 +336,11 @@ impl Engine {
                 if let Some(Some(superseded)) = self.next_ir.replace(next) {
                     self.retire(Retired::Ir(superseded));
                 }
-                self.core.with_mut(|core| core.dip(Stage::Convolver));
             }
             Command::LiveNode(next) => {
                 if let Some(Some(superseded)) = self.next_live.replace(next) {
                     self.retire(Retired::Live(superseded));
                 }
-                self.core.with_mut(|core| core.dip(Stage::Live));
             }
             Command::LiveParam { name, value } => {
                 // Meant for the node that was sent last, even if it is not playing yet.
@@ -303,22 +385,6 @@ impl Engine {
         }
     }
 
-    fn swap_if_silent(&mut self) {
-        if self.core.with(|core| core.dip_remaining()).is_some() {
-            return;
-        }
-        if let Some(next) = self.next_ir.take()
-            && let Some(old) = std::mem::replace(&mut self.ir, next)
-        {
-            self.retire(Retired::Ir(old));
-        }
-        if let Some(next) = self.next_live.take()
-            && let Some(old) = std::mem::replace(&mut self.live, next)
-        {
-            self.retire(Retired::Live(old));
-        }
-    }
-
     fn retire(&self, item: Retired) {
         // Cannot be full (see `Controller::send`); it fails only once the controller is gone, and
         // then freeing here does no harm.
@@ -326,15 +392,45 @@ impl Engine {
     }
 
     fn run(&mut self, left: &mut [f32], right: &mut [f32]) {
-        let (ir, live) = (&mut self.ir, &mut self.live);
+        let (ir, old_ir, old_ir_spare) = (&mut self.ir, &mut self.old_ir, self.old_ir_spare);
+        let live = self.live.as_deref_mut();
+        // The outgoing node's instance that was playing.
+        let spare_live: Option<&mut dyn LiveDspNode> = match &mut self.old_live {
+            Some(old) => {
+                if self.old_live_spare && old.twin().is_some() { old.twin() } else { Some(&mut **old) }
+            }
+            None => None,
+        };
+        // A first response has nothing to be crossfaded from, not even its own spare.
+        let incoming_ir = self.core.with(|core| core.replacing() == Some(Stage::Convolver));
         self.core.with_mut(|core| {
-            let live = live.as_deref_mut();
-            match ir {
-                Some(ir) => ir.0.with_mut(|p| {
+            type Fft = RtFftBackend;
+            match (ir, old_ir) {
+                (Some(ir), None) => ir.pairs.with_mut(|p| {
                     let convolver = (&mut p.left, &mut p.right, &mut *p.scratch_l, &mut *p.scratch_r);
-                    core.process_f32_planar(left, right, Some(convolver), live);
+                    let spare = (!incoming_ir).then_some((&mut p.spare_left, &mut p.spare_right));
+                    core.process_with_spares(left, right, Some(convolver), spare, live, spare_live);
                 }),
-                None => core.process_f32_planar::<RtFftBackend, _>(left, right, None, live),
+                (Some(ir), Some(old)) => ir.pairs.with_mut(|p| {
+                    old.pairs.with_mut(|o| {
+                        let convolver = (&mut p.left, &mut p.right, &mut *p.scratch_l, &mut *p.scratch_r);
+                        let spare = if old_ir_spare {
+                            (&mut o.spare_left, &mut o.spare_right)
+                        } else {
+                            (&mut o.left, &mut o.right)
+                        };
+                        core.process_with_spares(left, right, Some(convolver), Some(spare), live, spare_live);
+                    });
+                }),
+                (None, Some(old)) => old.pairs.with_mut(|o| {
+                    let spare = if old_ir_spare {
+                        (&mut o.spare_left, &mut o.spare_right)
+                    } else {
+                        (&mut o.left, &mut o.right)
+                    };
+                    core.process_with_spares::<Fft, _>(left, right, None, Some(spare), live, spare_live);
+                }),
+                (None, None) => core.process_with_spares::<Fft, _>(left, right, None, None, live, spare_live),
             }
         });
     }

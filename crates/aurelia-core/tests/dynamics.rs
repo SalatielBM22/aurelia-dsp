@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use aurelia_core::{Compressor3, CompressorBand};
+use aurelia_core::{Compressor3, CompressorBand, compressor_workspace_len};
 
 const FS: f64 = 48_000.0;
 
@@ -19,14 +19,14 @@ fn level_db(x: &[f32]) -> f64 {
 }
 
 /// Output level of a one-second tone, once the gains have settled.
-fn settled(c: &mut Compressor3, freq: f64, input_db: f64) -> f64 {
+fn settled(c: &mut Compressor3<'_>, freq: f64, input_db: f64) -> f64 {
     let mut l = tone(freq, input_db, 96_000);
     let mut r = l.clone();
     c.process_in_place(&mut l, &mut r);
     level_db(&l[48_000..])
 }
 
-fn every_band(c: &mut Compressor3, band: CompressorBand) {
+fn every_band(c: &mut Compressor3<'_>, band: CompressorBand) {
     for i in 0..3 {
         c.set_band(i, band);
     }
@@ -42,7 +42,8 @@ const NEUTRAL: CompressorBand = CompressorBand {
 
 #[test]
 fn with_unit_ratios_the_three_bands_add_up_to_the_input() {
-    let mut c = Compressor3::new(FS);
+    let mut ws = vec![0.0; compressor_workspace_len(FS)];
+    let mut c = Compressor3::prepare(FS, &mut ws).unwrap();
     every_band(&mut c, NEUTRAL);
     let mut seed = 1u32;
     let x: Vec<f32> = (0..48_000)
@@ -53,7 +54,8 @@ fn with_unit_ratios_the_three_bands_add_up_to_the_input() {
         .collect();
     let (mut l, mut r) = (x.clone(), x.clone());
     c.process_in_place(&mut l, &mut r);
-    let worst = x.iter().zip(&l).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    let late = c.latency_samples();
+    let worst = x.iter().zip(&l[late..]).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
     println!("compressor at unit ratios: largest difference {worst:.1e}");
     assert!(worst < 5e-7, "{worst:e}");
 }
@@ -62,7 +64,8 @@ fn with_unit_ratios_the_three_bands_add_up_to_the_input() {
 /// band that carries the tone: a 700 Hz tone sits in the middle band, its neighbours neutral.
 #[test]
 fn loud_tones_come_down_and_quiet_ones_up_by_the_ratio() {
-    let mut c = Compressor3::new(FS);
+    let mut ws = vec![0.0; compressor_workspace_len(FS)];
+    let mut c = Compressor3::prepare(FS, &mut ws).unwrap();
     every_band(&mut c, NEUTRAL);
     c.set_band(1, CompressorBand {
         threshold_db: -30.0,
@@ -88,7 +91,8 @@ fn loud_tones_come_down_and_quiet_ones_up_by_the_ratio() {
 
 #[test]
 fn nothing_below_the_floor_is_lifted() {
-    let mut c = Compressor3::new(FS);
+    let mut ws = vec![0.0; compressor_workspace_len(FS)];
+    let mut c = Compressor3::prepare(FS, &mut ws).unwrap();
     every_band(&mut c, CompressorBand { lift_below_db: -40.0, lift_ratio: 10.0, ..NEUTRAL });
     for input in [-80.0, -100.0] {
         let out = settled(&mut c, 700.0, input);
@@ -100,7 +104,8 @@ fn nothing_below_the_floor_is_lifted() {
 
 #[test]
 fn the_gain_attacks_fast_and_releases_slowly() {
-    let mut c = Compressor3::new(FS);
+    let mut ws = vec![0.0; compressor_workspace_len(FS)];
+    let mut c = Compressor3::prepare(FS, &mut ws).unwrap();
     every_band(&mut c, CompressorBand { threshold_db: -30.0, ratio: 4.0, ..NEUTRAL });
     c.set_times(5.0, 200.0);
     let mut run = |level: f64, ms: f64| {
