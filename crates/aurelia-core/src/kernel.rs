@@ -26,6 +26,12 @@ pub(crate) trait Rack {
     /// Runs what the node's processor is replacing: nothing, if there was none before.
     fn process_outgoing(&mut self, node: usize, left: &mut [f32], right: &mut [f32]);
 
+    /// The delay beyond its line of a setting the node has waiting to be taken up.
+    fn pending(&mut self, node: usize) -> Option<usize>;
+
+    /// Takes it up.
+    fn adopt(&mut self, node: usize);
+
     /// Forgets what the node has heard.
     fn reset(&mut self, node: usize);
 
@@ -97,6 +103,11 @@ impl<'a, const N: usize> Kernel<'a, N> {
     /// Delay of the nodes together, in samples.
     pub(crate) fn latency(&self) -> usize {
         self.lines.iter().map(Delay::len).sum()
+    }
+
+    /// What the node was last taken up with beyond its delay, see [`Self::replace`].
+    pub(crate) fn settle(&self, node: usize) -> usize {
+        self.settle[node]
     }
 
     /// Nothing has been processed since the last reset.
@@ -180,6 +191,7 @@ impl<'a, const N: usize> Kernel<'a, N> {
         if self.order.is_none() {
             // The first block: everything as asked for, at once.
             for node in 0..N {
+                self.take_up(rack, node);
                 self.slots[node] = if self.wanted(node, on) { self.full(node) } else { 0 };
             }
             self.order = Some(asked);
@@ -189,6 +201,9 @@ impl<'a, const N: usize> Kernel<'a, N> {
         while done < n {
             if self.moving.is_none() {
                 self.follow(rack, asked, on);
+            }
+            if self.moving.is_none() {
+                self.reconfigure(rack, on);
             }
             let mut len = n - done;
             if let Some(m) = self.moving {
@@ -222,6 +237,39 @@ impl<'a, const N: usize> Kernel<'a, N> {
         }
     }
 
+    fn take_up(&mut self, rack: &mut impl Rack, node: usize) {
+        if let Some(settle) = rack.pending(node) {
+            rack.adopt(node);
+            self.settle[node] = settle;
+        }
+    }
+
+    /// Takes up what a node has waiting, once nothing is under way: if it is heard, behind a
+    /// crossfade from a copy of it as it was.
+    fn reconfigure(&mut self, rack: &mut impl Rack, on: u16) {
+        let Some(order) = self.order else { return };
+        if (0..N).any(|node| self.to_go(node, on) > 0) {
+            return;
+        }
+        for (at, node) in order.into_iter().map(usize::from).enumerate() {
+            if rack.pending(node).is_none() {
+                continue;
+            }
+            if self.slots[node] != self.full(node) {
+                self.take_up(rack, node);
+                self.slots[node] = 0;
+                continue;
+            }
+            rack.fork(node);
+            self.old_lines[node].copy_from(&self.lines[node]);
+            self.take_up(rack, node);
+            self.slots[node] = self.full(node);
+            let len = self.fade + self.lines[node].len() + self.settle[node] + self.fade;
+            self.moving = Some(Move { from: order, to: order, first: at, last: at, progress: 0, len });
+            return;
+        }
+    }
+
     /// Takes up a new order: at once if that cannot be heard, else as a move.
     fn follow(&mut self, rack: &mut impl Rack, asked: [u8; N], on: u16) {
         let order = self.order.unwrap_or(asked);
@@ -248,8 +296,9 @@ impl<'a, const N: usize> Kernel<'a, N> {
             let mut delay = 0;
             for node in stretch {
                 self.old_lines[node].copy_from(&self.lines[node]);
-                delay += self.lines[node].len() + self.settle[node];
+                delay += self.lines[node].len();
                 if self.slots[node] > 0 {
+                    delay += self.settle[node];
                     rack.fork(node);
                 }
             }
@@ -268,13 +317,14 @@ impl<'a, const N: usize> Kernel<'a, N> {
         }
         // What each node hears in the old order, for the new one to start from.
         let turning = m.progress < fade;
-        let mut heard = [[[0.0f32; CHUNK]; 2]; N];
+        // Zeroed only while the inputs turn: the rest of a move does not touch it.
+        let mut heard = if turning { Some([[[0.0f32; CHUNK]; 2]; N]) } else { None };
         let mut old = copy(l, r);
         let [old_l, old_r] = &mut old;
         let (old_l, old_r) = (&mut old_l[..len], &mut old_r[..len]);
         for &node in &m.from[m.first..=m.last] {
             let node = usize::from(node);
-            if turning {
+            if let Some(heard) = &mut heard {
                 heard[node] = copy(old_l, old_r);
             }
             self.run_in_move(rack, node, true, old_l, old_r);
@@ -282,7 +332,7 @@ impl<'a, const N: usize> Kernel<'a, N> {
         for &node in &m.to[m.first..=m.last] {
             let node = usize::from(node);
             // From the old source to the new one: a jump here would be echoed by the node later.
-            if turning {
+            if let Some(heard) = &heard {
                 crossfade(l, r, &heard[node], |i| (m.progress + i + 1).min(fade) as f32 / fade as f32);
             }
             self.run_in_move(rack, node, false, l, r);

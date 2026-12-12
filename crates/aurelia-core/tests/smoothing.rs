@@ -13,8 +13,8 @@ use rtconv_simd::fft::MicroFft;
 
 const FS: f64 = 48_000.0;
 
-/// Input to output at 48 kHz: saturator, compressor and limiter.
-const LATENCY: usize = 40 + 1_280 + 240;
+/// Input to output at 48 kHz: saturator and limiter.
+const LATENCY: usize = 40 + 240;
 
 fn run(core: &mut AureliaCore<'_>, left: &mut [f32], right: &mut [f32], block: usize) {
     for (l, r) in left.chunks_mut(block).zip(right.chunks_mut(block)) {

@@ -13,7 +13,7 @@
 
 use core::f64::consts::{PI, TAU};
 
-use rtconv_simd::fft::{FftEngine, FftSize, RtFft};
+use rtconv_simd::fft::{FftEngine, FftSize};
 
 /// A detection window spans this many periods of its frequency.
 const PERIODS: f64 = 8.0;
@@ -32,20 +32,25 @@ pub(super) fn latency(fs: f64) -> usize {
 }
 
 fn size(n: usize) -> Option<FftSize> {
-    FftSize::from_block_size(n / 2).ok()
+    FftSize::from_len(n).ok()
+}
+
+/// The transform the frames at `fs` need, for the host to plan.
+pub(super) fn fft_size(fs: f64) -> Option<FftSize> {
+    size(frame_len(fs))
 }
 
 pub(super) fn workspace_len(fs: f64) -> usize {
     let n = frame_len(fs);
     let (hop, bins) = (n / 8, n / 2 + 1);
-    let scratch = size(n).map_or(0, |size| RtFft::auto().scratch_len_f32(size));
+    // Room for an engine that works in the caller's scratch (`N`); others need none.
+    let scratch = size(n).map_or(0, FftSize::scratch_len);
     // History of two channels, window and time frame; synthesis window; per bin: smoothing, scale,
     // two weights, two complex spectra, a smoothed one and the power; overlap and output.
     4 * n + 2 * hop + 11 * bins + 4 * hop + scratch
 }
 
 pub(super) struct Spectral<'a> {
-    fft: RtFft,
     size: FftSize,
     fs: f64,
     n: usize,
@@ -81,15 +86,13 @@ impl<'a> Spectral<'a> {
         let n = frame_len(fs);
         let (hop, bins) = (n / 8, n / 2 + 1);
         let size = size(n)?;
-        let fft = RtFft::auto();
-        let scratch_len = fft.scratch_len_f32(size);
+        let scratch_len = size.scratch_len();
         if memory.len() < workspace_len(fs) {
             return None;
         }
         memory.fill(0.0);
         let m = &mut memory;
         let mut s = Self {
-            fft,
             size,
             fs,
             n,
@@ -220,9 +223,11 @@ impl<'a> Spectral<'a> {
     }
 
     /// Analyses the last `n` samples, asks `gains` for a factor per band given the mean square of
-    /// each (the two channels added), and makes the next hop of output.
-    pub(super) fn frame(&mut self, gains: impl FnOnce([f32; 3]) -> [f32; 3]) {
+    /// each (the two channels added), and makes the next hop of output. `fft` must need no more
+    /// scratch than `N` words; an error leaves the hop silent rather than stale.
+    pub(super) fn frame(&mut self, fft: &dyn FftEngine, gains: impl FnOnce([f32; 3]) -> [f32; 3]) {
         let (n, bins) = (self.n, self.bins);
+        debug_assert!(fft.scratch_len_f32(self.size) <= self.scratch.len());
         self.power.fill(0.0);
         for channel in 0..2 {
             let history = &self.history[channel * n..(channel + 1) * n];
@@ -232,8 +237,10 @@ impl<'a> Spectral<'a> {
             }
             let (re, im) = self.spectrum[2 * channel * bins..2 * (channel + 1) * bins].split_at_mut(bins);
             // The sizes are the ones the workspace was made for.
-            let done = self.fft.rfft_forward(self.size, self.time, re, im, self.scratch);
-            debug_assert!(done.is_ok());
+            if fft.rfft_forward(self.size, self.time, re, im, self.scratch).is_err() {
+                re.fill(0.0);
+                im.fill(0.0);
+            }
             let (s_re, s_im) = self.smoothed.split_at_mut(bins);
             for (smoothed, spectrum) in [(s_re, &*re), (s_im, &*im)] {
                 // Alternating signs move the time origin to the middle of the frame.
@@ -270,8 +277,9 @@ impl<'a> Spectral<'a> {
                 re[k] *= gain;
                 im[k] *= gain;
             }
-            let done = self.fft.rfft_inverse(self.size, re, im, self.time, self.scratch);
-            debug_assert!(done.is_ok());
+            if fft.rfft_inverse(self.size, re, im, self.time, self.scratch).is_err() {
+                self.time.fill(0.0);
+            }
             let middle = &self.time[n / 2 - self.hop..n / 2 + self.hop];
             let (rise, fall) = middle.split_at(self.hop);
             let at = channel * self.hop..(channel + 1) * self.hop;

@@ -100,6 +100,8 @@ pub(crate) struct Block<'x, 'c, 'a, 'h, 'i, 's, 't, 'n, 'o, F: FftEngine, L: Liv
     pub(crate) live: &'x mut Option<&'n mut L>,
     /// The live node being replaced, or a second instance of `live` that it does not keep itself.
     pub(crate) spare_live: &'x mut Option<&'o mut dyn LiveDspNode>,
+    /// For the compressor's frequency domain.
+    pub(crate) spectral_fft: &'x dyn FftEngine,
 }
 
 impl<F: FftEngine, L: LiveDspNode + ?Sized> Block<'_, '_, '_, '_, '_, '_, '_, '_, '_, F, L> {
@@ -107,6 +109,20 @@ impl<F: FftEngine, L: LiveDspNode + ?Sized> Block<'_, '_, '_, '_, '_, '_, '_, '_
     /// one that played before a move).
     fn second(&self, stage: Stage, old: bool) -> bool {
         (*self.nodes.flipped & (1 << stage as u16) != 0) != old
+    }
+
+    /// A core module, the compressor with the host's transform.
+    fn run_module(&mut self, stage: Stage, old: bool, left: &mut [f32], right: &mut [f32]) {
+        let fft = self.spectral_fft;
+        match stage {
+            Stage::Compressor if old => self.nodes.spares.compressor.run(fft, left, right),
+            Stage::Compressor => self.nodes.compressor.run(fft, left, right),
+            stage => {
+                if let Some(module) = self.nodes.module(stage, old) {
+                    module.process(left, right);
+                }
+            }
+        }
     }
 
     fn convolve(&mut self, old: bool, left: &mut [f32], right: &mut [f32]) {
@@ -158,11 +174,7 @@ impl<F: FftEngine, L: LiveDspNode + ?Sized> Rack for Block<'_, '_, '_, '_, '_, '
         match Stage::ALL[node] {
             Stage::Convolver => self.convolve(old, left, right),
             Stage::Live => self.live_process(old, left, right),
-            stage => {
-                if let Some(module) = self.nodes.module(stage, old) {
-                    module.process(left, right);
-                }
-            }
+            stage => self.run_module(stage, old, left, right),
         }
     }
 
@@ -181,8 +193,19 @@ impl<F: FftEngine, L: LiveDspNode + ?Sized> Rack for Block<'_, '_, '_, '_, '_, '
                     scrub(left, right);
                 }
             }
-            // Only the host's processors are replaced.
-            _ => {}
+            // A module taking up a new setting: its spare goes on as it was.
+            stage => self.run_module(stage, true, left, right),
+        }
+    }
+
+    fn pending(&mut self, node: usize) -> Option<usize> {
+        let module = self.nodes.module(Stage::ALL[node], false)?;
+        module.pending().map(|delay| delay as usize)
+    }
+
+    fn adopt(&mut self, node: usize) {
+        if let Some(module) = self.nodes.module(Stage::ALL[node], false) {
+            module.adopt();
         }
     }
 

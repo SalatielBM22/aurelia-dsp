@@ -20,10 +20,9 @@ mod spectral;
 
 use core::f64::consts::PI;
 
+use rtconv_simd::fft::{FftEngine, FftSize, MicroFft};
 use spectral::Spectral;
 
-use crate::delay::Delay;
-use crate::fade::smooth_step;
 
 use crate::simd::flush_denormal;
 
@@ -93,15 +92,9 @@ impl SplitDomain {
     }
 }
 
-/// Delay of [`Compressor3`] at `fs`, in samples.
-pub(crate) fn compressor_latency(fs: f64) -> usize {
-    spectral::latency(fs.max(8_000.0))
-}
-
 /// `f32` words [`Compressor3::prepare`] needs at `fs`.
 pub fn compressor_workspace_len(fs: f64) -> usize {
-    let fs = fs.max(8_000.0);
-    spectral::workspace_len(fs) + 2 * spectral::latency(fs)
+    spectral::workspace_len(crate::sizing_rate(fs))
 }
 
 /// Coefficient of a one-pole smoother with time constant `ms`.
@@ -154,19 +147,13 @@ struct Levels {
 
 pub struct Compressor3<'a> {
     fs: f64,
-    /// The domain asked for, the one heard, and the samples into a change between them.
-    domain: SplitDomain,
-    heard: SplitDomain,
-    progress: usize,
-    /// Nothing has been processed since the last reset.
-    fresh: bool,
-    fade: usize,
+    /// The domain in use and the one asked for.
+    active: SplitDomain,
+    wanted: SplitDomain,
     crossover_hz: [f32; 2],
-    /// Time domain: coefficients and states of the two one-pole low-passes, and the delay that
-    /// matches the frame of the other domain.
+    /// Time domain: coefficients and states of the two one-pole low-passes.
     split: [f32; 2],
     low: [[f32; 2]; 2],
-    delay: Delay<'a>,
     spectral: Spectral<'a>,
     /// The crossovers have moved since the spectral weights were worked out.
     retune: bool,
@@ -185,27 +172,21 @@ pub struct Compressor3<'a> {
 
 impl<'a> Compressor3<'a> {
     /// Starts in the time domain. `None` if the workspace is shorter than
-    /// [`compressor_workspace_len`].
+    /// [`compressor_workspace_len`] or `fs` is outside `8_000.0..=384_000.0`.
     pub fn prepare(fs: f64, workspace: &'a mut [f32]) -> Option<Self> {
-        let fs = fs.max(8_000.0);
+        let fs = crate::valid_sample_rate(fs)?;
         if workspace.len() < compressor_workspace_len(fs) {
             return None;
         }
-        let (frames, line) = workspace.split_at_mut(spectral::workspace_len(fs));
-        let spectral = Spectral::prepare(fs, frames)?;
-        let delay = Delay::new(&mut line[..2 * spectral::latency(fs)]);
+        let spectral = Spectral::prepare(fs, workspace)?;
         let silent = Ballistics { detector: 0.0, attack: 0.0, release: 0.0 };
         let mut compressor = Self {
             fs,
-            domain: SplitDomain::Time,
-            heard: SplitDomain::Time,
-            progress: 0,
-            fresh: true,
-            fade: ((fs * 0.005) as usize).clamp(1, 3_840),
+            active: SplitDomain::Time,
+            wanted: SplitDomain::Time,
             crossover_hz: CROSSOVER_HZ,
             split: [0.0; 2],
             low: [[0.0; 2]; 2],
-            delay,
             spectral,
             retune: true,
             bands: [CompressorBand::default(); 3],
@@ -221,14 +202,15 @@ impl<'a> Compressor3<'a> {
         Some(compressor)
     }
 
-    /// May be changed while audio plays: the new split runs unheard until it has filled up, then
-    /// the two are crossfaded (about 37 ms in all, with no gap).
+    /// The frequency domain delays by a frame, the time domain not at all, so a change is not
+    /// made here: [`Self::process_in_place`] takes it up at once, and the chain crossfades to it.
     pub fn set_domain(&mut self, domain: SplitDomain) {
-        self.domain = domain;
+        self.wanted = domain;
     }
 
+    /// The domain asked for.
     pub fn domain(&self) -> SplitDomain {
-        self.domain
+        self.wanted
     }
 
     /// Where the low band ends (`40..=1000` Hz) and where the high one starts (`1000..=16000` Hz).
@@ -280,99 +262,84 @@ impl<'a> Compressor3<'a> {
 
     /// Present gain of a band in dB, without makeup, for a meter.
     pub fn gain_db(&self, index: usize) -> f32 {
-        self.levels[self.heard as usize].gain.get(index).copied().unwrap_or(0.0)
+        self.levels[self.active as usize].gain.get(index).copied().unwrap_or(0.0)
     }
 
-    /// Delay in samples, the same in both domains.
+    /// Delay of the domain in use, in samples: it follows [`Self::domain`] once the chain has
+    /// processed a block.
     pub fn latency_samples(&self) -> usize {
-        self.delay.len()
+        self.domain_latency(self.active)
+    }
+
+    /// Delay of the domain asked for, in samples.
+    pub fn target_latency_samples(&self) -> usize {
+        self.domain_latency(self.wanted)
+    }
+
+    fn domain_latency(&self, domain: SplitDomain) -> usize {
+        match domain {
+            SplitDomain::Time => 0,
+            SplitDomain::Frequency => spectral::latency(self.fs),
+        }
     }
 
     /// Becomes a copy of `other`, signal and all; both must be for the same sample rate.
     pub(crate) fn copy_from(&mut self, other: &Compressor3<'_>) {
-        (self.domain, self.heard, self.progress, self.fresh) =
-            (other.domain, other.heard, other.progress, other.fresh);
+        (self.active, self.wanted) = (other.active, other.wanted);
         (self.crossover_hz, self.split, self.low, self.retune) =
             (other.crossover_hz, other.split, other.low, other.retune);
         (self.bands, self.times_ms, self.ballistics, self.levels) =
             (other.bands, other.times_ms, other.ballistics, other.levels);
         (self.applied, self.slope, self.count) = (other.applied, other.slope, other.count);
-        self.delay.copy_from(&other.delay);
         self.spectral.copy_from(&other.spectral);
     }
 
     pub fn reset(&mut self) {
         self.low = [[0.0; 2]; 2];
-        self.delay.reset();
         self.spectral.reset();
         self.levels = [Levels::default(); 2];
         self.applied = [1.0; 3];
         self.slope = [0.0; 3];
         self.count = 0;
-        self.heard = self.domain;
-        self.progress = 0;
-        self.fresh = true;
     }
 
+    /// [`Self::process_in_place_with_fft`] with the portable scalar FFT, for use on its own.
     pub fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.process_in_place_with_fft(&MicroFft, left, right);
+    }
+
+    /// Processes with `fft` for the frequency domain: an engine planned for
+    /// [`Self::spectral_fft_size`] that needs at most `N` words of scratch.
+    pub fn process_in_place_with_fft(&mut self, fft: &dyn FftEngine, left: &mut [f32], right: &mut [f32]) {
+        self.take_up();
+        self.run(fft, left, right);
+    }
+
+    /// The transform size the frequency domain uses at `fs`.
+    pub fn spectral_fft_size(fs: f64) -> Option<FftSize> {
+        spectral::fft_size(crate::valid_sample_rate(fs)?)
+    }
+
+    /// Processes in the domain in use, whatever has been asked for since.
+    pub(crate) fn run(&mut self, fft: &dyn FftEngine, left: &mut [f32], right: &mut [f32]) {
         let n = left.len().min(right.len());
-        if core::mem::replace(&mut self.fresh, false) {
-            // Nothing was playing yet: the domain chosen so far is taken at once.
-            self.heard = self.domain;
-        }
-        let mut i = 0;
-        while i < n && (self.domain != self.heard || self.progress > 0) {
-            self.change_domain(&mut left[i..=i], &mut right[i..=i]);
-            i += 1;
-        }
-        self.run(self.heard, &mut left[i..n], &mut right[i..n]);
-    }
-
-    fn run(&mut self, domain: SplitDomain, left: &mut [f32], right: &mut [f32]) {
-        match domain {
-            SplitDomain::Time => {
-                self.process_time(left, right);
-                self.delay.process(left, right);
-            }
-            SplitDomain::Frequency => self.process_frequency(left, right),
+        let (left, right) = (&mut left[..n], &mut right[..n]);
+        match self.active {
+            SplitDomain::Time => self.process_time(left, right),
+            SplitDomain::Frequency => self.process_frequency(fft, left, right),
         }
     }
 
-    /// One sample of a change of domain: the other split starts, fills up behind the one heard and
-    /// takes over by a crossfade. Asked back before it has, it retreats the same way.
-    fn change_domain(&mut self, left: &mut [f32], right: &mut [f32]) {
-        let other = self.heard.other();
-        let prime = self.latency_samples() + self.fade;
-        if self.domain == other {
-            if self.progress == 0 {
-                self.start(other);
-            }
-            self.progress += 1;
-        } else {
-            self.progress = if self.progress > prime { self.progress - 1 } else { 0 };
+    /// Takes up the domain asked for: its split starts empty, with the levels of the other one.
+    fn take_up(&mut self) {
+        if self.wanted == self.active {
+            return;
         }
-        if self.progress == 0 {
-            return self.run(self.heard, left, right);
-        }
-        let (mut other_l, mut other_r) = ([left[0]], [right[0]]);
-        self.run(self.heard, left, right);
-        self.run(other, &mut other_l, &mut other_r);
-        let share = smooth_step(self.progress.saturating_sub(prime) as f32 / self.fade as f32);
-        left[0] += share * (other_l[0] - left[0]);
-        right[0] += share * (other_r[0] - right[0]);
-        if self.progress == prime + self.fade {
-            self.heard = other;
-            self.progress = 0;
-        }
-    }
-
-    /// Readies a split that has not been running, with the levels of the one that has.
-    fn start(&mut self, domain: SplitDomain) {
-        self.levels[domain as usize] = self.levels[domain.other() as usize];
-        match domain {
+        self.active = self.wanted;
+        self.levels[self.active as usize] = self.levels[self.active.other() as usize];
+        match self.active {
             SplitDomain::Time => {
                 self.low = [[0.0; 2]; 2];
-                self.delay.reset();
                 self.count = 0;
                 self.slope = [0.0; 3];
                 let gain = self.levels[SplitDomain::Time as usize].gain;
@@ -382,7 +349,7 @@ impl<'a> Compressor3<'a> {
         }
     }
 
-    fn process_frequency(&mut self, left: &mut [f32], right: &mut [f32]) {
+    fn process_frequency(&mut self, fft: &dyn FftEngine, left: &mut [f32], right: &mut [f32]) {
         for (l, r) in left.iter_mut().zip(right) {
             if !self.spectral.exchange(l, r) {
                 continue;
@@ -394,7 +361,7 @@ impl<'a> Compressor3<'a> {
             let how = self.ballistics[1];
             let Levels { power, gain } = &mut self.levels[SplitDomain::Frequency as usize];
             let bands = &self.bands;
-            self.spectral.frame(|level| {
+            self.spectral.frame(fft, |level| {
                 core::array::from_fn(|b| {
                     power[b] = flush_denormal(power[b] + how.detector * (level[b] - power[b]));
                     follow(&bands[b], power[b], &mut gain[b], how)

@@ -88,6 +88,7 @@ fn the_output_is_finite_at_both_ends_of_every_control() {
                 for (i, p) in stage.params().iter().enumerate() {
                     core.set_param(stage, i, if end { p.max } else { p.min });
                 }
+                core.module_mut(stage).unwrap().adopt();
                 let (left, right) = process(core, stage, 64);
                 let peak = left.iter().chain(&right).fold(0.0f32, |m, x| m.max(x.abs()));
                 assert!(peak.is_finite() && peak < 16.0, "{} at {}: {peak}", stage.name(), if end { "max" } else { "min" });

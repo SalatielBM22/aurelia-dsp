@@ -655,12 +655,17 @@ fn non_finite_parameters_are_ignored() {
     lim.process_in_place(&mut l, &mut r, 1.0);
     assert_eq!(l[511], 0.5);
 
-    // Nor may the compressor's change of domain, whose length comes from the rate, panic.
-    let mut ws = vec![0.0; compressor_workspace_len(f64::INFINITY)];
-    let mut compressor = Compressor3::prepare(f64::INFINITY, &mut ws).unwrap();
-    compressor.process_in_place(&mut l, &mut r);
-    compressor.set_domain(aurelia_core::SplitDomain::Frequency);
-    compressor.process_in_place(&mut l, &mut r);
+    // What sizes memory by the rate refuses a nonsense one, without panicking or asking for a
+    // workspace the size of the address space.
+    for fs in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0, -48_000.0, 1e12] {
+        for len in [core_workspace_len(fs), compressor_workspace_len(fs), fdn_workspace_len(fs)] {
+            assert!(len <= core_workspace_len(384_000.0), "{fs}: {len}");
+        }
+        let mut ws = vec![0.0; core_workspace_len(384_000.0)];
+        assert!(AureliaCore::prepare(fs, &mut ws).is_none(), "{fs}");
+        assert!(Compressor3::prepare(fs, &mut ws).is_none(), "{fs}");
+        assert!(FdnReverb::prepare(fs, &mut ws).is_none(), "{fs}");
+    }
 }
 
 #[test]

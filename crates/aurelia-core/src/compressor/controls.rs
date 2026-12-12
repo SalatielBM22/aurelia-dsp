@@ -49,7 +49,7 @@ fn fields(b: &CompressorBand) -> [f32; FIELDS] {
 
 impl DspModule for Compressor3<'_> {
     fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
-        self.process_in_place(left, right);
+        self.run(&rtconv_simd::fft::MicroFft, left, right);
     }
 
     fn reset(&mut self) {
@@ -60,8 +60,12 @@ impl DspModule for Compressor3<'_> {
         Compressor3::PARAMS
     }
 
-    fn latency(&self) -> f32 {
-        self.latency_samples() as f32
+    fn pending(&self) -> Option<f32> {
+        (self.wanted != self.active).then(|| self.target_latency_samples() as f32)
+    }
+
+    fn adopt(&mut self) {
+        self.take_up();
     }
 
     fn get(&self, index: usize) -> f32 {
@@ -71,7 +75,7 @@ impl DspModule for Compressor3<'_> {
             RELEASE => self.times_ms[1],
             LOW_CROSSOVER => low_hz,
             HIGH_CROSSOVER => high_hz,
-            FREQUENCY_DOMAIN => f32::from(u8::from(self.domain == SplitDomain::Frequency)),
+            FREQUENCY_DOMAIN => f32::from(u8::from(self.wanted == SplitDomain::Frequency)),
             _ => self.bands.get(index / FIELDS).map_or(0.0, |band| fields(band)[index % FIELDS]),
         }
     }

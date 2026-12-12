@@ -192,31 +192,81 @@ fn reordering_does_not_let_a_compressed_signal_through_at_full_level() {
     assert!(changed < 1.2 * steady, "{changed} against {steady} when steady");
 }
 
+/// Where an impulse comes out, and what the core says, for a compressor on or off in either domain.
+fn impulse_arrives(fs: f64, stages: &[Stage], frequency: bool, limiter: bool) -> (usize, usize) {
+    with_core(fs, |core| {
+        core.analog.set_params(0.0, 0.0);
+        core.params = CoreParams { limiter_enabled: limiter, ..params(stages) };
+        let index = Stage::Compressor.param_index("frequency domain").unwrap();
+        core.set_param(Stage::Compressor, index, f32::from(u8::from(frequency)));
+        let (mut l, mut r) = (vec![0.0f32; 8_192], vec![0.0f32; 8_192]);
+        (l[0], r[0]) = (0.5, 0.5);
+        core.process_f32_planar::<MicroFft, BypassLiveNode>(&mut l, &mut r, None, None);
+        let peak = (0..l.len()).max_by(|&a, &b| l[a].abs().total_cmp(&l[b].abs())).unwrap();
+        (peak, core.latency_samples())
+    })
+}
+
 #[test]
-fn the_latency_never_moves() {
-    for fs in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
-        let mut seen = Vec::new();
+fn only_the_frequency_compressor_adds_latency() {
+    // Saturator and limiter always; the compressor's frame while it is on in the frequency domain.
+    for (fs, base, frame) in [(44_100.0, 261, 1_280), (48_000.0, 280, 1_280), (96_000.0, 296, 2_560), (192_000.0, 296, 5_120)] {
         for (stages, frequency, limiter) in [
             (&[][..], false, false),
             (&[Stage::Saturator][..], false, false),
-            (&[Stage::Compressor][..], false, false),
-            (&[Stage::Compressor][..], true, true),
-            (&[Stage::Saturator, Stage::Compressor][..], false, true),
+            (&[Stage::Compressor][..], false, true),
+            (&[][..], true, false),
+            (&[Stage::Compressor][..], true, false),
+            (&[Stage::Saturator, Stage::Compressor][..], true, true),
         ] {
-            with_core(fs, |core| {
-                core.analog.set_params(0.0, 0.0);
-                core.params = CoreParams { limiter_enabled: limiter, ..params(stages) };
-                let index = Stage::Compressor.param_index("frequency domain").unwrap();
-                core.set_param(Stage::Compressor, index, f32::from(u8::from(frequency)));
-                let (mut l, mut r) = (vec![0.0f32; 8_192], vec![0.0f32; 8_192]);
-                (l[0], r[0]) = (0.5, 0.5);
-                core.process_f32_planar::<MicroFft, BypassLiveNode>(&mut l, &mut r, None, None);
-                let peak = (0..l.len()).max_by(|&a, &b| l[a].abs().total_cmp(&l[b].abs())).unwrap();
-                assert_eq!(peak, core.latency_samples(), "{fs} Hz, {stages:?}, frequency {frequency}");
-                seen.push(peak);
-            });
+            let late = base + if frequency && stages.contains(&Stage::Compressor) { frame } else { 0 };
+            assert_eq!(impulse_arrives(fs, stages, frequency, limiter), (late, late), "{fs} Hz, {stages:?}, frequency {frequency}");
         }
-        println!("{fs} Hz: {} samples, {:.1} ms", seen[0], 1000.0 * seen[0] as f64 / fs);
-        assert!(seen.windows(2).all(|w| w[0] == w[1]), "{fs}: {seen:?}");
+    }
+}
+
+/// `input` while `at(frame)` says what runs and whether the compressor splits in the frequency
+/// domain.
+fn render_domains(input: &[f32], at: &dyn Fn(usize) -> (CoreParams, bool)) -> Vec<f32> {
+    with_core(FS, |core| {
+        core.analog.set_params(0.0, 0.0);
+        let (mut left, mut right) = (input.to_vec(), input.to_vec());
+        let index = Stage::Compressor.param_index("frequency domain").unwrap();
+        for (i, (l, r)) in left.chunks_mut(64).zip(right.chunks_mut(64)).enumerate() {
+            let (params, frequency) = at(i * 64);
+            core.params = params;
+            core.set_param(Stage::Compressor, index, f32::from(u8::from(frequency)));
+            core.process_f32_planar::<MicroFft, BypassLiveNode>(l, r, None, None);
+        }
+        left
+    })
+}
+
+#[test]
+fn the_frequency_compressor_takes_and_gives_back_its_latency_without_a_click() {
+    let (on, off) = (params(&[Stage::Compressor]), params(&[]));
+    // By its switch, and by its domain while on.
+    let by_switch = move |f| (if away(f) { on } else { off }, true);
+    let by_domain = move |f| (on, away(f));
+    // The frame is eight periods of 300 Hz, so that the two latencies line up for the crossfade;
+    // noise shows which of the two it is.
+    let tone: Vec<f32> = (0..LEN).map(|i| (0.3 * (TAU * 300.0 * i as f64 / FS).sin()) as f32).collect();
+    let mut seed = 1u32;
+    let noise: Vec<f32> = (0..LEN)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 33_554_432.0 - 0.25
+        })
+        .collect();
+    for (what, at) in [("switch", &by_switch as &dyn Fn(usize) -> (CoreParams, bool)), ("domain", &by_domain)] {
+        let steady = |frame| render_domains(&tone, &move |_| at(frame));
+        assert_seamless(what, &render_domains(&tone, at), &steady(0), &steady(9_600));
+        // The latency of each arrangement once it has taken over.
+        let heard = render_domains(&noise, at);
+        for (range, late) in [(4_000..9_600, 280), (13_000..19_200, 1_560), (23_000..LEN, 280)] {
+            for n in range {
+                assert!((heard[n] - noise[n - late]).abs() < 1e-4, "{what}, sample {n}: {} vs {}", heard[n], noise[n - late]);
+            }
+        }
     }
 }

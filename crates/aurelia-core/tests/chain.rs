@@ -270,7 +270,7 @@ fn dragged(stages: &[Stage], spares: bool, at: usize, to: ChainOrder) -> Vec<f32
         }
         let pair = Some((&mut *ca, &mut *cb, &mut tl[..], &mut tr[..]));
         let spare = spares.then_some((&mut *sa, &mut *sb));
-        core.process_with_spares(l, r, pair, spare, Some(&mut Bend), None);
+        core.process_with_spares(l, r, pair, spare, Some(&mut Bend), None, &MicroFft);
     }
     left
 }

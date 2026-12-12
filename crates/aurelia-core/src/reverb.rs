@@ -20,7 +20,7 @@ const BASE_DELAYS_48K: [usize; FDN_CHANNELS] = [1117, 1301, 1487, 1723, 1979, 22
 
 /// Total `f32` workspace elements required for an `FdnReverb` at `max_fs` Hz.
 pub fn fdn_workspace_len(max_fs: f64) -> usize {
-    let scale = (max_fs / 48_000.0).max(0.5);
+    let scale = (crate::sizing_rate(max_fs) / 48_000.0).max(0.5);
     let mut total = 0usize;
     for &d in &BASE_DELAYS_48K {
         total += ((d as f64) * scale) as usize + 16;
@@ -93,8 +93,9 @@ impl<'a> FdnReverb<'a> {
             (other.wet, other.dry, other.rt60, other.damp_hz, other.fs);
     }
 
+    /// `None` if `workspace` is too short or `fs` is outside `8_000.0..=384_000.0`.
     pub fn prepare(fs: f64, workspace: &'a mut [f32]) -> Option<Self> {
-        let fs = fs.max(8_000.0);
+        let fs = crate::valid_sample_rate(fs)?;
         let req = fdn_workspace_len(fs);
         if workspace.len() < req {
             return None;

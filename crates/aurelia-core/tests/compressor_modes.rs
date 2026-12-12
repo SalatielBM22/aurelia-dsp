@@ -72,9 +72,7 @@ fn without_compression_the_frequency_mode_only_delays() {
         with_core(fs, |core| {
             neutral(core);
             set(core, "frequency domain", FREQUENCY);
-            assert_eq!(core.module(Stage::Compressor).unwrap().latency(), latency as f32, "{fs}");
-            // The saturator (off) and the limiter delay as well.
-            let total = core.latency_samples();
+            assert_eq!(core.compressor.target_latency_samples(), latency, "{fs}");
             let mut state = 5u32;
             let input: Vec<f32> = (0..24_000)
                 .map(|_| {
@@ -84,6 +82,9 @@ fn without_compression_the_frequency_mode_only_delays() {
                 .collect();
             let (mut left, mut right) = (input.clone(), input.clone());
             run(core, &mut left, &mut right, 192);
+            assert_eq!(core.compressor.latency_samples(), latency, "{fs}");
+            // The saturator (off) and the limiter delay as well.
+            let total = core.latency_samples();
             for n in 0..input.len() {
                 let expected = if n < total { 0.0 } else { input[n - total] };
                 assert!((left[n] - expected).abs() < 2e-6, "{fs}: sample {n}: {} vs {expected}", left[n]);
@@ -198,7 +199,7 @@ fn moving_a_crossover_while_playing_does_not_click() {
 }
 
 #[test]
-fn switching_domains_while_playing_cannot_be_heard_when_it_does_nothing() {
+fn a_domain_asked_for_during_a_change_is_taken_up_after_it() {
     with_core(FS, |core| {
         neutral(core);
         let input = sine(1_000.0, 0.2, 48_000);
@@ -209,10 +210,10 @@ fn switching_domains_while_playing_cannot_be_heard_when_it_does_nothing() {
             run(core, &mut left[from..to], &mut right[from..to], 64);
         }
         let late = core.latency_samples();
-        for n in late..input.len() {
+        for n in 36_000..input.len() {
             assert!((left[n] - input[n - late]).abs() < 2e-6, "sample {n}: {} vs {}", left[n], input[n - late]);
         }
-        assert_eq!(core.module(Stage::Compressor).unwrap().latency(), LATENCY as f32);
+        assert_eq!(core.compressor.latency_samples(), LATENCY);
     });
 }
 

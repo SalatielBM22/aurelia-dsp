@@ -33,8 +33,8 @@ pub mod vbass;
 pub use analog::{AnalogSaturator, StereoWidener};
 pub use chain::ChainOrder;
 pub use rack::SpareConvolvers;
-use compressor::compressor_latency;
 use kernel::Kernel;
+use rtconv_simd::fft::MicroFft;
 use rack::{Block, Nodes, Spares};
 pub use compressor::{Compressor3, CompressorBand, SplitDomain, compressor_workspace_len};
 pub use convolver::{DEFAULT_HEAD_LEN, HybridNupcConvolver, HybridNupcMemoryReq, build_nupc_plan};
@@ -56,9 +56,17 @@ pub use simd::{
     lin_to_db, q31_add, q31_mul, q31_to_f32,
 };
 
-/// Delay of the movable stages together at `fs`.
-fn movable_latency(fs: f64) -> usize {
-    AnalogSaturator::LATENCY_SAMPLES as usize + compressor_latency(fs)
+/// Sample rates the core is designed for.
+const RATES: core::ops::RangeInclusive<f64> = 8_000.0..=384_000.0;
+
+/// `fs` if the core can run at it.
+pub(crate) fn valid_sample_rate(fs: f64) -> Option<f64> {
+    RATES.contains(&fs).then_some(fs)
+}
+
+/// A rate to size memory for: never more than a usable rate needs, whatever `fs` is (NaN too).
+pub(crate) fn sizing_rate(fs: f64) -> f64 {
+    if fs.is_nan() { *RATES.start() } else { fs.clamp(*RATES.start(), *RATES.end()) }
 }
 
 /// What [`AureliaCore::replace`] asks of the host.
@@ -76,7 +84,8 @@ pub enum Replacement {
 /// each (the second ones run while the order changes), and the stereo delay lines standing in for
 /// stages that are off, for either order.
 pub fn core_workspace_len(fs: f64) -> usize {
-    2 * (fdn_workspace_len(fs) + compressor_workspace_len(fs)) + 4 * movable_latency(fs)
+    let lines = AnalogSaturator::LATENCY_SAMPLES as usize;
+    2 * (fdn_workspace_len(fs) + compressor_workspace_len(fs)) + 4 * lines
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -142,8 +151,10 @@ pub struct AureliaCore<'a> {
 }
 
 impl<'a> AureliaCore<'a> {
-    /// `None` if `workspace` is shorter than [`core_workspace_len`] or `fs` is not usable.
+    /// `None` if `workspace` is shorter than [`core_workspace_len`] or `fs` is outside
+    /// `8_000.0..=384_000.0` (NaN and infinity included).
     pub fn prepare(fs: f64, workspace: &'a mut [f32]) -> Option<Self> {
+        let fs = valid_sample_rate(fs)?;
         if workspace.len() < core_workspace_len(fs) {
             return None;
         }
@@ -191,11 +202,14 @@ impl<'a> AureliaCore<'a> {
         Some(core)
     }
 
-    /// Samples from input to output at this sample rate. It does not change with what is switched
-    /// on or off, reordered or set: each stage spends its delay whether it runs or not. (A delay
-    /// built into an impulse response or into a live program comes on top.)
+    /// Samples from input to output as of the last block: the saturator's and the limiter's always,
+    /// so that switching and reordering do not move the audio, plus, for each stage switched on,
+    /// what it was taken up with: the compressor's frame in the frequency domain, the `warm_up` of
+    /// the impulse response or live program passed to [`Self::replace`].
     pub fn latency_samples(&self) -> usize {
-        self.kernel.latency() + self.limiter.latency_samples()
+        let on = Stage::ALL.into_iter().filter(|&stage| self.params.stages.contains(stage));
+        let settle: usize = on.map(|stage| self.kernel.settle(stage as usize)).sum();
+        self.kernel.latency() + self.limiter.latency_samples() + settle
     }
 
     /// Forgets the signal history. Controls keep their values, ramps included.
@@ -240,7 +254,8 @@ impl<'a> AureliaCore<'a> {
 
     /// The host slot whose processor is being crossfaded out.
     pub fn replacing(&self) -> Option<Stage> {
-        self.kernel.replacing().map(|node| Stage::ALL[node])
+        let stage = self.kernel.replacing().map(|node| Stage::ALL[node]);
+        stage.filter(|stage| matches!(stage, Stage::Convolver | Stage::Live))
     }
 
     /// Samples left of the change of order or of processor under way, if any.
@@ -264,13 +279,16 @@ impl<'a> AureliaCore<'a> {
         F: rtconv_simd::fft::FftEngine,
         L: LiveDspNode + ?Sized,
     {
-        self.process_with_spares(left, right, convolver_lr, None, live_node, None);
+        self.process_with_spares(left, right, convolver_lr, None, live_node, None, &MicroFft);
     }
 
     /// [`Self::process_f32_planar`] with spares for the host slots. A second pair of convolvers with
     /// the same responses lets the convolver be moved in the chain without dropping out (which pair
     /// plays is up to the core, so pass both on every call); a live node brings its own through
     /// [`LiveDspNode::twin`]. During a [`Self::replace`], the spare is the outgoing processor, absent if there was none.
+    /// `spectral_fft` runs the compressor's frequency domain: an engine planned for
+    /// [`Compressor3::spectral_fft_size`] that needs at most `N` words of scratch.
+    #[allow(clippy::too_many_arguments)]
     pub fn process_with_spares<F, L>(
         &mut self,
         left: &mut [f32],
@@ -279,6 +297,7 @@ impl<'a> AureliaCore<'a> {
         mut spare_convolvers: Option<SpareConvolvers<'_, '_, F>>,
         mut live_node: Option<&mut L>,
         mut spare_live: Option<&mut dyn LiveDspNode>,
+        spectral_fft: &dyn rtconv_simd::fft::FftEngine,
     ) where
         F: rtconv_simd::fft::FftEngine,
         L: LiveDspNode + ?Sized,
@@ -315,6 +334,7 @@ impl<'a> AureliaCore<'a> {
                 spare_convolver: &mut spare_convolvers,
                 live: &mut live_node,
                 spare_live: &mut spare_live,
+                spectral_fft,
             };
             self.kernel.process(&mut block, order, self.params.stages.bits(), l, r);
             let gain = self.ramp_post_gain(fresh, l, r);
