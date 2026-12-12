@@ -11,7 +11,7 @@ use core::f64::consts::TAU;
 use aurelia_core::{ChainOrder, CoreParams, HybridNupcConvolver, LiveDspNode, STAGE_COUNT, StageSet,
 };
 use aurelia_host::{
-    AtomicCoreParams, FaustBackend, FaustLiveNode, RtFftBackend, design_minimum_phase_fir,
+    AtomicCoreParams, FaustBackend, FaustLiveNode, TimeLessFftBackend, design_minimum_phase_fir,
     parse_graphic_eq, spectral_factorize_minphase,
 };
 use rtconv_simd::fft::{Backend as SimdBackend, FftEngine, FftSize};
@@ -34,7 +34,7 @@ fn db(ratio: f64) -> f64 {
 
 #[test]
 fn fft_backend_matches_an_f64_dft_at_every_size() {
-    let backend = RtFftBackend::new();
+    let backend = TimeLessFftBackend::new();
     for size in FftSize::ALL {
         let n = size.len();
         let bins = size.spectrum_bins();
@@ -61,13 +61,13 @@ fn fft_backend_matches_an_f64_dft_at_every_size() {
         let round: f64 = x.iter().zip(&back).map(|(a, b)| f64::from(a - b).powi(2)).sum();
         let energy: f64 = x.iter().map(|&v| f64::from(v).powi(2)).sum();
         let (forward, roundtrip) = (db(error / power), db(round / energy));
-        println!("rtfft N={n}: forward {forward:.1} dB, roundtrip {roundtrip:.1} dB relative error");
+        println!("timeless-fft N={n}: forward {forward:.1} dB, roundtrip {roundtrip:.1} dB relative error");
         assert!(forward < -130.0 && roundtrip < -125.0, "N={n}: {forward:.1}/{roundtrip:.1} dB");
     }
 }
 
 #[test]
-fn rtfft_convolver_matches_f64_direct_convolution() {
+fn timeless_fft_convolver_matches_f64_direct_convolution() {
     let x = noise(24_576, 7);
     for len in [65usize, 4097, 20_000] {
         let ir: Vec<f32> = noise(len, 99)
@@ -79,7 +79,7 @@ fn rtfft_convolver_matches_f64_direct_convolution() {
             .map(|n| ir.iter().take(n + 1).enumerate().map(|(k, &h)| f64::from(h) * f64::from(x[n - k])).sum())
             .collect();
         for block in [1usize, 64, 480, 4096] {
-            let fft = RtFftBackend::new();
+            let fft = TimeLessFftBackend::new();
             let req = HybridNupcConvolver::memory_requirements(len, 64, 4096, &fft).unwrap();
             let mut ws = vec![0.0; req.total_f32];
             let mut c =
@@ -92,7 +92,7 @@ fn rtfft_convolver_matches_f64_direct_convolution() {
             let error: f64 = y.iter().zip(&oracle).map(|(&a, &b)| (f64::from(a) - b).powi(2)).sum();
             let power: f64 = oracle.iter().map(|b| b * b).sum();
             let snr = -db(error / power);
-            println!("NUPC + rtfft, IR {len}, block {block}: {snr:.1} dB SNR");
+            println!("NUPC + timeless-fft, IR {len}, block {block}: {snr:.1} dB SNR");
             assert!(snr > 120.0, "IR {len} block {block}: {snr:.1} dB");
         }
     }

@@ -13,7 +13,7 @@ use aurelia_core::{
     core_workspace_len, Stage, StageSet,
 };
 use aurelia_host::{
-    ArbitraryPhaseSpec, AtomicCoreParams, FaustBackend, FaustLiveNode, FirWindow, RtFftBackend,
+    ArbitraryPhaseSpec, AtomicCoreParams, FaustBackend, FaustLiveNode, FirWindow, TimeLessFftBackend,
     analytical_dht_fft_len, design_eq_arbitrary_phase_fir, design_eq_linear_phase_fir,
     design_eq_minimum_phase_fir, design_eq_wls_fir,
 };
@@ -172,8 +172,8 @@ fn main() {
         arb_ir.len()
     );
 
-    let fft_l = RtFftBackend::new();
-    let fft_r = RtFftBackend::new();
+    let fft_l = TimeLessFftBackend::new();
+    let fft_r = TimeLessFftBackend::new();
 
     let req = HybridNupcConvolver::memory_requirements(arb_ir.len(), DEFAULT_HEAD_LEN, 256, &fft_l)
         .unwrap();

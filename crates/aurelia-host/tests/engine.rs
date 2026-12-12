@@ -13,7 +13,7 @@ use aurelia_core::{
     HybridNupcConvolver, LiveDspNode, ParametricEqBank, Stage, StageSet, StereoDither,
     core_workspace_len,
 };
-use aurelia_host::{Command, Controller, Engine, RtFftBackend, StereoIr};
+use aurelia_host::{Command, Controller, Engine, TimeLessFftBackend, StereoIr};
 use rtconv_simd::fft::Backend as SimdBackend;
 
 const FS: f64 = 48_000.0;
@@ -97,10 +97,10 @@ fn commands_have_exactly_the_effect_of_the_direct_calls() {
     }
 
     let simd = SimdBackend::detect_or_baseline();
-    let req = HybridNupcConvolver::memory_requirements(ir.len(), 64, 256, &RtFftBackend::new()).unwrap();
+    let req = HybridNupcConvolver::memory_requirements(ir.len(), 64, 256, &TimeLessFftBackend::new()).unwrap();
     let (mut wa, mut wb) = (vec![0.0; req.total_f32], vec![0.0; req.total_f32]);
-    let mut ca = HybridNupcConvolver::prepare(&ir, 64, 256, &mut wa, simd, RtFftBackend::new()).unwrap();
-    let mut cb = HybridNupcConvolver::prepare(&ir, 64, 256, &mut wb, simd, RtFftBackend::new()).unwrap();
+    let mut ca = HybridNupcConvolver::prepare(&ir, 64, 256, &mut wa, simd, TimeLessFftBackend::new()).unwrap();
+    let mut cb = HybridNupcConvolver::prepare(&ir, 64, 256, &mut wb, simd, TimeLessFftBackend::new()).unwrap();
     let mut ws = vec![0.0; core_workspace_len(FS)];
     let mut core = AureliaCore::prepare(FS, &mut ws).unwrap();
     core.params = all_on();
@@ -121,7 +121,7 @@ fn commands_have_exactly_the_effect_of_the_direct_calls() {
     run(&mut engine, &mut el, &mut er, 192);
     let (mut tl, mut tr) = (vec![0.0f32; 256], vec![0.0f32; 256]);
     for (a, b) in l.chunks_mut(192).zip(r.chunks_mut(192)) {
-        core.process_f32_planar::<RtFftBackend, aurelia_core::BypassLiveNode>(
+        core.process_f32_planar::<TimeLessFftBackend, aurelia_core::BypassLiveNode>(
             a, b, Some((&mut ca, &mut cb, &mut tl, &mut tr)), None,
         );
     }
@@ -161,7 +161,7 @@ fn replacing_the_impulse_response_while_playing_does_not_click() {
     assert!(step(&swapped) < 1.1 * step(&render(192, false)));
     // The new response is in force once the crossfade is over and the chain's delay has passed.
     let input = tone(19_200, 200.0, 0.5);
-    let late = 1_560;
+    let late = 280;
     for i in 12_500..19_200 {
         assert!((swapped[i] + 0.8 * input[i - 100 - late]).abs() < 1e-3, "sample {i}: {}", swapped[i]);
     }
@@ -193,11 +193,28 @@ fn dragging_the_convolver_in_the_engine_leaves_no_hole() {
     send(&mut ctl, Command::Params(CoreParams { order: params.order.moved(2, 7), ..params }));
     run(&mut engine, &mut l[9_600..], &mut r[9_600..], 192);
     let late = ctl.latency_samples();
-    assert_eq!(late, 1_560);
+    assert_eq!(late, 280);
     // Past the start-up of the widener's filter.
     for (i, period) in l[late + 960..].as_chunks::<240>().0.iter().enumerate() {
         let peak = period.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         assert!((peak - 0.6).abs() < 0.01, "period {i}: {peak}");
+    }
+}
+
+#[test]
+fn the_controller_reads_the_latency_the_chain_has_now() {
+    let (mut engine, mut ctl) = Engine::new(FS);
+    assert_eq!(ctl.latency_samples(), 280);
+    let on = CoreParams { stages: StageSet::of(&[Stage::Compressor]), ..CoreParams::default() };
+    let (mut left, mut right) = ([0.0f32; 192], [0.0f32; 192]);
+    for (command, late) in [
+        (Command::Params(on), 280),
+        (param(Stage::Compressor, "frequency domain", 1.0), 1_560),
+        (Command::Params(CoreParams::default()), 280),
+    ] {
+        send(&mut ctl, command);
+        engine.process(&mut left, &mut right);
+        assert_eq!(ctl.latency_samples(), late);
     }
 }
 

@@ -4,7 +4,7 @@ For whoever builds the Android app (Kotlin and/or Slint). State: 2026-12-07, wit
 
 **If you built against the previous `main`:** the per-stage `*_enabled` booleans of `CoreParams` became `stages: StageSet`; there are nine stages instead of seven, so saved order words are rejected and have to be rebuilt; drive the audio through `Engine`/`Controller` (below) instead of `AureliaCore` and `AtomicCoreParams`.
 
-**Changed in the next one:** the chain has a fixed latency (below), and no change of order, switch, response or program leaves a hole any more. `Engine`/`Controller` code keeps compiling. Code on `AureliaCore` itself: size the memory with `core_workspace_len`, and `dip`/`dip_remaining` gave way to `replace`/`replacing`.
+**Changed in the next one:** no change of order, switch, response or program leaves a hole any more, and the latency moves only with the compressor's domain and with the delay built into a response (below). `Engine::try_new` refuses a sample rate outside 8–384 kHz (`Engine::new` panics on it); `Meters` gained the output peaks; `RtFftBackend` became `TimeLessFftBackend`. Code on `AureliaCore` itself: size the memory with `core_workspace_len`, `dip`/`dip_remaining` gave way to `replace`/`replacing`, and `process_with_spares` takes the FFT engine for the compressor as its last argument.
 
 ## What exists and what does not
 
@@ -12,7 +12,7 @@ For whoever builds the Android app (Kotlin and/or Slint). State: 2026-12-07, wit
 | :--- | :--- |
 | DSP engine (`aurelia-core`, `no_std`, no heap on the audio thread) | Android app, audio capture and playback |
 | `Engine` / `Controller` in `aurelia-host`: every change reaches the audio thread while it plays | JNI layer or any `cdylib` crate |
-| FIR design, Faust, loudness and gain meters, verification CLI | Spectrum or peak-level meter |
+| FIR design, Faust, loudness, gain and output peak meters, verification CLI | Spectrum meter |
 
 `cargo test --workspace` passes natively on ARM64 Android (Termux). Nothing was tried inside an app process.
 
@@ -72,14 +72,14 @@ loop {
 
 ## Latency
 
-Fixed for each sample rate: it does not change with what is on, with the order, with the compressor's domain or with the limiter. Read it with `Controller::latency_samples()` to keep picture and sound together.
+It does not change with switches, the order or the limiter. It grows while the compressor is on in the frequency domain, and by the delay built into an impulse response (the position of its loudest tap, as in a linear-phase filter) while the convolver is on. Read `Controller::latency_samples()` after every such change, one block later, to keep picture and sound together; never hard-code it.
 
 | fs | 44.1 kHz | 48 kHz | 96 kHz | 192 kHz |
 | :--- | ---: | ---: | ---: | ---: |
-| Samples | 1541 | 1560 | 2856 | 5416 |
-| ms | 34.9 | 32.5 | 29.8 | 28.2 |
+| Samples, compressor off or in the time domain | 261 | 280 | 296 | 296 |
+| Samples, compressor in the frequency domain | 1541 | 1560 | 2856 | 5416 |
 
-An impulse response or a Faust program with a delay of its own (a linear-phase filter, say) adds that on top.
+Turning the frequency domain on or off crossfades over 10 ms between two signals 26.7 ms apart (at 48 kHz): no click, but a sustained tone can comb-filter for that moment. A Faust program with a delay of its own adds that on top, unreported.
 
 ## Parameters
 
@@ -127,7 +127,7 @@ For bells and shelves, `family: FilterFamily::Matched` keeps the analog shape up
 
 For drawing the EQ curve, call `combined_magnitude_at(fs, f)` on the bank you built.
 
-`Meters`: limiter gain reduction; compressor gain of the three bands; leveler gain; momentary, short-term and integrated loudness of the **input** (minus infinity for silence).
+`Meters`: limiter gain reduction; compressor gain of the three bands; leveler gain; momentary, short-term and integrated loudness of the **input** (minus infinity for silence); peak of each output channel over the last block, in dBFS after limiter and dither (minus infinity for silence).
 
 FIR design (off the audio thread): `design_eq_linear_phase_fir`, `design_eq_minimum_phase_fir`, `design_eq_wls_fir`, `design_eq_arbitrary_phase_fir`; AutoEq "GraphicEQ" text goes through `parse_graphic_eq` and `design_minimum_phase_fir` (at most 8192 taps).
 

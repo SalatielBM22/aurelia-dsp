@@ -39,7 +39,7 @@ control.send(Command::ImpulseResponse(Some(Box::new(StereoIr::new(&left, &right)
 
 The chain is run by a small real-time kernel (`aurelia-core/src/kernel.rs`) that knows its stages only by number, the way a console strip knows its inserts. It does not allocate, and its worst case is bounded.
 
-- **One latency.** Every stage costs its delay whether it runs or not (a delay line stands in), so switching, reordering and changing the compressor's domain never move the audio in time: 1560 samples at 48 kHz (32.5 ms), of which the compressor's frame is 1280, the limiter 240 and the saturator 40.
+- **Latency only where it is needed.** The saturator and the limiter cost their delay whether they run or not (a delay line stands in), so switching and reordering never move the audio in time: 280 samples at 48 kHz (5.8 ms; limiter 240, saturator 40). The compressor in the frequency domain adds its frame (1280 samples at 48 kHz) only while it is on in that domain, and an impulse response or Faust program adds the delay built into it; `Controller::latency_samples()` follows, one block later. Changing the domain crossfades over 10 ms; during that crossfade the two domains are 26.7 ms apart, so a sustained tone can comb-filter briefly.
 - **No holes, no clicks.** A switch crossfades its stage with that delay line. A new order is run beside the old one on second instances carrying on from the same state; the old one is heard until the new one has filled up, then they are crossfaded. A new impulse response or Faust program is crossfaded from the old one the same way.
 - **Cost.** The stretch of the chain that changes runs twice for 20 to 47 ms, so allow twice the load of the chain for that long. An impulse response with a delay of its own (the position of its loudest tap, as in a long linear-phase filter) lengthens by that much the changes that involve it.
 
@@ -54,7 +54,7 @@ For the app layer see [`docs/UI_HANDOFF.md`](./docs/UI_HANDOFF.md). The stages a
 ## Architecture & Real-Time Guarantees
 
 - **`aurelia-core`**: `#![no_std]`, **zero `alloc`**, `#![forbid(unsafe_code)]`, zero mutexes or blocking calls on the audio thread. Supports both `f32` (with `DENORMAL_GUARD = 2^-63`) and saturating `i32` (Q1.31).
-- **`aurelia-host`**: Control plane (`#![forbid(unsafe_code)]`) with `Engine`/`Controller` (bounded channels; replaced objects return to the control thread to be freed), `AtomicCoreParams`, [`rtfft`](https://github.com/SM-Acoustics/rtfft-rs) real FFT backend (runtime SIMD detection), **AureliaEq** FIR synthesis (Type-I WLS QR, `f64` DHT, Arbitrary Phase, Power-Kaiser, Wilson/Orchard-Willson Spectral Factorization), and live **`faust-rs`** compilation (`Cranelift` JIT + `Interp` VM).
+- **`aurelia-host`**: Control plane (`#![forbid(unsafe_code)]`) with `Engine`/`Controller` (wait-free [`rtrb`](https://github.com/mgeier/rtrb) SPSC rings; replaced objects return to the control thread to be freed), `AtomicCoreParams`, [`timeless-fft`](https://github.com/SalatielBM22/TimeLessFFT) real FFT backend (runtime SIMD detection, for the convolver and the compressor's frequency domain), **AureliaEq** FIR synthesis (Type-I WLS QR, `f64` DHT, Arbitrary Phase, Power-Kaiser, Wilson/Orchard-Willson Spectral Factorization), and live **`faust-rs`** compilation (`Cranelift` JIT + `Interp` VM).
 - **`aurelia-owned`**: `no_std`, no dependencies. A block of samples together with the value that borrows it, so that an impulse response or the core can be built on one thread and moved to another.
 - **`aurelia-cli`**: Verification suite & ARM64 NEON / x86_64 real-time benchmark.
 
@@ -76,7 +76,7 @@ Every source file carries explicit SPDX headers and full license attributions ar
   - **Linear-Phase FIR**: Type-I **WLS Householder QR** (from `sm-fir-compiler`) & **Power / Fractional Kaiser** windowing via Hybrid Direct+NUPC convolution.
   - **Minimum-Phase FIR**: Analytically-sized `f64` **Discrete Hilbert Transform (DHT)** (`N_fft >= 8L`) + Power-Kaiser tail taper.
   - **Arbitrary-Phase FIR**: Frequency-dependent **group-delay** blend of minimum-phase lows and linear-phase highs (plus optional excess phase), with zero extra runtime CPU cost. This is the Linear/Minimum subset of `sm-fir-compiler` Arbitrary Phase; the Natural reference and region profiles are not implemented. FIR modes design from magnitude only: all-pass EQ bands have no effect there.
-- **Hybrid Direct + NUPC Convolver** (`aurelia-core/src/convolver.rs`, powered by [`SM-Acoustics/rtconv-simd`](https://github.com/SM-Acoustics/rtconv-simd) + `rtfft`).
+- **Hybrid Direct + NUPC Convolver** (`aurelia-core/src/convolver.rs`, powered by [`SM-Acoustics/rtconv-simd`](https://github.com/SM-Acoustics/rtconv-simd) + `timeless-fft`). A response up to 64 taps runs in the time domain alone; a longer one is one non-uniform partitioned convolver whose first stage is those 64 taps in the time domain.
 - **True-Peak Lookahead Limiter** (`aurelia-core/src/limiter.rs`, ITU-R BS.1770-5 Annex 2 4× polyphase detector; the held gain requirement is released exponentially and averaged over the lookahead, 24 samples minimum; concepts from `bogware/damp` & `Signalsmith DSP`).
 - **8-Channel FDN Reverb** (`aurelia-core/src/reverb.rs`, `Signalsmith DSP` Hadamard/Householder orthogonal diffusion; damping proportional to each delay length, after Jot & Chaigne).
 - **Loudness meter and leveler** (`aurelia-core/src/loudness.rs`, ITU-R BS.1770-5 gating) and **three-band compressor** (`aurelia-core/src/compressor.rs`, after Giannoulis, Massberg & Reiss 2012) with movable crossovers and a choice of split: first-order filters without delay, or pseudo multiresolution on an undersampled STFT frame (`compressor/spectral.rs`, an independent implementation of the technique JamesDSP's compander offers under that name). Both splits delay by the same 1280 samples at 48 kHz.
@@ -87,7 +87,7 @@ Every source file carries explicit SPDX headers and full license attributions ar
 
 ## Building
 
-Needs current stable Rust (edition 2024). Git dependencies (`rtfft`, `rtconv-simd`, `faust-rs`) are pinned to exact revisions.
+Needs current stable Rust (edition 2024). Git dependencies (`timeless-fft`, `rtconv-simd`, `faust-rs`) are pinned to exact revisions.
 
 ```bash
 cargo check -p aurelia-core --no-default-features          # the #![no_std], allocation-free core

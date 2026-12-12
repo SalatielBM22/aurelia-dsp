@@ -12,6 +12,7 @@ use core::f64::consts::PI;
 use std::fmt;
 
 use aurelia_core::eq::{EqBand, ParametricEqBank};
+use timeless_fft::Rfft;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EqPhaseMode {
@@ -74,59 +75,24 @@ fn bessel_i0(x: f64) -> f64 {
     sum
 }
 
-fn fft_radix2_f64(re: &mut [f64], im: &mut [f64], inverse: bool) {
-    let n = re.len();
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while (j & bit) != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
+fn rfft_plan(n: usize) -> Rfft<f64> {
+    Rfft::try_new(n.trailing_zeros() as usize).expect("a power of two in 2..=2^26")
+}
 
-    let sign = if inverse { 1.0 } else { -1.0 };
-    let mut len = 2usize;
-    while len <= n {
-        let half = len >> 1;
-        let ang = sign * 2.0 * PI / (len as f64);
-        let wlen_re = ang.cos();
-        let wlen_im = ang.sin();
-        let mut i = 0;
-        while i < n {
-            let mut w_re = 1.0f64;
-            let mut w_im = 0.0f64;
-            for k in 0..half {
-                let u_re = re[i + k];
-                let u_im = im[i + k];
-                let v_re = re[i + k + half] * w_re - im[i + k + half] * w_im;
-                let v_im = re[i + k + half] * w_im + im[i + k + half] * w_re;
-                re[i + k] = u_re + v_re;
-                im[i + k] = u_im + v_im;
-                re[i + k + half] = u_re - v_re;
-                im[i + k + half] = u_im - v_im;
-                let next_re = w_re * wlen_re - w_im * wlen_im;
-                let next_im = w_re * wlen_im + w_im * wlen_re;
-                w_re = next_re;
-                w_im = next_im;
-            }
-            i += len;
-        }
-        len <<= 1;
-    }
+/// Real signal of `2 * (re.len() - 1)` samples from its Hermitian half spectrum, scaled by `1 / N`.
+fn irfft_f64(re: &[f64], im: &[f64]) -> Vec<f64> {
+    let n = 2 * (re.len() - 1);
+    let mut out = vec![0.0; n];
+    rfft_plan(n).try_backward_soa_normalized(re, im, &mut out).expect("buffers sized from the plan");
+    out
+}
 
-    if inverse {
-        let inv_n = 1.0 / (n as f64);
-        for k in 0..n {
-            re[k] *= inv_n;
-            im[k] *= inv_n;
-        }
-    }
+/// Half spectrum (`N / 2 + 1` bins) of a real signal, unscaled, `e^{-j 2 pi k n / N}`.
+fn rfft_f64(x: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let bins = x.len() / 2 + 1;
+    let (mut re, mut im) = (vec![0.0; bins], vec![0.0; bins]);
+    rfft_plan(x.len()).try_forward_soa(x, &mut re, &mut im).expect("buffers sized from the plan");
+    (re, im)
 }
 
 #[inline]
@@ -399,18 +365,11 @@ pub fn design_eq_linear_phase_fir(
     let mut bank = ParametricEqBank::new();
     bank.configure_bands(fs, bands);
 
-    let mut re = vec![0.0_f64; fft_len];
-    let mut im = vec![0.0_f64; fft_len];
     let half_fft = fft_len / 2;
-    for k in 0..=half_fft {
-        let f_hz = (k as f64) * fs / (fft_len as f64);
-        let mag = bank.combined_magnitude_at(fs, f_hz);
-        re[k] = mag;
-        if k > 0 && k < half_fft {
-            re[fft_len - k] = mag;
-        }
-    }
-    fft_radix2_f64(&mut re, &mut im, true);
+    let mags: Vec<f64> = (0..=half_fft)
+        .map(|k| bank.combined_magnitude_at(fs, (k as f64) * fs / (fft_len as f64)))
+        .collect();
+    let re = irfft_f64(&mags, &vec![0.0; half_fft + 1]);
 
     let half = (ir_len - 1) / 2;
     let mut ir = vec![0.0_f32; ir_len];
@@ -430,31 +389,19 @@ fn compute_f64_dht_spectrum(fs: f64, bands: &[EqBand], fft_len: usize) -> (Vec<f
 
     let half_fft = fft_len / 2;
     let floor = 1e-7_f64;
-    let mut re = vec![0.0_f64; fft_len];
-    let mut im = vec![0.0_f64; fft_len];
-    let mut mags = vec![0.0_f64; half_fft + 1];
+    let mags: Vec<f64> = (0..=half_fft)
+        .map(|k| bank.combined_magnitude_at(fs, (k as f64) * fs / (fft_len as f64)))
+        .collect();
+    let log_mags: Vec<f64> = mags.iter().map(|m| m.max(floor).ln()).collect();
 
-    for k in 0..=half_fft {
-        let f_hz = (k as f64) * fs / (fft_len as f64);
-        let m = bank.combined_magnitude_at(fs, f_hz);
-        mags[k] = m;
-        let lm = m.max(floor).ln();
-        re[k] = lm;
-        if k > 0 && k < half_fft {
-            re[fft_len - k] = lm;
-        }
-    }
-
-    fft_radix2_f64(&mut re, &mut im, true);
-    for v in &mut re[1..half_fft] {
+    // Real cepstrum, folded onto its causal half.
+    let mut cepstrum = irfft_f64(&log_mags, &vec![0.0; half_fft + 1]);
+    for v in &mut cepstrum[1..half_fft] {
         *v *= 2.0;
     }
-    for v in &mut re[half_fft + 1..fft_len] {
-        *v = 0.0;
-    }
-    im.fill(0.0);
+    cepstrum[half_fft + 1..].fill(0.0);
 
-    fft_radix2_f64(&mut re, &mut im, false);
+    let (_, im) = rfft_f64(&cepstrum);
     let mut phi_min = vec![0.0_f64; half_fft + 1];
     phi_min[1..half_fft].copy_from_slice(&im[1..half_fft]);
     (mags, phi_min)
@@ -471,19 +418,16 @@ pub fn design_eq_minimum_phase_fir(
     let half_fft = fft_len / 2;
     let (mags, phi_min) = compute_f64_dht_spectrum(fs, bands, fft_len);
 
-    let mut re = vec![0.0_f64; fft_len];
-    let mut im = vec![0.0_f64; fft_len];
+    let mut re = vec![0.0_f64; half_fft + 1];
+    let mut im = vec![0.0_f64; half_fft + 1];
     re[0] = mags[0];
     re[half_fft] = mags[half_fft];
     for k in 1..half_fft {
         let (s, c) = phi_min[k].sin_cos();
         re[k] = mags[k] * c;
         im[k] = mags[k] * s;
-        re[fft_len - k] = re[k];
-        im[fft_len - k] = -im[k];
     }
-
-    fft_radix2_f64(&mut re, &mut im, true);
+    let re = irfft_f64(&re, &im);
 
     let denom = (ir_len - 1).max(1) as f64;
     let mut ir = vec![0.0_f32; ir_len];
@@ -548,8 +492,8 @@ pub fn design_eq_arbitrary_phase_fir(
         *phi -= excess_dc * (1.0 - (k as f64) / (half_fft as f64));
     }
 
-    let mut re = vec![0.0_f64; fft_len];
-    let mut im = vec![0.0_f64; fft_len];
+    let mut re = vec![0.0_f64; half_fft + 1];
+    let mut im = vec![0.0_f64; half_fft + 1];
     re[0] = mags[0] * phi_blend[0].cos();
     re[half_fft] = mags[half_fft] * (if (tau.round() as usize).is_multiple_of(2) { 1.0 } else { -1.0 });
 
@@ -561,11 +505,8 @@ pub fn design_eq_arbitrary_phase_fir(
         let (s, c) = phi_causal.sin_cos();
         re[k] = mags[k] * c;
         im[k] = mags[k] * s;
-        re[fft_len - k] = re[k];
-        im[fft_len - k] = -im[k];
     }
-
-    fft_radix2_f64(&mut re, &mut im, true);
+    let re = irfft_f64(&re, &im);
 
     let mut ir = vec![0.0_f32; ir_len];
     for (i, out) in ir.iter_mut().enumerate() {

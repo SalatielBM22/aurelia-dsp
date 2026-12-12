@@ -1,84 +1,92 @@
 // SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! `rtfft` backend implementing `rtconv_simd::fft::FftEngine` (`#![forbid(unsafe_code)]`).
+//! `timeless-fft` backend implementing `rtconv_simd::fft::FftEngine` (`#![forbid(unsafe_code)]`).
 //!
-//! The staged transforms are deliberately not exposed: with them the partitioned convolver cost
-//! 6 to 32 % more on the two core types of the test phone, with no consistent gain in peak time.
+//! A `timeless_fft::Rfft` owns its tables and scratch and transforms through `&mut self`, while
+//! the engine contract lends `&self`: each plan sits in a [`RefCell`], borrowed for one transform.
+//! Plans are made up front, off the audio thread, for the sizes asked for; a transform of any other
+//! size fails with `UnsupportedFftSize` instead of allocating.
+
+use core::cell::RefCell;
 
 use rtconv_simd::ConvError;
 use rtconv_simd::fft::{FftEngine, FftSize};
-use rtfft::{Backend, FftError, RtFftPlan};
+use timeless_fft::{FftError, Rfft, detect_level};
 
-/// Allocation-free `rtconv_simd::fft::FftEngine` powered by `rtfft::RtFftPlan`.
-#[derive(Clone, Copy, Debug)]
-pub struct RtFftBackend {
-    backend: Backend,
+/// Allocation-free `rtconv_simd::fft::FftEngine` powered by `timeless_fft::Rfft<f32>`.
+pub struct TimeLessFftBackend {
+    simd: bool,
+    /// Indexed by `log2(N) - 6`: `N64` first, `N16384` last.
+    plans: [Option<RefCell<Rfft<f32>>>; 9],
 }
 
-impl Default for RtFftBackend {
+impl Default for TimeLessFftBackend {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl RtFftBackend {
-    /// Detects the CPU and, on AVX2 hosts, times both kernels once per process.
-    /// Call at setup, never while processing.
+fn slot(size: FftSize) -> usize {
+    size.log2() as usize - 6
+}
+
+impl TimeLessFftBackend {
+    /// Plans every size, `N64` to `N16384`. Allocates: call it at setup.
     pub fn new() -> Self {
-        Self::with_backend(Backend::auto_tuned())
+        Self::for_sizes(&FftSize::ALL)
     }
 
-    pub const fn with_backend(backend: Backend) -> Self {
-        Self { backend }
+    /// Plans only `sizes`. Allocates: call it at setup.
+    pub fn for_sizes(sizes: &[FftSize]) -> Self {
+        let mut plans: [Option<RefCell<Rfft<f32>>>; 9] = Default::default();
+        for &size in sizes {
+            let plan = &mut plans[slot(size)];
+            if plan.is_none() {
+                // Orders 6..=14 are inside `1..=MAX_FFT_ORDER`, so this cannot fail.
+                *plan = Rfft::try_new(size.log2() as usize).ok().map(RefCell::new);
+            }
+        }
+        Self { simd: !detect_level().is_fallback(), plans }
     }
 
-    #[inline]
-    const fn plan(&self, size: FftSize) -> RtFftPlan {
-        let size = match size {
-            FftSize::N64 => rtfft::FftSize::N64,
-            FftSize::N128 => rtfft::FftSize::N128,
-            FftSize::N256 => rtfft::FftSize::N256,
-            FftSize::N512 => rtfft::FftSize::N512,
-            FftSize::N1024 => rtfft::FftSize::N1024,
-            FftSize::N2048 => rtfft::FftSize::N2048,
-            FftSize::N4096 => rtfft::FftSize::N4096,
-            FftSize::N8192 => rtfft::FftSize::N8192,
-            FftSize::N16384 => rtfft::FftSize::N16384,
-        };
-        RtFftPlan::with_backend(size, self.backend)
+    /// Plans one size. Allocates: call it at setup.
+    pub fn single(size: FftSize) -> Self {
+        Self::for_sizes(&[size])
+    }
+
+    fn plan(&self, size: FftSize) -> Result<core::cell::RefMut<'_, Rfft<f32>>, ConvError> {
+        let plan = self.plans[slot(size)].as_ref();
+        let plan = plan.ok_or(ConvError::UnsupportedFftSize { fft_size: size.len() })?;
+        plan.try_borrow_mut().map_err(|_| ConvError::InvalidStateTransition)
     }
 }
 
-const fn convert(error: FftError) -> ConvError {
+fn convert(error: FftError) -> ConvError {
     match error {
-        FftError::UnsupportedSize { size } => ConvError::UnsupportedFftSize { fft_size: size },
-        FftError::BackendUnavailable => ConvError::BackendUnavailable,
-        FftError::BufferLenMismatch { expected, actual } => {
+        FftError::LengthMismatch { expected, actual, .. } => {
             ConvError::MismatchedBufferLength { expected, actual }
         }
-        FftError::ScratchTooSmall { required, provided } => {
-            ConvError::WorkspaceTooSmall { required, provided }
-        }
-        FftError::InvalidStep => ConvError::InvalidStateTransition,
+        _ => ConvError::InvalidStateTransition,
     }
 }
 
-impl FftEngine for RtFftBackend {
+impl FftEngine for TimeLessFftBackend {
     fn name(&self) -> &'static str {
-        "rtfft"
+        "timeless-fft"
     }
 
     fn is_simd_accelerated(&self) -> bool {
-        self.backend.is_simd()
+        self.simd
     }
 
-    fn supports_size(&self, _size: FftSize) -> bool {
-        true
+    fn supports_size(&self, size: FftSize) -> bool {
+        self.plans[slot(size)].is_some()
     }
 
-    fn scratch_len_f32(&self, size: FftSize) -> usize {
-        self.plan(size).scratch_len()
+    /// Each plan keeps its own (cache-coloured) scratch.
+    fn scratch_len_f32(&self, _size: FftSize) -> usize {
+        0
     }
 
     fn rfft_forward(
@@ -87,23 +95,34 @@ impl FftEngine for RtFftBackend {
         time_in: &[f32],
         spec_re: &mut [f32],
         spec_im: &mut [f32],
-        scratch: &mut [f32],
+        _scratch: &mut [f32],
     ) -> Result<(), ConvError> {
-        self.plan(size)
-            .forward(time_in, spec_re, spec_im, scratch)
-            .map_err(convert)
+        let (n, bins) = (size.len(), size.bins());
+        let (Some(time_in), Some(re), Some(im)) =
+            (time_in.get(..n), spec_re.get_mut(..bins), spec_im.get_mut(..bins))
+        else {
+            let actual = time_in.len().min(spec_re.len()).min(spec_im.len());
+            return Err(ConvError::MismatchedBufferLength { expected: n, actual });
+        };
+        self.plan(size)?.try_forward_soa(time_in, re, im).map_err(convert)
     }
 
+    /// `timeless-fft`'s inverse gives `N / 2` times the signal; the normalized call scales by the
+    /// exact power of two `2 / N`, which is the `1 / N` contract here.
     fn rfft_inverse(
         &self,
         size: FftSize,
         spec_re: &[f32],
         spec_im: &[f32],
         time_out: &mut [f32],
-        scratch: &mut [f32],
+        _scratch: &mut [f32],
     ) -> Result<(), ConvError> {
-        self.plan(size)
-            .inverse(spec_re, spec_im, time_out, scratch)
-            .map_err(convert)
+        let (n, bins) = (size.len(), size.bins());
+        let (Some(re), Some(im), Some(out)) = (spec_re.get(..bins), spec_im.get(..bins), time_out.get_mut(..n))
+        else {
+            let actual = spec_re.len().min(spec_im.len()).min(time_out.len());
+            return Err(ConvError::MismatchedBufferLength { expected: n, actual });
+        };
+        self.plan(size)?.try_backward_soa_normalized(re, im, out).map_err(convert)
     }
 }

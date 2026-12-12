@@ -13,10 +13,10 @@
 use std::time::Instant;
 
 use aurelia_core::{
-    AureliaCore, BypassLiveNode, CoreParams, DEFAULT_HEAD_LEN, EqBand, HybridNupcConvolver,
+    AureliaCore, BypassLiveNode, Compressor3, CoreParams, DEFAULT_HEAD_LEN, EqBand, HybridNupcConvolver,
     compressor_workspace_len, core_workspace_len, fdn_workspace_len, SplitDomain, Stage, StageSet,
 };
-use aurelia_host::RtFftBackend;
+use aurelia_host::TimeLessFftBackend;
 use rtconv_simd::fft::Backend as SimdBackend;
 
 const FS: f64 = 48_000.0;
@@ -32,7 +32,7 @@ fn run(params: CoreParams, domain: SplitDomain, ir_len: usize, block: usize) -> 
             if i == 0 { 0.8 } else { 0.01 * decay * (i as f32).sin() }
         })
         .collect();
-    let (fft_l, fft_r) = (RtFftBackend::new(), RtFftBackend::new());
+    let (fft_l, fft_r) = (TimeLessFftBackend::new(), TimeLessFftBackend::new());
     let req = HybridNupcConvolver::memory_requirements(ir.len(), DEFAULT_HEAD_LEN, block, &fft_l)
         .expect("convolver size");
     let (mut wa, mut wb) = (vec![0.0; req.total_f32], vec![0.0; req.total_f32]);
@@ -42,6 +42,8 @@ fn run(params: CoreParams, domain: SplitDomain, ir_len: usize, block: usize) -> 
     let mut cb = HybridNupcConvolver::prepare(&ir, DEFAULT_HEAD_LEN, block, &mut wb, simd, fft_r)
         .expect("right convolver");
 
+    // The engine's transform for the compressor's frequency domain.
+    let spectral = TimeLessFftBackend::for_sizes(Compressor3::spectral_fft_size(FS).as_slice());
     let mut ws = vec![0.0; core_workspace_len(FS)];
     let mut core = AureliaCore::prepare(FS, &mut ws).expect("core");
     let bands: Vec<EqBand> = (0..10)
@@ -72,11 +74,14 @@ fn run(params: CoreParams, domain: SplitDomain, ir_len: usize, block: usize) -> 
             *x = (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
         }
         let start = Instant::now();
-        core.process_f32_planar(
+        core.process_with_spares(
             &mut l,
             &mut r,
             Some((&mut ca, &mut cb, &mut tl, &mut tr)),
+            None,
             None::<&mut BypassLiveNode>,
+            None,
+            &spectral,
         );
         if b >= warmup {
             times.push(start.elapsed().as_secs_f64());
@@ -117,7 +122,7 @@ fn main() {
     }
 
     println!("\nMemory");
-    let fft = RtFftBackend::new();
+    let fft = TimeLessFftBackend::new();
     for ir_len in [4096, 65_536] {
         let req = HybridNupcConvolver::memory_requirements(ir_len, DEFAULT_HEAD_LEN, 2048, &fft)
             .expect("convolver size");

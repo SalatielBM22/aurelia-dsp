@@ -61,6 +61,7 @@ Add a test that measures what the module does, and a row to `aurelia-host/exampl
 - `set` gets a finite value already clamped to the `Param` range. For a `smooth` control it is called every 16 samples while a change is under way, so it must be cheap and must not clear filter state.
 - `get` returns what `set` was last given, and `Param::default` on a fresh module.
 - Use `Param::stepped` for choices and for values that should not be ramped. A choice that changes what the module does a lot must be crossfaded by the module itself, as the compressor does between its two domains.
-- `latency` is a whole number of samples fixed by the sample rate, whatever the controls: the core spends it even when the module is off. Add it to `movable_latency` in `lib.rs`, which sizes the delay lines.
+- `latency` is a whole number of samples fixed by the sample rate, whatever the controls: the core spends it even when the module is off, in a delay line `AureliaCore::prepare` sizes from it (add it to `core_workspace_len` in `lib.rs`).
+- A setting that changes the delay (as the compressor's domain does) is not taken up in `set`: report it through `pending` (its delay on top of `latency`) and take it up in `adopt`, which the kernel calls when it can crossfade from a copy of the module as it was. `AureliaCore::latency_samples` then adds it while the stage is on.
 - Memory the size of which depends on the sample rate is lent to the core by the caller, as the reverb's is.
 - No `unsafe`: the core forbids it. The only unsafe code of the project is in `aurelia-owned`.
