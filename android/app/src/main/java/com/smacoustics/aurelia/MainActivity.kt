@@ -47,7 +47,7 @@ import kotlin.math.roundToInt
  * Lightweight diagnostic UI for AureliaDSP Phase 5:
  * - Start/Stop AudioPlaybackCapture (MediaProjection) + 1-tap 440 Hz test tone
  * - Dynamic 9-stage strip built from `AureliaNative.describeStages()` (toggle + reorder)
- * - Dynamic parameter sliders for the selected stage + Compressor domain toggle + Post Gain
+ * - Dynamic parameter sliders for the selected stage + Compressor transform/granularity selectors + Post Gain
  * - WAV IR loader (`OpenDocument`) and `ChainState` preset export/import
  * - ~20 Hz `StateFlow` telemetry panel
  */
@@ -446,17 +446,24 @@ class MainActivity : AppCompatActivity() {
         val currentValues = chain?.values?.getOrNull(stage.index)
         for (p in stage.params) {
             val current = currentValues?.getOrNull(p.index) ?: p.defaultValue
-            val isDomainSwitch = stage.name == "Compressor" && p.name == "frequency domain"
-            if (isDomainSwitch) {
-                val sw = Switch(this).apply {
-                    text = "Compressor domain: Frequency (off = Time)"
-                    isChecked = current >= 0.5f
-                    setTextColor(Color.parseColor("#E6EAF2"))
-                    setOnCheckedChangeListener { _, checked ->
-                        service?.setParam(stage.index, p.index, if (checked) 1f else 0f)
-                    }
+            if (stage.name == "Compressor" && p.name == "transform") {
+                addDiscreteSelector(
+                    title = "Compressor transform",
+                    labels = listOf("Time LR4", "Tight WOLA", "Pseudo-MR", "Dual-Res"),
+                    selectedIndex = current.roundToInt().coerceIn(0, 3),
+                ) { chosen ->
+                    service?.setParam(stage.index, p.index, chosen.toFloat())
                 }
-                paramContainer.addView(sw)
+                continue
+            }
+            if (stage.name == "Compressor" && p.name == "granularity") {
+                addDiscreteSelector(
+                    title = "Spectral granularity (base @ 48 kHz)",
+                    labels = listOf("512", "1024", "2048", "4096"),
+                    selectedIndex = current.roundToInt().coerceIn(0, 3),
+                ) { chosen ->
+                    service?.setParam(stage.index, p.index, chosen.toFloat())
+                }
                 continue
             }
 
@@ -566,7 +573,62 @@ class MainActivity : AppCompatActivity() {
     private fun fmtDb(value: Float): String =
         if (value.isFinite()) String.format(Locale.US, "%6.1f", value) else "  -inf"
 
+    private fun addDiscreteSelector(
+        title: String,
+        labels: List<String>,
+        selectedIndex: Int,
+        onSelected: (Int) -> Unit,
+    ) {
+        paramContainer.addView(
+            TextView(this).apply {
+                text = title
+                textSize = 12.5f
+                setTextColor(Color.parseColor("#D5DCE8"))
+                setPadding(0, dp(6), 0, dp(4))
+            },
+        )
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val buttons = mutableListOf<Button>()
+        fun styleButtons(active: Int) {
+            buttons.forEachIndexed { idx, btn ->
+                btn.setBackgroundColor(
+                    Color.parseColor(if (idx == active) "#2E7CF6" else "#222938"),
+                )
+                btn.setTextColor(Color.parseColor(if (idx == active) "#FFFFFF" else "#B8C2D4"))
+            }
+        }
+        labels.forEachIndexed { idx, label ->
+            val btn = Button(this).apply {
+                text = label
+                textSize = 11f
+                isAllCaps = false
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+                setOnClickListener {
+                    styleButtons(idx)
+                    onSelected(idx)
+                }
+            }
+            buttons += btn
+            row.addView(
+                btn,
+                LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+                    if (idx > 0) marginStart = dp(4)
+                },
+            )
+        }
+        styleButtons(selectedIndex)
+        paramContainer.addView(
+            row,
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(6) },
+        )
+    }
+
     private fun formatParam(p: ParamDescriptor, value: Float): String {
+        if (p.name == "time constant" && value <= 0.05f) {
+            return String.format(Locale.US, "%s: %.2f ms (Instant Peak)", p.name, value)
+        }
         val unitSuffix = if (p.unit.isEmpty()) "" else " ${p.unit}"
         return String.format(Locale.US, "%s: %.2f%s", p.name, value, unitSuffix)
     }

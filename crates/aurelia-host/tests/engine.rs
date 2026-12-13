@@ -146,6 +146,7 @@ fn commands_have_exactly_the_effect_of_the_direct_calls() {
     let (mut l, mut r) = (tone(48_000, 440.0, 0.2), tone(48_000, 5_000.0, 0.1));
     let (mut el, mut er) = (l.clone(), r.clone());
     run(&mut engine, &mut el, &mut er, 192);
+    let spectral_fft = TimeLessFftBackend::for_sizes(aurelia_core::Compressor3::spectral_fft_sizes(FS));
     let (mut tl, mut tr) = (vec![0.0f32; 256], vec![0.0f32; 256]);
     for (a, b) in l.chunks_mut(192).zip(r.chunks_mut(192)) {
         core.process_f32_planar::<TimeLessFftBackend, aurelia_core::BypassLiveNode>(
@@ -153,6 +154,7 @@ fn commands_have_exactly_the_effect_of_the_direct_calls() {
             b,
             Some((&mut ca, &mut cb, &mut tl, &mut tr)),
             None,
+            &spectral_fft,
         );
     }
     assert!(el == l && er == r, "engine and core disagree");
@@ -274,11 +276,16 @@ fn the_controller_reads_the_latency_the_chain_has_now() {
     let (mut left, mut right) = ([0.0f32; 192], [0.0f32; 192]);
     for (command, late) in [
         (Command::Params(on), 280),
-        (param(Stage::Compressor, "frequency domain", 1.0), 1_560),
+        (param(Stage::Compressor, "transform", 1.0), 2_328),
+        (param(Stage::Compressor, "granularity", 0.0), 792),
+        (param(Stage::Compressor, "transform", 3.0), 792),
         (Command::Params(CoreParams::default()), 280),
     ] {
         send(&mut ctl, command);
-        engine.process(&mut left, &mut right);
+        // Let any latency-changing crossfade settle before asserting and queuing the next one.
+        for _ in 0..20 {
+            engine.process(&mut left, &mut right);
+        }
         assert_eq!(ctl.latency_samples(), late);
     }
 }

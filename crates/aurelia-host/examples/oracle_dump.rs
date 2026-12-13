@@ -12,8 +12,13 @@
 
 use std::fmt::Write as _;
 
-use aurelia_core::{CompressorBand, EqBand, EqMode, FilterFamily, LoudnessMeter, ParametricEqBank, TruePeakLimiter};
-use aurelia_host::{FirWindow, design_eq_linear_phase_fir, design_eq_minimum_phase_fir, resample_ir, resample_lead};
+use aurelia_core::{
+    Compressor3, CompressorBand, EqBand, EqMode, FilterFamily, Granularity, LoudnessMeter, ParametricEqBank,
+    TransformMode, TruePeakLimiter, compressor_workspace_len,
+};
+use aurelia_host::{
+    FirWindow, TimeLessFftBackend, design_eq_linear_phase_fir, design_eq_minimum_phase_fir, resample_ir, resample_lead,
+};
 
 const SEED: u32 = 0x2545_f491;
 const NOISE_AMP: f32 = 0.25;
@@ -307,6 +312,109 @@ fn resampler(out: &mut String) {
     let _ = write!(out, r#""resample":[{}]"#, cases.join(","));
 }
 
+/// Multiband compressor time-frequency audit:
+/// - LR4 (24 dB/oct) + AP2 phase-aligned complex band responses across 44.1..192 kHz,
+/// - Tight WOLA and Dual-Resolution unity reconstruction over quantized LCG noise,
+/// - Fast 0.5 ms attack recurrence with `time constant = 0.0 ms` on a 12 kHz stereo burst.
+fn compressor_tf(out: &mut String) {
+    let freqs = [
+        20.0, 40.0, 80.0, 150.0, 300.0, 600.0, 1_200.0, 2_000.0, 4_000.0, 8_000.0, 12_000.0, 16_000.0, 20_000.0,
+    ];
+    let mut lr4_cases = Vec::new();
+    for fs in RATES {
+        let mut ws = vec![0.0f32; compressor_workspace_len(fs)];
+        let mut comp = Compressor3::prepare(fs, &mut ws).expect("compressor");
+        comp.set_crossovers(150.0, 4_000.0);
+        let mut resp_items = Vec::new();
+        for f in freqs {
+            let [lo, mi, hi] = comp.time_lr4_band_responses_at(f);
+            resp_items.push(format!(
+                r#"[[{:?},{:?}],[{:?},{:?}],[{:?},{:?}]]"#,
+                lo.0, lo.1, mi.0, mi.1, hi.0, hi.1
+            ));
+        }
+        lr4_cases.push(format!(
+            r#"{{"fs":{fs:?},"low_hz":150.0,"high_hz":4000.0,"freqs":{},"responses":[{}]}}"#,
+            list(freqs),
+            resp_items.join(",")
+        ));
+    }
+
+    let fs = 48_000.0;
+    let fft = TimeLessFftBackend::for_sizes(Compressor3::spectral_fft_sizes(fs));
+    let unity = CompressorBand {
+        ratio: 1.0,
+        lift_ratio: 1.0,
+        makeup_db: 0.0,
+        ..CompressorBand::default()
+    };
+    let mut recon_cases = Vec::new();
+    for (name, mode, gran) in [
+        ("TightWola_512", TransformMode::SpectralTightWola, Granularity::G512),
+        ("TightWola_2048", TransformMode::SpectralTightWola, Granularity::G2048),
+        ("DualRes_512", TransformMode::SpectralDualRes, Granularity::G512),
+        ("DualRes_2048", TransformMode::SpectralDualRes, Granularity::G2048),
+    ] {
+        let lat = gran.base_len();
+        let eval_len = 2_048usize;
+        let total = lat + eval_len;
+        let mut lcg = Lcg(SEED);
+        let input: Vec<f32> = (0..total).map(|_| NOISE_AMP * lcg.next()).collect();
+        let (mut l, mut r) = (input.clone(), input.clone());
+        let mut ws = vec![0.0f32; compressor_workspace_len(fs)];
+        let mut comp = Compressor3::prepare(fs, &mut ws).expect("compressor");
+        for b in 0..3 {
+            comp.set_band(b, unity);
+        }
+        comp.set_transform(mode);
+        comp.set_granularity(gran);
+        for (cl, cr) in l.chunks_mut(192).zip(r.chunks_mut(192)) {
+            comp.process_in_place_with_fft(&fft, cl, cr);
+        }
+        recon_cases.push(format!(
+            r#"{{"name":"{name}","latency":{lat},"eval_len":{eval_len},"output":{}}}"#,
+            list32(&l[lat..lat + eval_len])
+        ));
+    }
+
+    // Fast 0.5 ms attack with time_constant_ms = 0.0 on a 12 kHz stereo burst (16 steps of 8 samples).
+    let mut ws = vec![0.0f32; compressor_workspace_len(fs)];
+    let mut comp = Compressor3::prepare(fs, &mut ws).expect("compressor");
+    comp.set_transform(TransformMode::TimeLr4);
+    comp.set_crossovers(150.0, 4_000.0);
+    comp.set_times(0.5, 150.0);
+    comp.set_time_constant_ms(0.0);
+    let band = CompressorBand {
+        threshold_db: -24.0,
+        ratio: 4.0,
+        lift_below_db: -45.0,
+        lift_ratio: 1.0,
+        makeup_db: 0.0,
+    };
+    for b in 0..3 {
+        comp.set_band(b, band);
+    }
+    let steps = 16usize;
+    let signal: Vec<f32> = (0..steps * 8)
+        .map(|n| (std::f64::consts::TAU * 12_000.0 * n as f64 / fs).sin() as f32)
+        .collect();
+    let mut gains = Vec::with_capacity(steps);
+    for chunk in signal.chunks(8) {
+        let mut l = chunk.to_vec();
+        let mut r = chunk.to_vec();
+        comp.process_in_place_with_fft(&fft, &mut l, &mut r);
+        gains.push(comp.gain_db(2));
+    }
+    let _ = write!(
+        out,
+        r#""compressor_tf":{{"lr4":[{}],"recon":[{}],"fast_attack":{{"fs":{fs:?},"low_hz":150.0,"high_hz":4000.0,"attack_ms":0.5,"release_ms":150.0,"threshold_db":-24.0,"ratio":4.0,"lift_below_db":-45.0,"lift_ratio":1.0,"signal":{},"gain_db":{}}}}}"#,
+        lr4_cases.join(","),
+        recon_cases.join(","),
+        list32(&signal),
+        list32(&gains),
+    );
+}
+
 fn main() {
     let mut out = String::from("{");
     let _ = write!(out, r#""seed":{SEED},"noise_amp":{:?},"#, f64::from(NOISE_AMP));
@@ -321,6 +429,8 @@ fn main() {
     true_peak(&mut out);
     out.push(',');
     resampler(&mut out);
+    out.push(',');
+    compressor_tf(&mut out);
     out.push('}');
     println!("{out}");
 }

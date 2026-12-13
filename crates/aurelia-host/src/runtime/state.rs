@@ -235,6 +235,7 @@ impl ChainState {
     }
 
     /// A stage control line, `Stage.name = value`; `Ok(false)` if the stage or control is unknown.
+    /// Legacy `Compressor.frequency domain` presets are mapped onto `Compressor.transform`.
     fn read_control(&mut self, key: &str, value: &str) -> Result<bool, AureliaError> {
         let Some((stage, name)) = key.split_once('.') else {
             return Ok(false);
@@ -242,6 +243,19 @@ impl ChainState {
         let Some(stage) = named(&Stage::ALL, stage) else {
             return Ok(false);
         };
+        if stage == Stage::Compressor
+            && name == "frequency domain"
+            && let Some(index) = stage.param_index("transform")
+        {
+            let parsed = value.parse::<f32>().unwrap_or(f32::NAN);
+            let mapped = if parsed.is_finite() {
+                if parsed >= 0.5 { 2.0 } else { 0.0 }
+            } else {
+                f32::NAN
+            };
+            self.set_value(stage, index, mapped)?;
+            return Ok(true);
+        }
         let Some(index) = stage.param_index(name) else {
             return Ok(false);
         };
