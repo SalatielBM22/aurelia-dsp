@@ -88,13 +88,14 @@ Measured at 48 kHz (`examples/block_sizing.rs`, README):
 
 | What | Size |
 | :--- | ---: |
-| `AureliaCore` state | 43 KiB |
+| `AureliaCore` state | 43 KiB before the kernel kept the copies a move takes (`N` stereo chunks of 64 samples, 4.5 KiB) in its state rather than on the stack |
 | Core workspace (`core_workspace_len`): reverb 60 KiB and compressor 90 KiB, each twice, and the delay lines | 302 KiB |
 | Convolver workspace per channel, 4096 taps / 65536 taps | 131 KiB / 1.28 MiB |
 | `StereoIr` | four convolvers (a second pair for moves), so twice the above per channel |
 | Command queue | 256 places |
 
-Memory that depends on the sample rate is lent by the caller, sized by `*_workspace_len(fs)`. 
+Memory that depends on the sample rate is lent by the caller, sized by `*_workspace_len(fs)`. The stack frames of the audio thread are bounded by the assembly audit (section 7): at most 1744 B on AArch64, in the kernel's move path; 1152 B for a steady block of the whole chain.
+
 ## 6. State and presets
 
 `ChainState` (`aurelia-host/src/runtime/state.rs`) mirrors what the control side sent: switches, order, post gain, every control of every stage, EQ bands, leveler, limiter, dither. `apply_to` sends it all to a new engine (controls first, switches last, so a stage switched on starts with its controls in place); applying a state is bit-identical to sending the same commands by hand (tested). Its text is one `key = value` per line, controls under `Stage.control name`, never positions, so a preset survives added modules and controls; unknown keys are skipped, an order naming a stage twice is `InvalidChainOrder`, a non-finite control `NonFiniteParam`. A dither profile of `auto` follows the engine's rate. No serialization crate is used.
@@ -103,10 +104,39 @@ Memory that depends on the sample rate is lent by the caller, sized by `*_worksp
 
 | Job | What it holds |
 | :--- | :--- |
-| `hygiene-and-provenance` | SPDX headers; `#![forbid(unsafe_code)]` in every crate root; `unsafe` confined; no third-party trademarks |
+| `hygiene-and-provenance` | `cargo fmt --check`; SPDX license and copyright on every `.rs` and `.py` (`scripts/check_headers.py`); `cargo doc` with warnings as errors; `#![forbid(unsafe_code)]` in every crate root; `unsafe` confined; no third-party trademarks anywhere in the tree |
 | `aurelia-owned-miri` | The only `unsafe` code under Miri |
 | `aurelia-core-nostd` | `aurelia-core` alone with exactly its three dependencies: `no_std` on the host, `aarch64-unknown-none` and `thumbv7em-none-eabihf`; clippy; its tests |
 | `workspace` | Clippy and the tests of every crate (x86-64), the CLI end to end |
+| `workspace-aarch64` | Release tests of every crate and the CLI on ARM64 |
+| `asm-audit` | The hot loops in the release disassembly, x86-64 AVX2+FMA (`target-cpu=x86-64-v3`) and AArch64 NEON |
+| `oracle-mpmath` | The real code against a 169-bit reference, on x86-64 and ARM64 |
+
+### 7.1 Assembly audit (`asm-audit`)
+
+`crates/aurelia-host/examples/asm_hotloops.rs` has one outlined `aurelia_hotloop_*` function per stage the audio thread runs (EQ, limiter, reverb, compressor in either domain, saturator, virtual bass, crossfeed, widener, dither, and the whole chain in a steady block). `scripts/check_asm.py` reads `llvm-objdump -d --demangle` of its release build, follows direct calls from those roots into `aurelia_core`, and fails on any allocator call, any panic edge inside a loop (a branch from inside a backward-branch range to a panic call or its cold block) and any stack frame over 2048 B. Calls through a vtable cannot be followed; every module reached that way has a root of its own. `HybridNupcConvolver` is not followed: its loops are those of `rtconv-simd`, inlined into it, which this repository does not change; the auditor lists it as not followed.
+
+The first run found 142 panic edges in the loops of 11 functions and a 7600 B frame. Indices the compiler could not see in range (node numbers from orders read at run time, ring positions, slices at offsets) are now taken `% N`, saturated with `min`, or asked with `get`, `get_mut` and `split_at_*_checked`; the copies a reorder takes live in the kernel's state, and its move path is out of line. None of it changes a sample for a valid state: the suites and the oracle give the same numbers. Measured on an ARM64 Android phone, release build as in CI: 37 functions reached, 0 allocator calls, 0 panic edges in loops, largest frame 1744 B.
+
+### 7.2 Metrological oracle (`oracle-mpmath`)
+
+`crates/aurelia-host/examples/oracle_dump.rs` runs the real code on fixed inputs and prints what it computes; `scripts/verify_oracle_mpmath.py` checks every number against `mpmath` at 186 bits (`mp.dps = 55`) over the same quantized inputs (the LCG noise is regenerated bit for bit; other inputs are printed with the outputs). Measured on AArch64:
+
+| Check | Largest deviation | Tolerance, and what sets it |
+| :--- | ---: | :--- |
+| BS.1770-5 K-weighting: momentary loudness of stereo noise at 44.1/48/96/192 kHz and of 100 Hz to 12 kHz tones at 48 kHz, against the analog-prototype design | 6.0e-7 LU | 1e-4 LU: the meter returns `f32` |
+| The same at 48 kHz against the coefficients tabulated in BS.1770-5 | 2.0e-7 LU | 1e-4 LU |
+| The 48 kHz design against the table | 9.7e-17 | 1e-8: the table prints 14 decimals |
+| 997 Hz 0 dBFS calibration | 0.00066 LU from −3.01 LKFS | 0.1 LU (BS.1770-5, EBU Tech 3341) |
+| Matched bells and shelves: impulse response through the bank | 3.7e-8 of its peak | 1e-6: `f32` output |
+| Matched: magnitude the bank reports | 3.2e-12 dB | 1e-6 dB |
+| Matched: the design against the analog prototype, to 20 kHz | 0.51 dB (bell, −9 dB at 10 kHz) | 0.9 dB bells, 0.75 dB shelves (the limits stated in the README) |
+| Compressor static curve and soft knee, 72 levels | 6.4e-7 dB | 2e-5 dB: `f32` arithmetic |
+| Linear-phase FIR taps against the same design in `mpmath` | 1.5e-8 of the largest tap | 1e-6: `f32` taps |
+| Linear-phase FIR, 511 taps, magnitude against the Audio EQ Cookbook curve, 300 Hz to 20 kHz | 0.161 dB | 0.25 dB: the Kaiser window (80 dB) smooths the curve over about 0.5 kHz |
+| Minimum-phase FIR, 512 taps, the same | 4.5e-7 dB | 0.05 dB |
+| Minimum-phase FIR: largest Schur–Cohn reflection coefficient | 0.173 | below 1: every zero inside the unit circle |
+| 4× true-peak detector on six signals | 1.1e-6 dB | 1e-4 dB: `f32` accumulation |
 
 ## 8. Known limitations
 

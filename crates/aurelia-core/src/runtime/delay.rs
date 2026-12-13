@@ -31,17 +31,22 @@ impl<'a> Delay<'a> {
 
     /// Becomes a copy of `other`, which must be as long.
     pub(crate) fn copy_from(&mut self, other: &Delay<'_>) {
-        self.left.copy_from_slice(other.left);
-        self.right.copy_from_slice(other.right);
+        // Element by element: equal lengths, and no length check to panic on the audio thread.
+        for (to, from) in [(&mut *self.left, &*other.left), (&mut *self.right, &*other.right)] {
+            to.iter_mut().zip(from).for_each(|(to, &from)| *to = from);
+        }
         self.pos = other.pos;
     }
 
     /// Records `x` and returns the sample of [`Self::len`] samples ago.
     #[inline]
     fn push(&mut self, l: f32, r: f32) -> (f32, f32) {
-        let out = (self.left[self.pos], self.right[self.pos]);
-        self.left[self.pos] = l;
-        self.right[self.pos] = r;
+        // `pos` is always inside both halves; asked with `get_mut`, no panic is left in the loop.
+        let (Some(a), Some(b)) = (self.left.get_mut(self.pos), self.right.get_mut(self.pos)) else {
+            return (l, r);
+        };
+        let out = (*a, *b);
+        (*a, *b) = (l, r);
         self.pos += 1;
         if self.pos == self.left.len() {
             self.pos = 0;

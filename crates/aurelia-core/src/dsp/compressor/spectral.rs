@@ -209,11 +209,20 @@ impl<'a> Spectral<'a> {
     /// complete and [`Self::frame`] has to run before the next call.
     #[inline]
     pub(super) fn exchange(&mut self, left: &mut f32, right: &mut f32) -> bool {
-        self.history[self.oldest] = *left;
-        self.history[self.n + self.oldest] = *right;
-        self.oldest = (self.oldest + 1) % self.n;
-        *left = self.output[self.pos];
-        *right = self.output[self.hop + self.pos];
+        // Every position here stays inside the buffers `prepare` laid out: asked with `get`, no
+        // panic is left in the loop over samples.
+        if let Some(slot) = self.history.get_mut(self.oldest) {
+            *slot = *left;
+        }
+        if let Some(slot) = self.history.get_mut(self.n + self.oldest) {
+            *slot = *right;
+        }
+        self.oldest += 1;
+        if self.oldest >= self.n {
+            self.oldest = 0;
+        }
+        *left = self.output.get(self.pos).copied().unwrap_or(0.0);
+        *right = self.output.get(self.hop + self.pos).copied().unwrap_or(0.0);
         self.pos += 1;
         let complete = self.pos == self.hop;
         if complete {
@@ -230,8 +239,8 @@ impl<'a> Spectral<'a> {
         debug_assert!(fft.scratch_len_f32(self.size) <= self.scratch.len());
         self.power.fill(0.0);
         for channel in 0..2 {
-            let history = &self.history[channel * n..(channel + 1) * n];
-            let (newer, older) = history.split_at(self.oldest);
+            let history = self.history.get(channel * n..(channel + 1) * n).unwrap_or(&[]);
+            let (newer, older) = history.split_at_checked(self.oldest).unwrap_or((history, &[]));
             for ((t, &x), &w) in self
                 .time
                 .iter_mut()
@@ -240,7 +249,10 @@ impl<'a> Spectral<'a> {
             {
                 *t = x * w;
             }
-            let (re, im) = self.spectrum[2 * channel * bins..2 * (channel + 1) * bins].split_at_mut(bins);
+            let spectrum = self.spectrum.get_mut(2 * channel * bins..2 * (channel + 1) * bins);
+            let Some((re, im)) = spectrum.and_then(|s| s.split_at_mut_checked(bins)) else {
+                continue;
+            };
             // The sizes are the ones the workspace was made for.
             if fft.rfft_forward(self.size, self.time, re, im, self.scratch).is_err() {
                 re.fill(0.0);
@@ -250,9 +262,10 @@ impl<'a> Spectral<'a> {
             for (smoothed, spectrum) in [(s_re, &*re), (s_im, &*im)] {
                 // Alternating signs move the time origin to the middle of the frame.
                 let sign = |k: usize| if k & 1 == 0 { 1.0 } else { -1.0 };
-                let mut y = spectrum[0];
-                for (k, (out, &a)) in smoothed.iter_mut().zip(self.smoothing.iter()).enumerate() {
-                    y = sign(k) * spectrum[k] * (1.0 - a) + a * y;
+                let mut y = spectrum.first().copied().unwrap_or(0.0);
+                let pairs = smoothed.iter_mut().zip(self.smoothing.iter()).zip(spectrum.iter());
+                for (k, ((out, &a), &s)) in pairs.enumerate() {
+                    y = sign(k) * s * (1.0 - a) + a * y;
                     *out = y;
                 }
                 for (out, &a) in smoothed.iter_mut().zip(self.smoothing.iter()).rev() {
@@ -265,31 +278,40 @@ impl<'a> Spectral<'a> {
             }
         }
         let mut band = [0.0f32; 3];
-        for k in 0..bins {
-            let power = self.power[k] * self.scale[k];
-            let (low, high) = (self.low[k], self.high[k]);
+        let per_bin = self
+            .power
+            .iter()
+            .zip(self.scale.iter())
+            .zip(self.low.iter().zip(self.high.iter()));
+        for ((&power, &scale), (&low, &high)) in per_bin.take(bins) {
+            let power = power * scale;
             band[0] += low * power;
             band[1] += (1.0 - low - high) * power;
             band[2] += high * power;
         }
         let [low_gain, mid_gain, high_gain] = gains(band);
         for channel in 0..2 {
-            let (re, im) = self.spectrum[2 * channel * bins..2 * (channel + 1) * bins].split_at_mut(bins);
-            for k in 0..bins {
-                let gain = mid_gain + self.low[k] * (low_gain - mid_gain) + self.high[k] * (high_gain - mid_gain);
-                re[k] *= gain;
-                im[k] *= gain;
+            let spectrum = self.spectrum.get_mut(2 * channel * bins..2 * (channel + 1) * bins);
+            let Some((re, im)) = spectrum.and_then(|s| s.split_at_mut_checked(bins)) else {
+                continue;
+            };
+            let edges = self.low.iter().zip(self.high.iter());
+            for ((re, im), (&low, &high)) in re.iter_mut().zip(im.iter_mut()).zip(edges) {
+                let gain = mid_gain + low * (low_gain - mid_gain) + high * (high_gain - mid_gain);
+                *re *= gain;
+                *im *= gain;
             }
             if fft.rfft_inverse(self.size, re, im, self.time, self.scratch).is_err() {
                 self.time.fill(0.0);
             }
-            let middle = &self.time[n / 2 - self.hop..n / 2 + self.hop];
-            let (rise, fall) = middle.split_at(self.hop);
+            let middle = self.time.get(n / 2 - self.hop..n / 2 + self.hop).unwrap_or(&[]);
+            let (rise, fall) = middle.split_at_checked(self.hop).unwrap_or((&[], &[]));
             let at = channel * self.hop..(channel + 1) * self.hop;
-            let (up, down) = self.synthesis.split_at(self.hop);
-            for (((out, tail), (&a, &b)), (&u, &d)) in self.output[at.clone()]
+            let (up, down) = self.synthesis.split_at_checked(self.hop).unwrap_or((&[], &[]));
+            let output = self.output.get_mut(at.clone()).unwrap_or(&mut []);
+            for (((out, tail), (&a, &b)), (&u, &d)) in output
                 .iter_mut()
-                .zip(self.overlap[at].iter_mut())
+                .zip(self.overlap.get_mut(at).unwrap_or(&mut []).iter_mut())
                 .zip(rise.iter().zip(fall))
                 .zip(up.iter().zip(down))
             {

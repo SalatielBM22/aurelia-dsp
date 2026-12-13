@@ -77,7 +77,12 @@ impl Smoother {
 
     fn remove(&mut self, at: usize) {
         self.len -= 1;
-        self.ramps[at] = self.ramps[self.len];
+        // Both are below the number of ramps; `get` leaves no panic in the loop of `tick`.
+        if let Some(&last) = self.ramps.get(self.len)
+            && let Some(slot) = self.ramps.get_mut(at)
+        {
+            *slot = last;
+        }
     }
 }
 
@@ -185,14 +190,17 @@ impl AureliaCore<'_> {
         let ticks = self.smoother.ticks;
         let mut at = 0;
         while at < self.smoother.len {
-            self.smoother.ramps[at].tick += 1;
+            let Some(ramp) = self.smoother.ramps.get_mut(at) else {
+                break;
+            };
+            ramp.tick += 1;
             let Ramp {
                 stage,
                 index,
                 from,
                 to,
                 tick,
-            } = self.smoother.ramps[at];
+            } = *ramp;
             let arrived = tick >= ticks;
             let value = if arrived {
                 to

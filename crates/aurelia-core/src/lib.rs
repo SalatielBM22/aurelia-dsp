@@ -338,7 +338,9 @@ impl<'a> AureliaCore<'a> {
         let mut done = 0;
         while done < n {
             let len = self.advance_ramps(n - done);
-            let (l, r) = (&mut l[done..done + len], &mut r[done..done + len]);
+            let (Some(l), Some(r)) = (l.get_mut(done..done + len), r.get_mut(done..done + len)) else {
+                return;
+            };
             let fresh = self.kernel.is_fresh();
             self.leveler.process_in_place(l, r, self.params.leveler_enabled);
             let order = self.params.order.stages().map(|stage| stage as u8);

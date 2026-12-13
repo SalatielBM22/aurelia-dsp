@@ -162,17 +162,19 @@ impl PeakHold {
     #[inline]
     fn slot(&self, i: usize) -> usize {
         let at = self.head + i;
-        if at > MAX_LOOKAHEAD {
+        // Never past the ring; `min` lets the compiler see it.
+        (if at > MAX_LOOKAHEAD {
             at - (MAX_LOOKAHEAD + 1)
         } else {
             at
-        }
+        })
+        .min(MAX_LOOKAHEAD)
     }
 
     #[inline]
     fn push_and_max(&mut self, v: f32) -> f32 {
         // One value enters per call, so at most one leaves the window.
-        if self.count > 0 && self.now.wrapping_sub(self.born[self.head]) >= self.len as u32 {
+        if self.count > 0 && self.now.wrapping_sub(self.born[self.slot(0)]) >= self.len as u32 {
             self.head = self.slot(1);
             self.count -= 1;
         }
@@ -184,7 +186,7 @@ impl PeakHold {
         self.born[at] = self.now;
         self.count += 1;
         self.now = self.now.wrapping_add(1);
-        self.value[self.head]
+        self.value[self.slot(0)]
     }
 }
 
@@ -340,11 +342,13 @@ impl TruePeakLimiter {
 
             let tp = self.tp_l.process(xl).max(self.tp_r.process(xr));
 
-            let dl = self.delay_l[self.delay_pos];
-            let dr = self.delay_r[self.delay_pos];
-            self.delay_l[self.delay_pos] = xl;
-            self.delay_r[self.delay_pos] = xr;
-            self.delay_pos += 1;
+            // Positions stay inside their rings; `min` lets the compiler see it.
+            let at = self.delay_pos.min(MAX_LOOKAHEAD - 1);
+            let dl = self.delay_l[at];
+            let dr = self.delay_r[at];
+            self.delay_l[at] = xl;
+            self.delay_r[at] = xr;
+            self.delay_pos = at + 1;
             if self.delay_pos >= delay {
                 self.delay_pos = 0;
             }
@@ -367,15 +371,18 @@ impl TruePeakLimiter {
                 let present = (self.ramp_sum / self.ramp_len as f64) as f32;
                 if present <= self.env_gain {
                     self.ramp_len = wanted_ramp;
-                    self.ramp[..wanted_ramp].fill(present);
+                    if let Some(ramp) = self.ramp.get_mut(..wanted_ramp) {
+                        ramp.fill(present);
+                    }
                     self.ramp_sum = f64::from(present) * wanted_ramp as f64;
                     self.ramp_pos = 0;
                 }
             }
             // Exact in f64: every term is an f32 gain, so the running sum does not drift.
-            self.ramp_sum += f64::from(self.env_gain) - f64::from(self.ramp[self.ramp_pos]);
-            self.ramp[self.ramp_pos] = self.env_gain;
-            self.ramp_pos += 1;
+            let at = self.ramp_pos.min(MAX_LOOKAHEAD - 1);
+            self.ramp_sum += f64::from(self.env_gain) - f64::from(self.ramp[at]);
+            self.ramp[at] = self.env_gain;
+            self.ramp_pos = at + 1;
             if self.ramp_pos >= self.ramp_len {
                 self.ramp_pos = 0;
             }

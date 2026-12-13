@@ -22,21 +22,21 @@ env:
 
 jobs:
   hygiene-and-provenance:
-    name: SPDX headers, #![forbid(unsafe_code)], and trademark hygiene
+    name: Format, SPDX headers, docs, #![forbid(unsafe_code)] and trademark hygiene
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - name: Verify SPDX headers on all Rust source files
+      - name: Install Rust toolchain
         run: |
-          missing=0
-          while IFS= read -r f; do
-            if ! head -n 5 "$f" | grep -q "SPDX-License-Identifier:"; then
-              echo "MISSING SPDX header: $f"
-              missing=1
-            fi
-          done < <(find crates -name '*.rs' | sort)
-          exit $missing
+          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup default stable
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: SPDX license and copyright headers on every Rust and Python file
+        run: |
+          python3 scripts/check_headers.py --self-test
+          python3 scripts/check_headers.py
       - name: Verify #![forbid(unsafe_code)] in all crate roots
         run: |
           for root in crates/aurelia-core/src/lib.rs crates/aurelia-host/src/lib.rs crates/aurelia-cli/src/main.rs; do
@@ -52,10 +52,12 @@ jobs:
           fi
       - name: Verify zero third-party trademark names
         run: |
-          if grep -rn -i "fabfilter\|pro-q\|proq" crates/ README.md THIRD_PARTY.md Cargo.toml; then
+          if git grep -n -i -e fabfilter -e pro-q -e proq -- . ':!.github/workflows/ci.yml'; then
             echo "Found forbidden third-party trademark reference"
             exit 1
           fi
+      - name: Documentation builds without warnings
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
   aurelia-owned-miri:
     name: aurelia-owned (the only unsafe code) under Miri
@@ -130,3 +132,94 @@ jobs:
           cargo test --workspace -- --nocapture
       - name: CLI verification chain
         run: cargo run --release -p aurelia-cli
+
+  workspace-aarch64:
+    name: Full workspace on ARM64 (release tests, CLI end to end)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install Rust toolchain
+        run: |
+          # The ARM64 images may come without rustup.
+          command -v rustup || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Release tests for every crate
+        run: cargo test --workspace --release -- --nocapture
+      - name: CLI verification chain
+        run: cargo run --release -p aurelia-cli
+
+  asm-audit:
+    name: Hot-loop assembly audit (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: x86_64-avx2-fma
+            os: ubuntu-24.04
+            arch: x86_64
+            rustflags: "-C target-cpu=x86-64-v3"
+          - label: aarch64-neon
+            os: ubuntu-24.04-arm
+            arch: aarch64
+            rustflags: ""
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install Rust toolchain with llvm-tools
+        run: |
+          # The ARM64 images may come without rustup.
+          command -v rustup || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install stable --profile minimal --component llvm-tools
+          rustup default stable
+      - name: Self-test of the auditor
+        run: python3 scripts/check_asm.py --self-test
+      - name: Build the hot loops and audit their assembly
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: |
+          set -euo pipefail
+          cargo build --release -p aurelia-host --no-default-features --example asm_hotloops
+          ./target/release/examples/asm_hotloops
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          "$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objdump" -d --demangle \
+            target/release/examples/asm_hotloops > target/hotloops.asm
+          python3 scripts/check_asm.py --arch "${{ matrix.arch }}" --max-stack 2048 --check-hot-panics \
+            target/hotloops.asm
+
+  oracle-mpmath:
+    name: 169-bit mpmath oracle (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: x86_64
+            os: ubuntu-24.04
+          - label: aarch64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install Rust toolchain
+        run: |
+          # The ARM64 images may come without rustup.
+          command -v rustup || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Install mpmath (gmpy2 speeds it up when it installs)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/oracle"
+          "$RUNNER_TEMP/oracle/bin/pip" install --quiet mpmath
+          "$RUNNER_TEMP/oracle/bin/pip" install --quiet gmpy2 || echo "gmpy2 not installed: pure-Python mpmath"
+      - name: Run the real code and check it against mpmath
+        run: '"$RUNNER_TEMP/oracle/bin/python" scripts/verify_oracle_mpmath.py'

@@ -52,7 +52,7 @@ impl DspModule for Balance {
 
 `cargo test -p aurelia-core --features std`. `tests/modules.rs` takes every registered module and checks the contract below. `tests/chain.rs` writes the stage list out on purpose and will ask for the new one.
 
-Add a test that measures what the module does and a row to `aurelia-host/examples/block_sizing.rs` to know what it costs. A `ChainState` saves and restores the new controls by name without any change.
+Add a test that measures what the module does, a row to `aurelia-host/examples/block_sizing.rs` to know what it costs, and an `aurelia_hotloop_balance` function to `aurelia-host/examples/asm_hotloops.rs` so that CI audits its loops (`scripts/check_asm.py`: no allocation, no panic in a loop, a bounded stack frame). A `ChainState` saves and restores the new controls by name without any change.
 
 ## The contract
 

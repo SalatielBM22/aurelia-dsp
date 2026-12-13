@@ -141,6 +141,8 @@ Measured with `block_sizing` on one ARM64 Android phone (2.5 GHz performance cor
 
 ```bash
 cargo test --workspace -- --nocapture                      # prints every measured value
+python3 scripts/verify_oracle_mpmath.py                    # the real code against 169-bit mpmath (pip install mpmath)
+python3 scripts/check_asm.py --self-test                   # the hot-loop auditor; CI runs it on the release disassembly
 ```
 
 | Gate | Reference |
@@ -157,7 +159,9 @@ cargo test --workspace -- --nocapture                      # prints every measur
 | `f64` oracles: biquad, SVF, Q31, partitioned convolution, FFT 64-16384 | |
 | Spectral factorization | Wilson, *SIAM J. Numer. Anal.* 1969; Orchard & Willson, doi:10.1109/TCSI.2003.808851; Olivier & Barnard, doi:10.1049/sil2.12166 |
 | No heap calls on the audio thread, Faust Interp and Cranelift, including every `Engine` command | |
-| `Engine` driven by commands is bit-identical to the same calls on `AureliaCore` | |
+| `Engine` driven by commands is bit-identical to the same calls on `AureliaCore`; `ChainState::apply_to` is bit-identical to the same commands | |
+| K-weighting at 44.1–192 kHz (and the BS.1770-5 table at 48 kHz), Matched bells and shelves, compressor curve and knee, linear and minimum-phase FIR (Schur–Cohn), 4× true-peak detector | `mpmath` at 186 bits over the same quantized inputs (`scripts/verify_oracle_mpmath.py`; tolerances in [`docs/ARCHITECTURE_AND_LIMITATIONS.md`](./docs/ARCHITECTURE_AND_LIMITATIONS.md#72-metrological-oracle-oracle-mpmath)) |
+| Hot loops of every stage and of the chain: no allocator call, no panic edge in a loop, stack frame at most 2048 B, AVX2+FMA and NEON | `scripts/check_asm.py` on the release disassembly of `examples/asm_hotloops.rs` |
 
 Measured limits:
 

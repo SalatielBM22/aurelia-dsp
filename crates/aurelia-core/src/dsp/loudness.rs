@@ -116,8 +116,10 @@ impl LoudnessMeter {
         if self.step_count < self.step_len {
             return false;
         }
-        self.steps[self.pos] = self.step_energy / f64::from(self.step_len);
-        self.pos = (self.pos + 1) % SHORT_TERM;
+        // Always below SHORT_TERM; `min` lets the compiler see it.
+        let pos = self.pos.min(SHORT_TERM - 1);
+        self.steps[pos] = self.step_energy / f64::from(self.step_len);
+        self.pos = (pos + 1) % SHORT_TERM;
         self.filled = (self.filled + 1).min(SHORT_TERM);
         (self.step_count, self.step_energy) = (0, 0.0);
         if self.filled >= MOMENTARY {

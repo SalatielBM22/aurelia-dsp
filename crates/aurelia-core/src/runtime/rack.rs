@@ -11,8 +11,14 @@ use crate::runtime::fade::CHUNK;
 use crate::runtime::kernel::Rack;
 use crate::{
     AnalogSaturator, Bs2bCrossfeed, Compressor3, ConvolverNode, DspModule, FdnReverb, HostSlots, LiveDspNode,
-    ParametricEqBank, Stage, StereoWidener, VirtualBass, scrub,
+    ParametricEqBank, STAGE_COUNT, Stage, StereoWidener, VirtualBass, scrub,
 };
+
+/// The stage of a kernel node. `% STAGE_COUNT` changes nothing for a real node and leaves the
+/// compiler no bounds check, hence no panic, to put in the kernel's loops.
+fn stage_of(node: usize) -> Stage {
+    Stage::ALL[node % STAGE_COUNT]
+}
 
 /// The second instances of the core's own modules, in use only while the order changes.
 pub(crate) struct Spares<'a> {
@@ -82,12 +88,15 @@ fn run_pair(
     }
     for (cl, cr) in left.chunks_mut(step).zip(right.chunks_mut(step)) {
         let m = cl.len();
+        let (Some(tl), Some(tr)) = (tmp_l.get_mut(..m), tmp_r.get_mut(..m)) else {
+            return;
+        };
         // On error the dry signal is kept rather than stale scratch contents.
-        if conv_l.process_block(cl, &mut tmp_l[..m]).is_ok() {
-            cl.copy_from_slice(&tmp_l[..m]);
+        if conv_l.process_block(cl, tl).is_ok() {
+            cl.iter_mut().zip(tl.iter()).for_each(|(out, &y)| *out = y);
         }
-        if conv_r.process_block(cr, &mut tmp_r[..m]).is_ok() {
-            cr.copy_from_slice(&tmp_r[..m]);
+        if conv_r.process_block(cr, tr).is_ok() {
+            cr.iter_mut().zip(tr.iter()).for_each(|(out, &y)| *out = y);
         }
     }
 }
@@ -170,7 +179,7 @@ impl<F: FftEngine, L: LiveDspNode + ?Sized> Block<'_, '_, '_, '_, '_, F, L> {
 
 impl<F: FftEngine, L: LiveDspNode + ?Sized> Rack for Block<'_, '_, '_, '_, '_, F, L> {
     fn process(&mut self, node: usize, old: bool, left: &mut [f32], right: &mut [f32]) {
-        match Stage::ALL[node] {
+        match stage_of(node) {
             Stage::Convolver => self.convolve(old, left, right),
             Stage::Live => self.live_process(old, left, right),
             stage => self.run_module(stage, old, left, right),
@@ -178,7 +187,7 @@ impl<F: FftEngine, L: LiveDspNode + ?Sized> Rack for Block<'_, '_, '_, '_, '_, F
     }
 
     fn process_outgoing(&mut self, node: usize, left: &mut [f32], right: &mut [f32]) {
-        match Stage::ALL[node] {
+        match stage_of(node) {
             Stage::Convolver => {
                 if let Some((l, r)) = self.slots.spare_convolver.as_mut() {
                     // The response being removed may have no other pair, nor its scratch, beside it.
@@ -198,18 +207,18 @@ impl<F: FftEngine, L: LiveDspNode + ?Sized> Rack for Block<'_, '_, '_, '_, '_, F
     }
 
     fn pending(&mut self, node: usize) -> Option<usize> {
-        let module = self.nodes.module(Stage::ALL[node], false)?;
+        let module = self.nodes.module(stage_of(node), false)?;
         module.pending().map(|delay| delay as usize)
     }
 
     fn adopt(&mut self, node: usize) {
-        if let Some(module) = self.nodes.module(Stage::ALL[node], false) {
+        if let Some(module) = self.nodes.module(stage_of(node), false) {
             module.adopt();
         }
     }
 
     fn reset(&mut self, node: usize) {
-        match Stage::ALL[node] {
+        match stage_of(node) {
             Stage::Convolver => {
                 let second = self.second(Stage::Convolver, false);
                 match self.slots.spare_convolver.as_mut().filter(|_| second) {
@@ -235,7 +244,7 @@ impl<F: FftEngine, L: LiveDspNode + ?Sized> Rack for Block<'_, '_, '_, '_, '_, F
     }
 
     fn can_fork(&mut self, node: usize) -> bool {
-        match Stage::ALL[node] {
+        match stage_of(node) {
             Stage::Convolver => self.slots.spare_convolver.is_some() || self.slots.convolver.is_none(),
             Stage::Live => {
                 self.slots.spare_live.is_some()
@@ -246,7 +255,7 @@ impl<F: FftEngine, L: LiveDspNode + ?Sized> Rack for Block<'_, '_, '_, '_, '_, F
     }
 
     fn fork(&mut self, node: usize) {
-        let stage = Stage::ALL[node];
+        let stage = stage_of(node);
         let nodes = &mut self.nodes;
         match stage {
             Stage::Saturator => nodes.spares.analog = *nodes.analog,

@@ -155,7 +155,8 @@ impl StereoDither {
             {
                 let mut idx = self.pos;
                 for &c in taps {
-                    idx = if idx == 0 { MAX_SHAPER_TAPS - 1 } else { idx - 1 };
+                    // Always below MAX_SHAPER_TAPS; `min` lets the compiler see it.
+                    idx = (if idx == 0 { MAX_SHAPER_TAPS - 1 } else { idx - 1 }).min(MAX_SHAPER_TAPS - 1);
                     out_l += sign * c * hist_l[idx];
                     out_r += sign * c * hist_r[idx];
                 }
@@ -166,11 +167,12 @@ impl StereoDither {
             let ql = libm::round(sl + self.rng_l.next_tpdf());
             let qr = libm::round(sr + self.rng_r.next_tpdf());
 
-            self.err_l[self.pos] = ql - sl;
-            self.err_r[self.pos] = qr - sr;
-            self.fb_l[self.pos] = out_l;
-            self.fb_r[self.pos] = out_r;
-            self.pos = (self.pos + 1) % MAX_SHAPER_TAPS;
+            let pos = self.pos.min(MAX_SHAPER_TAPS - 1);
+            self.err_l[pos] = ql - sl;
+            self.err_r[pos] = qr - sr;
+            self.fb_l[pos] = out_l;
+            self.fb_r[pos] = out_r;
+            self.pos = (pos + 1) % MAX_SHAPER_TAPS;
 
             // Two's-complement range: the positive rail is one code short of full scale.
             left[i] = (ql.clamp(-sc, sc - 1.0) / sc) as f32;

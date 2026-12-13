@@ -184,7 +184,12 @@ impl<'a> FdnReverb<'a> {
 
             let mut taps = [0.0f32; FDN_CHANNELS];
             for ch in 0..FDN_CHANNELS {
-                let raw = self.workspace[self.offsets[ch] + self.pos[ch]];
+                // Offsets and positions stay inside the workspace (see `try_prepare`).
+                let raw = self
+                    .workspace
+                    .get(self.offsets[ch] + self.pos[ch])
+                    .copied()
+                    .unwrap_or(0.0);
                 let [b0, b1, p] = self.damp[ch];
                 let filtered = flush_denormal(raw * b0 + self.damp_state[ch]);
                 self.damp_state[ch] = flush_denormal(raw * b1 + filtered * p);
@@ -196,7 +201,9 @@ impl<'a> FdnReverb<'a> {
 
             for ch in 0..FDN_CHANNELS {
                 let inj = if ch % 2 == 0 { in_l * 0.5 } else { in_r * 0.5 };
-                self.workspace[self.offsets[ch] + self.pos[ch]] = flush_denormal(mixed[ch] + inj);
+                if let Some(slot) = self.workspace.get_mut(self.offsets[ch] + self.pos[ch]) {
+                    *slot = flush_denormal(mixed[ch] + inj);
+                }
                 self.pos[ch] += 1;
                 if self.pos[ch] >= self.lengths[ch] {
                     self.pos[ch] = 0;

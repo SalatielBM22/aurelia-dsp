@@ -16,7 +16,7 @@
 //!   the same way.
 
 use crate::runtime::delay::Delay;
-use crate::runtime::fade::{CHUNK, copy, crossfade, ramp};
+use crate::runtime::fade::{CHUNK, copy, copy_into, crossfade, ramp};
 
 /// The processors behind the node numbers.
 pub(crate) trait Rack {
@@ -71,12 +71,18 @@ pub(crate) struct Kernel<'a, const N: usize> {
     /// Stand in for the nodes that delay while they are off, for each order of a move.
     lines: [Delay<'a>; N],
     old_lines: [Delay<'a>; N],
+    /// What each node hears in the old order while the inputs of a move turn (kept here rather
+    /// than on the stack of the audio thread: `N` stereo chunks).
+    heard: [[[f32; CHUNK]; 2]; N],
 }
 
 fn bit(node: usize) -> u16 {
     1 << node
 }
 
+// Node numbers come from orders read at run time, so the compiler cannot see that they are below
+// `N`. Each method that indexes by one first takes it `% N`, which changes nothing for a real node
+// and leaves no bounds check, hence no panic, in the loops of the audio thread.
 impl<'a, const N: usize> Kernel<'a, N> {
     /// `delays[node]` samples of delay per node; `memory` must hold four times their sum.
     pub(crate) fn new(delays: [usize; N], fade: usize, mut memory: &'a mut [f32]) -> Option<Self> {
@@ -89,6 +95,7 @@ impl<'a, const N: usize> Kernel<'a, N> {
             fade: fade.max(1),
             lines: core::array::from_fn(|_| Delay::new(&mut [])),
             old_lines: core::array::from_fn(|_| Delay::new(&mut [])),
+            heard: [[[0.0; CHUNK]; 2]; N],
         };
         for (node, &delay) in delays.iter().enumerate() {
             for line in [&mut kernel.lines[node], &mut kernel.old_lines[node]] {
@@ -107,7 +114,7 @@ impl<'a, const N: usize> Kernel<'a, N> {
 
     /// What the node was last taken up with beyond its delay, see [`Self::replace`].
     pub(crate) fn settle(&self, node: usize) -> usize {
-        self.settle[node]
+        self.settle[node % N]
     }
 
     /// Nothing has been processed since the last reset.
@@ -116,7 +123,7 @@ impl<'a, const N: usize> Kernel<'a, N> {
     }
 
     pub(crate) fn is_running(&self, node: usize) -> bool {
-        self.slots[node] > 0
+        self.slots[node % N] > 0
     }
 
     pub(crate) fn reset(&mut self) {
@@ -130,7 +137,7 @@ impl<'a, const N: usize> Kernel<'a, N> {
     pub(crate) fn replacing(&self) -> Option<usize> {
         self.moving
             .filter(|m| m.from == m.to)
-            .map(|m| usize::from(m.from[m.first]))
+            .and_then(|m| m.from.get(m.first).map(|&node| usize::from(node)))
     }
 
     /// Samples left of the move or replacement under way.
@@ -144,6 +151,7 @@ impl<'a, const N: usize> Kernel<'a, N> {
     /// processor can simply be exchanged. `Err(wait)` while something else is under way: ask again
     /// after `wait` samples.
     pub(crate) fn replace(&mut self, node: usize, on: u16, settle: usize) -> Result<bool, usize> {
+        let node = node % N;
         if self.slots[node] <= self.prime(node) {
             // The node starts over, with the incoming processor.
             (self.slots[node], self.settle[node]) = (0, settle);
@@ -176,6 +184,7 @@ impl<'a, const N: usize> Kernel<'a, N> {
     }
 
     fn prime(&self, node: usize) -> usize {
+        let node = node % N;
         self.lines[node].len() + self.settle[node] + self.fade
     }
 
@@ -190,6 +199,7 @@ impl<'a, const N: usize> Kernel<'a, N> {
 
     /// Samples until the node has finished coming in or going out.
     fn to_go(&self, node: usize, on: u16) -> usize {
+        let node = node % N;
         if self.wanted(node, on) {
             self.full(node) - self.slots[node]
         } else {
@@ -236,7 +246,9 @@ impl<'a, const N: usize> Kernel<'a, N> {
                     len = len.min(CHUNK).min(to_go);
                 }
             }
-            let (l, r) = (&mut left[done..done + len], &mut right[done..done + len]);
+            let (Some(l), Some(r)) = (left.get_mut(done..done + len), right.get_mut(done..done + len)) else {
+                return;
+            };
             if let Some(mut m) = self.moving {
                 self.run_move(rack, &m, on, l, r);
                 m.progress += len;
@@ -256,6 +268,7 @@ impl<'a, const N: usize> Kernel<'a, N> {
     }
 
     fn take_up(&mut self, rack: &mut impl Rack, node: usize) {
+        let node = node % N;
         if let Some(settle) = rack.pending(node) {
             rack.adopt(node);
             self.settle[node] = settle;
@@ -269,7 +282,7 @@ impl<'a, const N: usize> Kernel<'a, N> {
         if (0..N).any(|node| self.to_go(node, on) > 0) {
             return;
         }
-        for (at, node) in order.into_iter().map(usize::from).enumerate() {
+        for (at, node) in order.into_iter().map(|node| usize::from(node) % N).enumerate() {
             if rack.pending(node).is_none() {
                 continue;
             }
@@ -300,7 +313,7 @@ impl<'a, const N: usize> Kernel<'a, N> {
         let order = self.order.unwrap_or(asked);
         // The nodes in the signal path: running, or delaying while off.
         let in_path = |node: &&u8| {
-            let node = usize::from(**node);
+            let node = usize::from(**node) % N;
             self.slots[node] > 0 || self.lines[node].len() > 0
         };
         if order.iter().filter(in_path).eq(asked.iter().filter(in_path)) {
@@ -312,7 +325,11 @@ impl<'a, const N: usize> Kernel<'a, N> {
         let (Some(first), Some(last)) = ((0..N).find(differs), (0..N).rfind(differs)) else {
             return;
         };
-        let stretch = order[first..=last].iter().map(|&node| usize::from(node));
+        let stretch = order
+            .get(first..=last)
+            .unwrap_or(&[])
+            .iter()
+            .map(|&node| usize::from(node) % N);
         let alone = stretch
             .clone()
             .filter(|&node| self.slots[node] > 0 && !rack.can_fork(node))
@@ -343,31 +360,37 @@ impl<'a, const N: usize> Kernel<'a, N> {
     }
 
     /// A block while two orders run: once up to where they differ, both across that stretch, and
-    /// once again after it.
+    /// once again after it. Out of line: it runs only during a move, and its buffers would
+    /// otherwise sit in the stack frame of every block.
+    #[inline(never)]
     fn run_move(&mut self, rack: &mut impl Rack, m: &Move<N>, on: u16, l: &mut [f32], r: &mut [f32]) {
-        let (len, fade) = (l.len(), self.fade);
-        for &node in &m.from[..m.first] {
+        // At most `CHUNK` samples come here.
+        let (len, fade) = (l.len().min(CHUNK), self.fade);
+        for &node in m.from.get(..m.first).unwrap_or(&[]) {
             self.run_slot(rack, usize::from(node), on, l, r);
         }
         // What each node hears in the old order, for the new one to start from.
         let turning = m.progress < fade;
         // Zeroed only while the inputs turn: the rest of a move does not touch it.
-        let mut heard = if turning { Some([[[0.0f32; CHUNK]; 2]; N]) } else { None };
+        if turning {
+            self.heard = [[[0.0; CHUNK]; 2]; N];
+        }
         let mut old = copy(l, r);
         let [old_l, old_r] = &mut old;
         let (old_l, old_r) = (&mut old_l[..len], &mut old_r[..len]);
-        for &node in &m.from[m.first..=m.last] {
-            let node = usize::from(node);
-            if let Some(heard) = &mut heard {
-                heard[node] = copy(old_l, old_r);
+        let stretch = m.first..=m.last;
+        for &node in m.from.get(stretch.clone()).unwrap_or(&[]) {
+            let node = usize::from(node) % N;
+            if turning {
+                copy_into(&mut self.heard[node], old_l, old_r);
             }
             self.run_in_move(rack, node, true, old_l, old_r);
         }
-        for &node in &m.to[m.first..=m.last] {
-            let node = usize::from(node);
+        for &node in m.to.get(stretch).unwrap_or(&[]) {
+            let node = usize::from(node) % N;
             // From the old source to the new one: a jump here would be echoed by the node later.
-            if let Some(heard) = &heard {
-                crossfade(l, r, &heard[node], |i| {
+            if turning {
+                crossfade(l, r, &self.heard[node], |i| {
                     (m.progress + i + 1).min(fade) as f32 / fade as f32
                 });
             }
@@ -377,13 +400,14 @@ impl<'a, const N: usize> Kernel<'a, N> {
         crossfade(l, r, &old, |i| {
             (m.progress + i + 1).saturating_sub(turn).min(fade) as f32 / fade as f32
         });
-        for &node in &m.to[m.last + 1..] {
+        for &node in m.to.get(m.last + 1..).unwrap_or(&[]) {
             self.run_slot(rack, usize::from(node), on, l, r);
         }
     }
 
     /// A node between the two orders: its switch holds still until the move is over.
     fn run_in_move(&mut self, rack: &mut impl Rack, node: usize, old: bool, l: &mut [f32], r: &mut [f32]) {
+        let node = node % N;
         let on = self.slots[node] == self.full(node);
         let outgoing = old && self.replacing().is_some();
         let line = if old {
@@ -405,6 +429,7 @@ impl<'a, const N: usize> Kernel<'a, N> {
 
     /// A node that stays in its place: running, standing by as a delay, or crossfading between.
     fn run_slot(&mut self, rack: &mut impl Rack, node: usize, on: u16, l: &mut [f32], r: &mut [f32]) {
+        let node = node % N;
         let (wanted, from) = (self.wanted(node, on), self.slots[node]);
         let (prime, full, fade) = (self.prime(node), self.full(node), self.fade);
         if !wanted && from <= prime {
@@ -422,7 +447,7 @@ impl<'a, const N: usize> Kernel<'a, N> {
             return;
         }
         // Crossfading: at most `CHUNK` samples come here.
-        let len = l.len();
+        let len = l.len().min(CHUNK);
         let mut dry = copy(l, r);
         let [dl, dr] = &mut dry;
         self.lines[node].process(&mut dl[..len], &mut dr[..len]);

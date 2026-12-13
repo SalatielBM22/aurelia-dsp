@@ -168,7 +168,7 @@ impl<'a, F: FftEngine> HybridNupcConvolver<'a, F> {
         // One NaN would circulate in the partitioned spectra for the whole length of the IR.
         let mut scratch = [0.0f32; 64];
         for (src, dst) in input.chunks(64).zip(output.chunks_mut(64)) {
-            let clean = &mut scratch[..src.len()];
+            let clean = scratch.get_mut(..src.len()).unwrap_or(&mut []);
             for (c, &x) in clean.iter_mut().zip(src) {
                 *c = flush_denormal(x);
             }

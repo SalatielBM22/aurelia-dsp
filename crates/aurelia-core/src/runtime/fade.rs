@@ -39,7 +39,13 @@ pub(crate) fn crossfade(left: &mut [f32], right: &mut [f32], other: &[[f32; CHUN
 /// A copy of at most [`CHUNK`] samples.
 pub(crate) fn copy(left: &[f32], right: &[f32]) -> [[f32; CHUNK]; 2] {
     let mut out = [[0.0; CHUNK]; 2];
-    out[0][..left.len()].copy_from_slice(left);
-    out[1][..right.len()].copy_from_slice(right);
+    copy_into(&mut out, left, right);
     out
+}
+
+/// [`copy`] into `out`, without a temporary on the stack.
+pub(crate) fn copy_into(out: &mut [[f32; CHUNK]; 2], left: &[f32], right: &[f32]) {
+    for (to, from) in out.iter_mut().zip([left, right]) {
+        to.iter_mut().zip(from).for_each(|(to, &from)| *to = from);
+    }
 }

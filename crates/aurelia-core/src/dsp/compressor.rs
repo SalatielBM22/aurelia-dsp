@@ -64,9 +64,11 @@ impl Default for CompressorBand {
 }
 
 impl CompressorBand {
-    /// Gain in dB the static curve asks for at `level_db`.
+    /// Gain in dB the static curve asks for at a steady `level_db` (AES17 dBFS), before makeup:
+    /// what the band settles to, and what a user interface draws. A 6 dB soft knee rounds both
+    /// thresholds; the upward part fades in over the 10 dB above -75 dB.
     #[inline]
-    fn curve(&self, level_db: f32) -> f32 {
+    pub fn static_gain_db(&self, level_db: f32) -> f32 {
         // Distance past a threshold, rounded over the knee.
         let past = |over: f32| {
             if over <= -0.5 * KNEE_DB {
@@ -140,7 +142,7 @@ fn factor(band: &CompressorBand, gain: f32) -> f32 {
 /// makeup included, as a factor.
 #[inline]
 fn follow(band: &CompressorBand, power: f32, gain: &mut f32, how: Ballistics) -> f32 {
-    let target = band.curve(10.0 * libm::log10f(power + 1e-20));
+    let target = band.static_gain_db(10.0 * libm::log10f(power + 1e-20));
     let coef = if target < *gain { how.attack } else { how.release };
     *gain = flush_denormal(*gain + coef * (target - *gain));
     factor(band, *gain)
