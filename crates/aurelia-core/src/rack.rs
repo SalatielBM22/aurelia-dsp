@@ -238,7 +238,9 @@ impl<F: FftEngine, L: LiveDspNode + ?Sized> Rack for Block<'_, '_, '_, '_, '_, '
     fn can_fork(&mut self, node: usize) -> bool {
         match Stage::ALL[node] {
             Stage::Convolver => self.spare_convolver.is_some() || self.convolver.is_none(),
-            Stage::Live => self.spare_live.is_some() || self.live.as_deref_mut().is_none_or(|node| node.twin().is_some()),
+            Stage::Live => {
+                self.spare_live.is_some() || self.live.as_deref_mut().is_none_or(|node| node.twin().is_some())
+            }
             _ => true,
         }
     }

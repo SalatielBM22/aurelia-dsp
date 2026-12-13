@@ -30,15 +30,9 @@ pub enum DitherProfile {
 }
 
 const LIPSHITZ_441: [f64; 5] = [2.033, -2.165, 1.959, -1.590, 0.6149];
-const FWEIGHTED_441: [f64; 9] = [
-    2.412, -3.370, 3.937, -4.174, 3.353, -2.205, 1.281, -0.569, 0.0847,
-];
-const GESEMANN_441: [f64; 8] = [
-    2.2061, -0.4706, -0.2534, -0.6214, 1.0587, 0.0676, -0.6054, -0.2738,
-];
-const GESEMANN_48: [f64; 8] = [
-    2.2374, -0.7339, -0.1251, -0.6033, 0.903, 0.0116, -0.5853, -0.2571,
-];
+const FWEIGHTED_441: [f64; 9] = [2.412, -3.370, 3.937, -4.174, 3.353, -2.205, 1.281, -0.569, 0.0847];
+const GESEMANN_441: [f64; 8] = [2.2061, -0.4706, -0.2534, -0.6214, 1.0587, 0.0676, -0.6054, -0.2738];
+const GESEMANN_48: [f64; 8] = [2.2374, -0.7339, -0.1251, -0.6033, 0.903, 0.0116, -0.5853, -0.2571];
 
 const MAX_SHAPER_TAPS: usize = 9;
 
@@ -142,10 +136,9 @@ impl StereoDither {
             let mut sr = f64::from(flush_denormal(right[i])) * sc;
 
             let (mut out_l, mut out_r) = (0.0f64, 0.0f64);
-            for (taps, hist_l, hist_r, sign) in [
-                (ff, &self.err_l, &self.err_r, 1.0),
-                (fb, &self.fb_l, &self.fb_r, -1.0),
-            ] {
+            for (taps, hist_l, hist_r, sign) in
+                [(ff, &self.err_l, &self.err_r, 1.0), (fb, &self.fb_l, &self.fb_r, -1.0)]
+            {
                 let mut idx = self.pos;
                 for &c in taps {
                     idx = if idx == 0 { MAX_SHAPER_TAPS - 1 } else { idx - 1 };

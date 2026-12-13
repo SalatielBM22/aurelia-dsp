@@ -76,7 +76,10 @@ impl DspModule for Compressor3<'_> {
             LOW_CROSSOVER => low_hz,
             HIGH_CROSSOVER => high_hz,
             FREQUENCY_DOMAIN => f32::from(u8::from(self.wanted == SplitDomain::Frequency)),
-            _ => self.bands.get(index / FIELDS).map_or(0.0, |band| fields(band)[index % FIELDS]),
+            _ => self
+                .bands
+                .get(index / FIELDS)
+                .map_or(0.0, |band| fields(band)[index % FIELDS]),
         }
     }
 
@@ -87,13 +90,23 @@ impl DspModule for Compressor3<'_> {
             RELEASE => self.set_times(self.times_ms[0], value),
             LOW_CROSSOVER => self.set_crossovers(value, high_hz),
             HIGH_CROSSOVER => self.set_crossovers(low_hz, value),
-            FREQUENCY_DOMAIN => self.set_domain(if value >= 0.5 { SplitDomain::Frequency } else { SplitDomain::Time }),
+            FREQUENCY_DOMAIN => self.set_domain(if value >= 0.5 {
+                SplitDomain::Frequency
+            } else {
+                SplitDomain::Time
+            }),
             _ => {
                 if let Some(band) = self.bands.get(index / FIELDS) {
                     let mut v = fields(band);
                     v[index % FIELDS] = value;
                     let [threshold_db, ratio, lift_below_db, lift_ratio, makeup_db] = v;
-                    let band = CompressorBand { threshold_db, ratio, lift_below_db, lift_ratio, makeup_db };
+                    let band = CompressorBand {
+                        threshold_db,
+                        ratio,
+                        lift_below_db,
+                        lift_ratio,
+                        makeup_db,
+                    };
                     self.set_band(index / FIELDS, band);
                 }
             }

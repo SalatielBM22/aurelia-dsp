@@ -47,7 +47,10 @@ impl TimeLessFftBackend {
                 *plan = Rfft::try_new(size.log2() as usize).ok().map(RefCell::new);
             }
         }
-        Self { simd: !detect_level().is_fallback(), plans }
+        Self {
+            simd: !detect_level().is_fallback(),
+            plans,
+        }
     }
 
     /// Plans one size. Allocates: call it at setup.
@@ -64,9 +67,7 @@ impl TimeLessFftBackend {
 
 fn convert(error: FftError) -> ConvError {
     match error {
-        FftError::LengthMismatch { expected, actual, .. } => {
-            ConvError::MismatchedBufferLength { expected, actual }
-        }
+        FftError::LengthMismatch { expected, actual, .. } => ConvError::MismatchedBufferLength { expected, actual },
         _ => ConvError::InvalidStateTransition,
     }
 }
@@ -98,8 +99,7 @@ impl FftEngine for TimeLessFftBackend {
         _scratch: &mut [f32],
     ) -> Result<(), ConvError> {
         let (n, bins) = (size.len(), size.bins());
-        let (Some(time_in), Some(re), Some(im)) =
-            (time_in.get(..n), spec_re.get_mut(..bins), spec_im.get_mut(..bins))
+        let (Some(time_in), Some(re), Some(im)) = (time_in.get(..n), spec_re.get_mut(..bins), spec_im.get_mut(..bins))
         else {
             let actual = time_in.len().min(spec_re.len()).min(spec_im.len());
             return Err(ConvError::MismatchedBufferLength { expected: n, actual });
@@ -118,11 +118,12 @@ impl FftEngine for TimeLessFftBackend {
         _scratch: &mut [f32],
     ) -> Result<(), ConvError> {
         let (n, bins) = (size.len(), size.bins());
-        let (Some(re), Some(im), Some(out)) = (spec_re.get(..bins), spec_im.get(..bins), time_out.get_mut(..n))
-        else {
+        let (Some(re), Some(im), Some(out)) = (spec_re.get(..bins), spec_im.get(..bins), time_out.get_mut(..n)) else {
             let actual = spec_re.len().min(spec_im.len()).min(time_out.len());
             return Err(ConvError::MismatchedBufferLength { expected: n, actual });
         };
-        self.plan(size)?.try_backward_soa_normalized(re, im, out).map_err(convert)
+        self.plan(size)?
+            .try_backward_soa_normalized(re, im, out)
+            .map_err(convert)
     }
 }

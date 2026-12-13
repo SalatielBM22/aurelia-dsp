@@ -50,7 +50,9 @@ fn reverb_highs_decay_at_one_rate() {
     for (rt60, damp_hz) in [(1.8, 1000.0), (0.6, 1000.0), (1.8, 6500.0)] {
         let (early, late) = band_decay(rt60, damp_hz, 8_000.0);
         let ratio = late / early;
-        println!("FDN {rt60} s, damping {damp_hz} Hz, T60 at 8 kHz: early {early:.3} s, late {late:.3} s, ratio {ratio:.2}");
+        println!(
+            "FDN {rt60} s, damping {damp_hz} Hz, T60 at 8 kHz: early {early:.3} s, late {late:.3} s, ratio {ratio:.2}"
+        );
         assert!((0.8..1.25).contains(&ratio), "two-slope decay: {ratio:.2}");
     }
 }
@@ -74,7 +76,15 @@ fn analog_db(mode: EqMode, f: f64, f0: f64, q: f64, gain_db: f64) -> f64 {
 /// Largest distance from the analog curve, 20 Hz to 20 kHz.
 fn eq_error_db(family: FilterFamily, mode: EqMode, f0: f64, q: f64, gain_db: f64) -> f64 {
     let mut bank = ParametricEqBank::new();
-    let band = EqBand { enabled: true, mode, family, freq_hz: f0, q, gain_db, ..EqBand::default() };
+    let band = EqBand {
+        enabled: true,
+        mode,
+        family,
+        freq_hz: f0,
+        q,
+        gain_db,
+        ..EqBand::default()
+    };
     bank.configure_bands(FS, &[band]);
     (0..400)
         .map(|i| 20.0 * 1000f64.powf(f64::from(i) / 399.0))

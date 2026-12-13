@@ -9,7 +9,10 @@
 //! so `process_in_place()` performs zero heap allocations on the real-time audio thread.
 
 use aurelia_core::LiveDspNode;
-pub use faust::{Backend as FaustBackend, CompileOptions, Dsp as FaustDsp, Error as FaustError, Factory as FaustFactory, Param as FaustParam};
+pub use faust::{
+    Backend as FaustBackend, CompileOptions, Dsp as FaustDsp, Error as FaustError, Factory as FaustFactory,
+    Param as FaustParam,
+};
 
 /// Stereo real-time Faust processor plugging directly into `aurelia_core::LiveDspNode`.
 pub struct FaustLiveNode {
@@ -146,11 +149,9 @@ impl LiveDspNode for FaustLiveNode {
                     });
                     l.and(r)
                 }
-                (0, 2) => self.dsp.compute(
-                    chunk,
-                    &[],
-                    &mut [&mut self.out_l[..chunk], &mut self.out_r[..chunk]],
-                ),
+                (0, 2) => self
+                    .dsp
+                    .compute(chunk, &[], &mut [&mut self.out_l[..chunk], &mut self.out_r[..chunk]]),
                 (0, 1) => {
                     let r = self.dsp.compute(chunk, &[], &mut [&mut self.out_l[..chunk]]);
                     self.out_r[..chunk].copy_from_slice(&self.out_l[..chunk]);

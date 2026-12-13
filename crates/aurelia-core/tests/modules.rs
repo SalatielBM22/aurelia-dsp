@@ -16,8 +16,13 @@ fn with_core<R>(f: impl FnOnce(&mut AureliaCore<'_>) -> R) -> R {
 }
 
 fn modules() -> impl Iterator<Item = Stage> {
-    with_core(|core| Stage::ALL.into_iter().filter(|&s| core.module(s).is_some()).collect::<Vec<_>>())
-        .into_iter()
+    with_core(|core| {
+        Stage::ALL
+            .into_iter()
+            .filter(|&s| core.module(s).is_some())
+            .collect::<Vec<_>>()
+    })
+    .into_iter()
 }
 
 /// A bass note, a mid tone and noise, different on each side.
@@ -55,7 +60,11 @@ fn the_descriptions_are_true() {
                 let name = format!("{} \"{}\"", stage.name(), p.name);
                 assert!(p.min < p.max && (p.min..=p.max).contains(&p.default), "{name}: {p:?}");
                 assert_eq!(stage.param_index(p.name), Some(i), "{name} is not a unique name");
-                assert!((module.get(i) - p.default).abs() < 1e-4, "{name}: starts at {}", module.get(i));
+                assert!(
+                    (module.get(i) - p.default).abs() < 1e-4,
+                    "{name}: starts at {}",
+                    module.get(i)
+                );
             }
         }
     });
@@ -68,12 +77,24 @@ fn controls_hold_what_they_are_given() {
             for (i, p) in stage.params().iter().enumerate() {
                 let name = format!("{} \"{}\"", stage.name(), p.name);
                 let middle = (0.5 * (p.min + p.max)).round();
-                for (asked, held) in [(p.min, p.min), (p.max, p.max), (middle, middle), (p.max + 1e6, p.max), (p.min - 1e6, p.min)] {
+                for (asked, held) in [
+                    (p.min, p.min),
+                    (p.max, p.max),
+                    (middle, middle),
+                    (p.max + 1e6, p.max),
+                    (p.min - 1e6, p.min),
+                ] {
                     assert!(core.set_param(stage, i, asked));
                     let got = core.module(stage).unwrap().get(i);
-                    assert!((got - held).abs() < 1e-3 * held.abs().max(1.0), "{name}: {asked} gave {got}");
+                    assert!(
+                        (got - held).abs() < 1e-3 * held.abs().max(1.0),
+                        "{name}: {asked} gave {got}"
+                    );
                 }
-                assert!(!core.set_param(stage, i, f32::NAN) && !core.set_param(stage, i, f32::INFINITY), "{name}");
+                assert!(
+                    !core.set_param(stage, i, f32::NAN) && !core.set_param(stage, i, f32::INFINITY),
+                    "{name}"
+                );
             }
             assert!(!core.set_param(stage, stage.params().len(), 0.0));
         }
@@ -91,7 +112,12 @@ fn the_output_is_finite_at_both_ends_of_every_control() {
                 core.module_mut(stage).unwrap().adopt();
                 let (left, right) = process(core, stage, 64);
                 let peak = left.iter().chain(&right).fold(0.0f32, |m, x| m.max(x.abs()));
-                assert!(peak.is_finite() && peak < 16.0, "{} at {}: {peak}", stage.name(), if end { "max" } else { "min" });
+                assert!(
+                    peak.is_finite() && peak < 16.0,
+                    "{} at {}: {peak}",
+                    stage.name(),
+                    if end { "max" } else { "min" }
+                );
             });
         }
     }
@@ -102,7 +128,11 @@ fn the_block_size_does_not_change_the_output_and_reset_forgets() {
     for stage in modules() {
         let whole = with_core(|core| process(core, stage, 8_000));
         for block in [1, 63, 512] {
-            assert!(with_core(|core| process(core, stage, block)) == whole, "{} at block {block}", stage.name());
+            assert!(
+                with_core(|core| process(core, stage, block)) == whole,
+                "{} at block {block}",
+                stage.name()
+            );
         }
         let again = with_core(|core| {
             process(core, stage, 480);

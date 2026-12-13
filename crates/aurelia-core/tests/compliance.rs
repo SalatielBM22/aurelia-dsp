@@ -14,11 +14,10 @@
 use core::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use aurelia_core::{
-    AnalogSaturator, AureliaCore, BiquadQ31, Bs2bCrossfeed, Bs2bPreset, BypassLiveNode,
-    Compressor3, Leveler,
-    DitherProfile, EqBand, EqMode, FdnReverb, FilterFamily, FilterOrder, HybridNupcConvolver,
-    ParametricEqBank, RbjBiquadStereo, StereoDither, StereoWidener, TptSvfStereo, TruePeakLimiter,
-    Stage, StageSet, compressor_workspace_len, core_workspace_len, fdn_workspace_len,
+    AnalogSaturator, AureliaCore, BiquadQ31, Bs2bCrossfeed, Bs2bPreset, BypassLiveNode, Compressor3, DitherProfile,
+    EqBand, EqMode, FdnReverb, FilterFamily, FilterOrder, HybridNupcConvolver, Leveler, ParametricEqBank,
+    RbjBiquadStereo, Stage, StageSet, StereoDither, StereoWidener, TptSvfStereo, TruePeakLimiter,
+    compressor_workspace_len, core_workspace_len, fdn_workspace_len,
 };
 use rtconv_simd::fft::{Backend as SimdBackend, MicroFft};
 
@@ -209,10 +208,31 @@ fn demo_bands() -> [EqBand; 4] {
     };
     use FilterFamily::{Bessel, Butterworth, LinkwitzRiley};
     [
-        band(EqMode::Highpass, LinkwitzRiley, 30.0, FRAC_1_SQRT_2, 0.0, FilterOrder::Order4),
+        band(
+            EqMode::Highpass,
+            LinkwitzRiley,
+            30.0,
+            FRAC_1_SQRT_2,
+            0.0,
+            FilterOrder::Order4,
+        ),
         band(EqMode::Peak, Butterworth, 100.0, 4.0, 6.0, FilterOrder::Order2),
-        band(EqMode::HighShelf, Butterworth, 8000.0, FRAC_1_SQRT_2, -4.0, FilterOrder::Order2),
-        band(EqMode::Lowpass, Bessel, 18_000.0, FRAC_1_SQRT_2, 0.0, FilterOrder::Order4),
+        band(
+            EqMode::HighShelf,
+            Butterworth,
+            8000.0,
+            FRAC_1_SQRT_2,
+            -4.0,
+            FilterOrder::Order2,
+        ),
+        band(
+            EqMode::Lowpass,
+            Bessel,
+            18_000.0,
+            FRAC_1_SQRT_2,
+            0.0,
+            FilterOrder::Order4,
+        ),
     ]
 }
 
@@ -225,8 +245,21 @@ fn demo_ir(len: usize) -> Vec<f32> {
 }
 
 const STAGES: [&str; 15] = [
-    "saturator", "eq-bank", "svf-peak", "svf-allpass1", "crossfeed", "widener", "reverb", "compressor", "leveler",
-    "limiter", "dither16", "convolver", "core-f32", "core-q31", "core-bypass",
+    "saturator",
+    "eq-bank",
+    "svf-peak",
+    "svf-allpass1",
+    "crossfeed",
+    "widener",
+    "reverb",
+    "compressor",
+    "leveler",
+    "limiter",
+    "dither16",
+    "convolver",
+    "core-f32",
+    "core-q31",
+    "core-bypass",
 ];
 
 /// Runs a fresh instance of `stage` over the buffers in blocks of `chunk` samples.
@@ -243,7 +276,11 @@ fn run_stage(stage: &str, l: &mut [f32], r: &mut [f32], chunk: usize) {
             chunked(l, r, chunk, |a, b| eq.process_in_place(a, b));
         }
         "svf-peak" | "svf-allpass1" => {
-            let mode = if stage == "svf-peak" { EqMode::Peak } else { EqMode::Allpass1 };
+            let mode = if stage == "svf-peak" {
+                EqMode::Peak
+            } else {
+                EqMode::Allpass1
+            };
             let mut f = TptSvfStereo::default();
             f.set_params(FS, mode, 200.0, 2.0, 9.0);
             chunked(l, r, chunk, |a, b| f.process_in_place(a, b));
@@ -285,8 +322,7 @@ fn run_stage(stage: &str, l: &mut [f32], r: &mut [f32], chunk: usize) {
             let backend = SimdBackend::detect_or_baseline();
             for buf in [l, r] {
                 let mut ws = vec![0.0; req.total_f32];
-                let mut c =
-                    HybridNupcConvolver::prepare(&ir, 64, 4096, &mut ws, backend, MicroFft).unwrap();
+                let mut c = HybridNupcConvolver::prepare(&ir, 64, 4096, &mut ws, backend, MicroFft).unwrap();
                 let mut out = vec![0.0; chunk];
                 for a in buf.chunks_mut(chunk) {
                     let m = a.len();
@@ -314,10 +350,8 @@ fn run_stage(stage: &str, l: &mut [f32], r: &mut [f32], chunk: usize) {
             let req = HybridNupcConvolver::memory_requirements(ir.len(), 64, 4096, &MicroFft).unwrap();
             let backend = SimdBackend::detect_or_baseline();
             let (mut wa, mut wb) = (vec![0.0; req.total_f32], vec![0.0; req.total_f32]);
-            let mut ca =
-                HybridNupcConvolver::prepare(&ir, 64, 4096, &mut wa, backend, MicroFft).unwrap();
-            let mut cb =
-                HybridNupcConvolver::prepare(&ir, 64, 4096, &mut wb, backend, MicroFft).unwrap();
+            let mut ca = HybridNupcConvolver::prepare(&ir, 64, 4096, &mut wa, backend, MicroFft).unwrap();
+            let mut cb = HybridNupcConvolver::prepare(&ir, 64, 4096, &mut wb, backend, MicroFft).unwrap();
             let (mut tl, mut tr) = (vec![0.0; 4096], vec![0.0; 4096]);
             if stage == "core-f32" {
                 chunked(l, r, chunk, |a, b| {
@@ -487,7 +521,10 @@ fn ten_seconds_of_silence_leave_no_subnormals_or_residue() {
         let mut r = l.clone();
         run_stage(stage, &mut l, &mut r, 512);
         let subnormal = l.iter().chain(&r).filter(|v| v.is_subnormal()).count();
-        let tail = l[N - 48_000..].iter().chain(&r[N - 48_000..]).fold(0.0f32, |m, v| m.max(v.abs()));
+        let tail = l[N - 48_000..]
+            .iter()
+            .chain(&r[N - 48_000..])
+            .fold(0.0f32, |m, v| m.max(v.abs()));
         println!("silence tail, {stage}: last second peak {tail:.1e}, subnormal outputs {subnormal}");
         assert_eq!(subnormal, 0, "{stage} emits subnormals");
         assert!(tail < 1e-10, "{stage} does not decay: {tail:.1e}");
@@ -511,7 +548,10 @@ fn q31_biquad_comes_to_rest_after_the_input_stops() {
                     peak = peak.max(i64::from(y).abs());
                 }
             }
-            println!("Q31 {mode:?} {freq} Hz Q {q}: zero-input residue {peak} LSB ({:.0} dBFS peak)", 20.0 * (peak.max(1) as f64 / 2_147_483_648.0).log10());
+            println!(
+                "Q31 {mode:?} {freq} Hz Q {q}: zero-input residue {peak} LSB ({:.0} dBFS peak)",
+                20.0 * (peak.max(1) as f64 / 2_147_483_648.0).log10()
+            );
             if peak > 1 {
                 worst.push(format!("{mode:?} {freq} Hz Q {q}: {peak} LSB"));
             }
@@ -543,7 +583,10 @@ fn every_stage_recovers_from_nan_and_infinity() {
             .filter(|(i, v)| !v.is_finite() && (stage.starts_with("core") || !(4000..4003).contains(i)))
             .count();
         // After one second the damage must be gone (the dither differs only by quantization).
-        let late = l[52_000..].iter().zip(&zl[52_000..]).chain(r[52_000..].iter().zip(&zr[52_000..]))
+        let late = l[52_000..]
+            .iter()
+            .zip(&zl[52_000..])
+            .chain(r[52_000..].iter().zip(&zr[52_000..]))
             .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
         println!("NaN/Inf, {stage}: unwanted non-finite outputs {non_finite}, deviation after 1 s {late:.1e}");
         if !(late < 1e-3 && non_finite == 0) {
@@ -571,82 +614,128 @@ fn non_finite_parameters_are_ignored() {
         }
     };
     let mut failed = Vec::new();
-    compare("limiter", &|inject, l, r| {
-        let mut x = TruePeakLimiter::new(FS);
-        if inject {
-            x.configure(FS, NANF, NANF, NANF);
-        }
-        x.process_in_place(l, r, 4.0);
-    }, &mut failed);
-    compare("rbj biquad", &|inject, l, r| {
-        let mut x = RbjBiquadStereo::default();
-        x.set_params(FS, EqMode::Peak, 1000.0, 1.0, 6.0);
-        if inject {
-            x.set_params(FS, EqMode::Peak, NAN, 1.0, 6.0);
-            x.set_params(FS, EqMode::Peak, 1000.0, NAN, 6.0);
-            x.set_params(FS, EqMode::Peak, 1000.0, 1.0, NAN);
-        }
-        x.process_in_place(l, r);
-    }, &mut failed);
-    compare("svf", &|inject, l, r| {
-        let mut x = TptSvfStereo::default();
-        x.set_params(FS, EqMode::Peak, 1000.0, 1.0, 6.0);
-        if inject {
-            x.set_params(FS, EqMode::Peak, NAN, NAN, NAN);
-        }
-        x.process_in_place(l, r);
-    }, &mut failed);
-    compare("eq bank band", &|inject, l, r| {
-        let mut x = ParametricEqBank::new();
-        let mut bands = demo_bands().to_vec();
-        if inject {
-            bands.insert(0, EqBand { enabled: true, freq_hz: NAN, ..EqBand::default() });
-        }
-        x.configure_bands(FS, &bands);
-        x.process_in_place(l, r);
-    }, &mut failed);
-    compare("widener", &|inject, l, r| {
-        let mut x = StereoWidener::new(FS);
-        x.configure(FS, 1.5, 120.0);
-        if inject {
-            x.configure(FS, NANF, NAN);
-        }
-        x.process_in_place(l, r);
-    }, &mut failed);
-    compare("saturator", &|inject, l, r| {
-        let mut x = AnalogSaturator::new(FS);
-        x.set_params(6.0, 0.5);
-        if inject {
-            x.set_params(NANF, NANF);
-        }
-        x.process_in_place(l, r);
-    }, &mut failed);
-    compare("compressor", &|inject, l, r| {
-        let mut ws = vec![0.0; compressor_workspace_len(FS)];
-        let mut x = Compressor3::prepare(FS, &mut ws).unwrap();
-        if inject {
-            let bad = aurelia_core::CompressorBand { ratio: NANF, ..Default::default() };
-            x.set_band(1, bad);
-            x.set_band(9, Default::default());
-            x.set_times(NANF, NANF);
-        }
-        x.process_in_place(l, r);
-    }, &mut failed);
-    compare("leveler", &|inject, l, r| {
-        let mut x = Leveler::new(FS);
-        if inject {
-            x.set_params(NANF, NANF);
-        }
-        x.process_in_place(l, r, true);
-    }, &mut failed);
-    compare("reverb", &|inject, l, r| {
-        let mut ws = vec![0.0; fdn_workspace_len(FS)];
-        let mut x = FdnReverb::prepare(FS, &mut ws).unwrap();
-        if inject {
-            x.set_params(NANF, NANF, NANF);
-        }
-        x.process_in_place(l, r);
-    }, &mut failed);
+    compare(
+        "limiter",
+        &|inject, l, r| {
+            let mut x = TruePeakLimiter::new(FS);
+            if inject {
+                x.configure(FS, NANF, NANF, NANF);
+            }
+            x.process_in_place(l, r, 4.0);
+        },
+        &mut failed,
+    );
+    compare(
+        "rbj biquad",
+        &|inject, l, r| {
+            let mut x = RbjBiquadStereo::default();
+            x.set_params(FS, EqMode::Peak, 1000.0, 1.0, 6.0);
+            if inject {
+                x.set_params(FS, EqMode::Peak, NAN, 1.0, 6.0);
+                x.set_params(FS, EqMode::Peak, 1000.0, NAN, 6.0);
+                x.set_params(FS, EqMode::Peak, 1000.0, 1.0, NAN);
+            }
+            x.process_in_place(l, r);
+        },
+        &mut failed,
+    );
+    compare(
+        "svf",
+        &|inject, l, r| {
+            let mut x = TptSvfStereo::default();
+            x.set_params(FS, EqMode::Peak, 1000.0, 1.0, 6.0);
+            if inject {
+                x.set_params(FS, EqMode::Peak, NAN, NAN, NAN);
+            }
+            x.process_in_place(l, r);
+        },
+        &mut failed,
+    );
+    compare(
+        "eq bank band",
+        &|inject, l, r| {
+            let mut x = ParametricEqBank::new();
+            let mut bands = demo_bands().to_vec();
+            if inject {
+                bands.insert(
+                    0,
+                    EqBand {
+                        enabled: true,
+                        freq_hz: NAN,
+                        ..EqBand::default()
+                    },
+                );
+            }
+            x.configure_bands(FS, &bands);
+            x.process_in_place(l, r);
+        },
+        &mut failed,
+    );
+    compare(
+        "widener",
+        &|inject, l, r| {
+            let mut x = StereoWidener::new(FS);
+            x.configure(FS, 1.5, 120.0);
+            if inject {
+                x.configure(FS, NANF, NAN);
+            }
+            x.process_in_place(l, r);
+        },
+        &mut failed,
+    );
+    compare(
+        "saturator",
+        &|inject, l, r| {
+            let mut x = AnalogSaturator::new(FS);
+            x.set_params(6.0, 0.5);
+            if inject {
+                x.set_params(NANF, NANF);
+            }
+            x.process_in_place(l, r);
+        },
+        &mut failed,
+    );
+    compare(
+        "compressor",
+        &|inject, l, r| {
+            let mut ws = vec![0.0; compressor_workspace_len(FS)];
+            let mut x = Compressor3::prepare(FS, &mut ws).unwrap();
+            if inject {
+                let bad = aurelia_core::CompressorBand {
+                    ratio: NANF,
+                    ..Default::default()
+                };
+                x.set_band(1, bad);
+                x.set_band(9, Default::default());
+                x.set_times(NANF, NANF);
+            }
+            x.process_in_place(l, r);
+        },
+        &mut failed,
+    );
+    compare(
+        "leveler",
+        &|inject, l, r| {
+            let mut x = Leveler::new(FS);
+            if inject {
+                x.set_params(NANF, NANF);
+            }
+            x.process_in_place(l, r, true);
+        },
+        &mut failed,
+    );
+    compare(
+        "reverb",
+        &|inject, l, r| {
+            let mut ws = vec![0.0; fdn_workspace_len(FS)];
+            let mut x = FdnReverb::prepare(FS, &mut ws).unwrap();
+            if inject {
+                x.set_params(NANF, NANF, NANF);
+            }
+            x.process_in_place(l, r);
+        },
+        &mut failed,
+    );
     assert!(failed.is_empty(), "NaN parameters changed the output of: {failed:?}");
 
     // A limiter built with a nonsense rate must still pass audio, not mute it.
@@ -658,7 +747,11 @@ fn non_finite_parameters_are_ignored() {
     // What sizes memory by the rate refuses a nonsense one, without panicking or asking for a
     // workspace the size of the address space.
     for fs in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0, -48_000.0, 1e12] {
-        for len in [core_workspace_len(fs), compressor_workspace_len(fs), fdn_workspace_len(fs)] {
+        for len in [
+            core_workspace_len(fs),
+            compressor_workspace_len(fs),
+            fdn_workspace_len(fs),
+        ] {
             assert!(len <= core_workspace_len(384_000.0), "{fs}: {len}");
         }
         let mut ws = vec![0.0; core_workspace_len(384_000.0)];
@@ -719,7 +812,15 @@ fn thd_n_db(stage: &str, level_db: f64) -> f64 {
 
 #[test]
 fn aes17_thd_n_of_the_linear_stages() {
-    for stage in ["eq-bank", "svf-peak", "svf-allpass1", "crossfeed", "widener", "reverb", "convolver"] {
+    for stage in [
+        "eq-bank",
+        "svf-peak",
+        "svf-allpass1",
+        "crossfeed",
+        "widener",
+        "reverb",
+        "convolver",
+    ] {
         for level in [-1.0, -20.0] {
             let v = thd_n_db(stage, level);
             println!("AES17 THD+N 997 Hz {level:+.0} dBFS, {stage}: {v:.1} dB");
@@ -728,7 +829,10 @@ fn aes17_thd_n_of_the_linear_stages() {
     }
     for stage in ["saturator", "core-f32"] {
         for level in [-1.0, -20.0] {
-            println!("AES17 THD+N 997 Hz {level:+.0} dBFS, {stage} (nonlinear/dithered): {:.1} dB", thd_n_db(stage, level));
+            println!(
+                "AES17 THD+N 997 Hz {level:+.0} dBFS, {stage} (nonlinear/dithered): {:.1} dB",
+                thd_n_db(stage, level)
+            );
         }
     }
 }
@@ -839,10 +943,15 @@ fn filters_match_an_f64_oracle() {
     let mut x = noise(48_000, 31, 0.1);
     x.extend(log_sweep(48_000, 20.0, 20_000.0, 0.1));
     // At 30 Hz the Q31 figure is set by 32-bit coefficient quantization, not by round-off.
-    for (freq, q, min_biquad, min_svf, min_q31) in
-        [(30.0, 2.0, 130.0, 60.0, 80.0), (1000.0, 0.707, 135.0, 110.0, 130.0), (15_000.0, 2.0, 135.0, 120.0, 130.0)]
-    {
-        for (kind, mode, gain) in [(Rbj::Lowpass, EqMode::Lowpass, 0.0), (Rbj::Peak(6.0), EqMode::Peak, 6.0)] {
+    for (freq, q, min_biquad, min_svf, min_q31) in [
+        (30.0, 2.0, 130.0, 60.0, 80.0),
+        (1000.0, 0.707, 135.0, 110.0, 130.0),
+        (15_000.0, 2.0, 135.0, 120.0, 130.0),
+    ] {
+        for (kind, mode, gain) in [
+            (Rbj::Lowpass, EqMode::Lowpass, 0.0),
+            (Rbj::Peak(6.0), EqMode::Peak, 6.0),
+        ] {
             let oracle = direct_form_1(rbj(kind, freq, q), &x);
 
             let mut biquad = RbjBiquadStereo::default();
@@ -859,13 +968,21 @@ fn filters_match_an_f64_oracle() {
 
             let [b0, b1, b2, a1, a2] = rbj(kind, freq, q);
             let mut fixed = BiquadQ31::from_f64_coeffs(b0, b1, b2, a1, a2);
-            let q_in: Vec<f32> = x.iter().map(|&v| aurelia_core::q31_to_f32(aurelia_core::f32_to_q31(v))).collect();
+            let q_in: Vec<f32> = x
+                .iter()
+                .map(|&v| aurelia_core::q31_to_f32(aurelia_core::f32_to_q31(v)))
+                .collect();
             let q_oracle = direct_form_1(rbj(kind, freq, q), &q_in);
-            let out = x.iter().map(|&v| f64::from(fixed.process_sample(aurelia_core::f32_to_q31(v))) / 2_147_483_648.0);
+            let out = x
+                .iter()
+                .map(|&v| f64::from(fixed.process_sample(aurelia_core::f32_to_q31(v))) / 2_147_483_648.0);
             let c = snr_db(out, &q_oracle);
 
             println!("f64 oracle {mode:?} {freq} Hz Q {q}: biquad {a:.0} dB, SVF (f32) {b:.0} dB, Q31 {c:.0} dB SNR");
-            assert!(a > min_biquad && b > min_svf && c > min_q31, "{mode:?} {freq}: {a:.0}/{b:.0}/{c:.0}");
+            assert!(
+                a > min_biquad && b > min_svf && c > min_q31,
+                "{mode:?} {freq}: {a:.0}/{b:.0}/{c:.0}"
+            );
         }
     }
 }
@@ -884,7 +1001,11 @@ fn convolver_matches_f64_direct_convolution() {
             c.process_block(a, b).unwrap();
         }
         let oracle: Vec<f64> = (0..x.len())
-            .map(|n| (0..len.min(n + 1)).map(|k| f64::from(ir[k]) * f64::from(x[n - k])).sum())
+            .map(|n| {
+                (0..len.min(n + 1))
+                    .map(|k| f64::from(ir[k]) * f64::from(x[n - k]))
+                    .sum()
+            })
             .collect();
         let snr = snr_db(y.iter().map(|&v| f64::from(v)), &oracle);
         println!("convolver IR {len}: {snr:.0} dB SNR against f64 direct convolution, latency 0");
@@ -914,5 +1035,8 @@ fn impulse_latency_and_step_gain() {
 #[test]
 fn report_rounding_is_ties_to_even() {
     // ABNT NBR 5891: an exact half goes to the even digit.
-    assert_eq!(format!("{:.2} {:.2} {:.0} {:.0}", 0.125, 0.375, 2.5, 3.5), "0.12 0.38 2 4");
+    assert_eq!(
+        format!("{:.2} {:.2} {:.0} {:.0}", 0.125, 0.375, 2.5, 3.5),
+        "0.12 0.38 2 4"
+    );
 }

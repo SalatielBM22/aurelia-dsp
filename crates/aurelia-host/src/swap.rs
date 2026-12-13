@@ -47,9 +47,7 @@ impl AtomicCoreParams {
 /// Stage switches in the low 16 bits, then the three fixed switches; the gain above.
 #[inline]
 fn pack(p: CoreParams) -> u64 {
-    let fixed = u64::from(p.leveler_enabled)
-        | u64::from(p.limiter_enabled) << 1
-        | u64::from(p.dither_enabled) << 2;
+    let fixed = u64::from(p.leveler_enabled) | u64::from(p.limiter_enabled) << 1 | u64::from(p.dither_enabled) << 2;
     u64::from(p.post_gain_lin.to_bits()) << 32 | fixed << 16 | u64::from(p.stages.bits())
 }
 

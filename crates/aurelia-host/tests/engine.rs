@@ -9,17 +9,18 @@ use std::sync::mpsc;
 use std::thread::{self, ThreadId};
 
 use aurelia_core::{
-    AureliaCore, Bs2bPreset, CompressorBand, CoreParams, DitherProfile, EqBand, FilterFamily,
-    HybridNupcConvolver, LiveDspNode, ParametricEqBank, Stage, StageSet, StereoDither,
-    core_workspace_len,
+    AureliaCore, Bs2bPreset, CompressorBand, CoreParams, DitherProfile, EqBand, FilterFamily, HybridNupcConvolver,
+    LiveDspNode, ParametricEqBank, Stage, StageSet, StereoDither, core_workspace_len,
 };
-use aurelia_host::{Command, Controller, Engine, TimeLessFftBackend, StereoIr};
+use aurelia_host::{Command, Controller, Engine, StereoIr, TimeLessFftBackend};
 use rtconv_simd::fft::Backend as SimdBackend;
 
 const FS: f64 = 48_000.0;
 
 fn tone(n: usize, freq: f64, amp: f64) -> Vec<f32> {
-    (0..n).map(|i| (amp * (core::f64::consts::TAU * freq * i as f64 / FS).sin()) as f32).collect()
+    (0..n)
+        .map(|i| (amp * (core::f64::consts::TAU * freq * i as f64 / FS).sin()) as f32)
+        .collect()
 }
 
 fn send(ctl: &mut Controller, command: Command) {
@@ -40,7 +41,11 @@ fn tap(delay: usize, gain: f32) -> Vec<f32> {
 }
 
 fn param(stage: Stage, name: &str, value: f32) -> Command {
-    Command::Param { stage, index: stage.param_index(name).unwrap(), value }
+    Command::Param {
+        stage,
+        index: stage.param_index(name).unwrap(),
+        value,
+    }
 }
 
 fn all_on() -> CoreParams {
@@ -64,9 +69,21 @@ fn all_on() -> CoreParams {
 
 #[test]
 fn commands_have_exactly_the_effect_of_the_direct_calls() {
-    let ir: Vec<f32> = (0..3_000).map(|i| (-(i as f32) / 400.0).exp() * (i as f32 * 0.7).sin() * 0.1).collect();
-    let bands = [EqBand { enabled: true, freq_hz: 12_000.0, gain_db: 5.0, family: FilterFamily::Matched, ..EqBand::default() }];
-    let band = CompressorBand { threshold_db: -33.0, ratio: 3.0, ..CompressorBand::default() };
+    let ir: Vec<f32> = (0..3_000)
+        .map(|i| (-(i as f32) / 400.0).exp() * (i as f32 * 0.7).sin() * 0.1)
+        .collect();
+    let bands = [EqBand {
+        enabled: true,
+        freq_hz: 12_000.0,
+        gain_db: 5.0,
+        family: FilterFamily::Matched,
+        ..EqBand::default()
+    }];
+    let band = CompressorBand {
+        threshold_db: -33.0,
+        ratio: 3.0,
+        ..CompressorBand::default()
+    };
 
     let (mut engine, mut ctl) = Engine::new(FS);
     let mut bank = ParametricEqBank::new();
@@ -88,9 +105,19 @@ fn commands_have_exactly_the_effect_of_the_direct_calls() {
         param(Stage::Compressor, "mid ratio", 3.0),
         param(Stage::Compressor, "attack", 3.0),
         param(Stage::Compressor, "release", 90.0),
-        Command::Leveler { target_lufs: -20.0, max_boost_db: 8.0 },
-        Command::Limiter { ceiling_db: -3.0, release_ms: 80.0, lookahead_ms: 4.0 },
-        Command::Dither { bits: 16, profile: DitherProfile::FlatTpdf },
+        Command::Leveler {
+            target_lufs: -20.0,
+            max_boost_db: 8.0,
+        },
+        Command::Limiter {
+            ceiling_db: -3.0,
+            release_ms: 80.0,
+            lookahead_ms: 4.0,
+        },
+        Command::Dither {
+            bits: 16,
+            profile: DitherProfile::FlatTpdf,
+        },
         Command::ImpulseResponse(Some(Box::new(StereoIr::new(&ir, &ir).unwrap()))),
     ] {
         send(&mut ctl, command);
@@ -122,7 +149,10 @@ fn commands_have_exactly_the_effect_of_the_direct_calls() {
     let (mut tl, mut tr) = (vec![0.0f32; 256], vec![0.0f32; 256]);
     for (a, b) in l.chunks_mut(192).zip(r.chunks_mut(192)) {
         core.process_f32_planar::<TimeLessFftBackend, aurelia_core::BypassLiveNode>(
-            a, b, Some((&mut ca, &mut cb, &mut tl, &mut tr)), None,
+            a,
+            b,
+            Some((&mut ca, &mut cb, &mut tl, &mut tr)),
+            None,
         );
     }
     assert!(el == l && er == r, "engine and core disagree");
@@ -137,12 +167,19 @@ fn commands_have_exactly_the_effect_of_the_direct_calls() {
 
 #[test]
 fn replacing_the_impulse_response_while_playing_does_not_click() {
-    let convolver_only = CoreParams { stages: StageSet::of(&[Stage::Convolver]), limiter_enabled: false, ..CoreParams::default() };
+    let convolver_only = CoreParams {
+        stages: StageSet::of(&[Stage::Convolver]),
+        limiter_enabled: false,
+        ..CoreParams::default()
+    };
     let render = |block: usize, swap: bool| {
         let (mut engine, mut ctl) = Engine::new(FS);
         send(&mut ctl, Command::Params(convolver_only));
         let a = tap(0, 0.8);
-        send(&mut ctl, Command::ImpulseResponse(Some(Box::new(StereoIr::new(&a, &a).unwrap()))));
+        send(
+            &mut ctl,
+            Command::ImpulseResponse(Some(Box::new(StereoIr::new(&a, &a).unwrap()))),
+        );
         let mut l = tone(19_200, 200.0, 0.5);
         let mut r = l.clone();
         let (head_l, tail_l) = l.split_at_mut(9_600);
@@ -150,20 +187,36 @@ fn replacing_the_impulse_response_while_playing_does_not_click() {
         run(&mut engine, head_l, head_r, block);
         if swap {
             let b = tap(100, -0.8);
-            send(&mut ctl, Command::ImpulseResponse(Some(Box::new(StereoIr::new(&b, &b).unwrap()))));
+            send(
+                &mut ctl,
+                Command::ImpulseResponse(Some(Box::new(StereoIr::new(&b, &b).unwrap()))),
+            );
         }
         run(&mut engine, tail_l, tail_r, block);
         l
     };
-    let step = |y: &[f32]| y[1_000..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    let step = |y: &[f32]| {
+        y[1_000..]
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max)
+    };
     let swapped = render(192, true);
-    println!("IR swap: largest step {:.4} against {:.4} when steady", step(&swapped), step(&render(192, false)));
+    println!(
+        "IR swap: largest step {:.4} against {:.4} when steady",
+        step(&swapped),
+        step(&render(192, false))
+    );
     assert!(step(&swapped) < 1.1 * step(&render(192, false)));
     // The new response is in force once the crossfade is over and the chain's delay has passed.
     let input = tone(19_200, 200.0, 0.5);
     let late = 280;
     for i in 12_500..19_200 {
-        assert!((swapped[i] + 0.8 * input[i - 100 - late]).abs() < 1e-3, "sample {i}: {}", swapped[i]);
+        assert!(
+            (swapped[i] + 0.8 * input[i - 100 - late]).abs() < 1e-3,
+            "sample {i}: {}",
+            swapped[i]
+        );
     }
     // Never silent on the way: from one response straight into the other.
     for period in swapped[late + 240..].as_chunks::<240>().0 {
@@ -186,11 +239,20 @@ fn dragging_the_convolver_in_the_engine_leaves_no_hole() {
     let (mut engine, mut ctl) = Engine::new(FS);
     let ir = tap(0, 2.0);
     send(&mut ctl, Command::Params(params));
-    send(&mut ctl, Command::ImpulseResponse(Some(Box::new(StereoIr::new(&ir, &ir).unwrap()))));
+    send(
+        &mut ctl,
+        Command::ImpulseResponse(Some(Box::new(StereoIr::new(&ir, &ir).unwrap()))),
+    );
     let mut l = tone(19_200, 200.0, 0.3);
     let mut r = l.clone();
     run(&mut engine, &mut l[..9_600], &mut r[..9_600], 192);
-    send(&mut ctl, Command::Params(CoreParams { order: params.order.moved(2, 7), ..params }));
+    send(
+        &mut ctl,
+        Command::Params(CoreParams {
+            order: params.order.moved(2, 7),
+            ..params
+        }),
+    );
     run(&mut engine, &mut l[9_600..], &mut r[9_600..], 192);
     let late = ctl.latency_samples();
     assert_eq!(late, 280);
@@ -205,7 +267,10 @@ fn dragging_the_convolver_in_the_engine_leaves_no_hole() {
 fn the_controller_reads_the_latency_the_chain_has_now() {
     let (mut engine, mut ctl) = Engine::new(FS);
     assert_eq!(ctl.latency_samples(), 280);
-    let on = CoreParams { stages: StageSet::of(&[Stage::Compressor]), ..CoreParams::default() };
+    let on = CoreParams {
+        stages: StageSet::of(&[Stage::Compressor]),
+        ..CoreParams::default()
+    };
     let (mut left, mut right) = ([0.0f32; 192], [0.0f32; 192]);
     for (command, late) in [
         (Command::Params(on), 280),
@@ -221,7 +286,11 @@ fn the_controller_reads_the_latency_the_chain_has_now() {
 /// A 200 Hz tone of 0.3 through `stage`, `change` sent at its crest: the output once under way.
 fn changed_at_a_crest(stages: &[Stage], before: Vec<Command>, change: Command) -> Vec<f32> {
     let (mut engine, mut ctl) = Engine::new(FS);
-    let params = CoreParams { stages: StageSet::of(stages), limiter_enabled: false, ..CoreParams::default() };
+    let params = CoreParams {
+        stages: StageSet::of(stages),
+        limiter_enabled: false,
+        ..CoreParams::default()
+    };
     send(&mut ctl, Command::Params(params));
     before.into_iter().for_each(|command| send(&mut ctl, command));
     let mut l = tone(28_800, 200.0, 0.3);
@@ -264,7 +333,11 @@ fn the_first_program_is_crossfaded_in() {
 #[test]
 fn a_response_with_a_delay_of_its_own_is_switched_on_without_a_hole() {
     // 50 ms, as a long linear-phase filter would have: ten periods, so it lines up again.
-    let params = CoreParams { stages: StageSet::of(&[Stage::Convolver]), limiter_enabled: false, ..CoreParams::default() };
+    let params = CoreParams {
+        stages: StageSet::of(&[Stage::Convolver]),
+        limiter_enabled: false,
+        ..CoreParams::default()
+    };
     let heard = changed_at_a_crest(&[], vec![impulse_response(&tap(2_400, 1.0))], Command::Params(params));
     assert_comes_in_smoothly(&heard, 0.3);
 }
@@ -312,17 +385,51 @@ fn replaced_objects_are_handed_back_and_dropped_on_the_control_thread() {
         to_audio.send(()).unwrap();
         done.recv().unwrap()
     };
-    send(&mut ctl, Command::Params(CoreParams { stages: StageSet::of(&[Stage::Live]), limiter_enabled: false, ..CoreParams::default() }));
-    send(&mut ctl, Command::LiveNode(Some(Box::new(Tattle(0.5, dropped_tx.clone())))));
+    send(
+        &mut ctl,
+        Command::Params(CoreParams {
+            stages: StageSet::of(&[Stage::Live]),
+            limiter_enabled: false,
+            ..CoreParams::default()
+        }),
+    );
+    send(
+        &mut ctl,
+        Command::LiveNode(Some(Box::new(Tattle(0.5, dropped_tx.clone())))),
+    );
     block();
     assert_eq!(block(), 0.25);
-    send(&mut ctl, Command::LiveParam { name: "gain".into(), value: 2.0 });
-    send(&mut ctl, Command::LiveParam { name: "no such".into(), value: 9.0 });
-    send(&mut ctl, Command::LiveParam { name: "gain".into(), value: f64::NAN });
+    send(
+        &mut ctl,
+        Command::LiveParam {
+            name: "gain".into(),
+            value: 2.0,
+        },
+    );
+    send(
+        &mut ctl,
+        Command::LiveParam {
+            name: "no such".into(),
+            value: 9.0,
+        },
+    );
+    send(
+        &mut ctl,
+        Command::LiveParam {
+            name: "gain".into(),
+            value: f64::NAN,
+        },
+    );
     assert_eq!(block(), 1.0);
-    send(&mut ctl, Command::LiveNode(Some(Box::new(Tattle(3.0, dropped_tx.clone())))));
+    send(
+        &mut ctl,
+        Command::LiveNode(Some(Box::new(Tattle(3.0, dropped_tx.clone())))),
+    );
     assert_eq!(block(), 1.5, "new node, once the fade has passed");
-    assert!(dropped.try_recv().is_err(), "the old node must not be dropped on the audio thread");
+    assert!(
+        dropped.try_recv().is_err(),
+        "the old node must not be dropped on the audio thread"
+    );
     ctl.collect();
     assert_eq!(dropped.try_recv(), Ok(thread::current().id()));
     send(&mut ctl, Command::LiveNode(None));
@@ -345,7 +452,13 @@ fn a_full_queue_gives_the_command_back() {
         assert!(accepted <= 10_000);
     };
     assert!(accepted >= 64, "{accepted}");
-    assert!(matches!(rejected, Command::Param { stage: Stage::Reverb, .. }));
+    assert!(matches!(
+        rejected,
+        Command::Param {
+            stage: Stage::Reverb,
+            ..
+        }
+    ));
     drop(engine);
     assert!(ctl.send(rejected).is_err());
 }

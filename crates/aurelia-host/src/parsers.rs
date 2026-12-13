@@ -61,14 +61,16 @@ pub fn design_minimum_phase_fir(fs: f32, ir_len: usize, nodes: &[EqNode]) -> Vec
     }
 
     let mut cepstrum = vec![0.0f64; fft_len];
-    fft.try_backward_soa_normalized(&re, &im, &mut cepstrum).expect("buffers sized from the plan");
+    fft.try_backward_soa_normalized(&re, &im, &mut cepstrum)
+        .expect("buffers sized from the plan");
     // Fold the anticausal half onto the causal one.
     for v in &mut cepstrum[1..half] {
         *v *= 2.0;
     }
     cepstrum[half + 1..].fill(0.0);
 
-    fft.try_forward_soa(&cepstrum, &mut re, &mut im).expect("buffers sized from the plan");
+    fft.try_forward_soa(&cepstrum, &mut re, &mut im)
+        .expect("buffers sized from the plan");
     for (r, i) in re.iter_mut().zip(im.iter_mut()) {
         let magnitude = libm::exp(*r);
         let (s, c) = libm::sincos(*i);
@@ -78,7 +80,8 @@ pub fn design_minimum_phase_fir(fs: f32, ir_len: usize, nodes: &[EqNode]) -> Vec
     im[bins - 1] = 0.0;
 
     let mut ir = vec![0.0f64; fft_len];
-    fft.try_backward_soa_normalized(&re, &im, &mut ir).expect("buffers sized from the plan");
+    fft.try_backward_soa_normalized(&re, &im, &mut ir)
+        .expect("buffers sized from the plan");
     let len = ir_len.min(half);
     // A half-Hann over the last quarter: truncating at full height would ripple the magnitude.
     let taper = len / 4;
@@ -99,13 +102,19 @@ fn interp_log_db(nodes: &[EqNode], freq: f32) -> f32 {
     if freq >= last.freq_hz {
         return last.gain_db;
     }
-    let pos = nodes
-        .partition_point(|n| n.freq_hz < freq)
-        .clamp(1, nodes.len() - 1);
+    let pos = nodes.partition_point(|n| n.freq_hz < freq).clamp(1, nodes.len() - 1);
     let a = nodes[pos - 1];
     let b = nodes[pos];
-    let la = if a.freq_hz < 2.0 { a.freq_hz } else { libm::logf(a.freq_hz) };
-    let lb = if b.freq_hz < 2.0 { b.freq_hz } else { libm::logf(b.freq_hz) };
+    let la = if a.freq_hz < 2.0 {
+        a.freq_hz
+    } else {
+        libm::logf(a.freq_hz)
+    };
+    let lb = if b.freq_hz < 2.0 {
+        b.freq_hz
+    } else {
+        libm::logf(b.freq_hz)
+    };
     let lf = if freq < 2.0 { freq } else { libm::logf(freq) };
     let denom = lb - la;
     if denom.abs() < 1e-9 {

@@ -6,10 +6,9 @@
 #![forbid(unsafe_code)]
 
 use aurelia_core::{
-    AnalogSaturator, AureliaCore, BiquadQ31, Bs2bCrossfeed, Bs2bPreset, BypassLiveNode,
-    DitherProfile, EqBand, EqMode, FdnReverb, FilterFamily, FilterOrder, HybridNupcConvolver,
-    ParametricEqBank, StereoDither, StereoWidener, TruePeakLimiter, core_workspace_len, fdn_workspace_len,
-    hadamard8_in_place, householder_in_place,
+    AnalogSaturator, AureliaCore, BiquadQ31, Bs2bCrossfeed, Bs2bPreset, BypassLiveNode, DitherProfile, EqBand, EqMode,
+    FdnReverb, FilterFamily, FilterOrder, HybridNupcConvolver, ParametricEqBank, StereoDither, StereoWidener,
+    TruePeakLimiter, core_workspace_len, fdn_workspace_len, hadamard8_in_place, householder_in_place,
 };
 use rtconv_simd::fft::{Backend as SimdBackend, MicroFft};
 
@@ -21,8 +20,7 @@ fn measure_sine_gain_db(mut process: impl FnMut(&mut [f32], &mut [f32]), fs: f64
     let mut r = l.clone();
     process(&mut l, &mut r);
     let half = &l[n / 2..];
-    let rms = (half.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / (half.len() as f64))
-        .sqrt();
+    let rms = (half.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / (half.len() as f64)).sqrt();
     20.0 * (rms / core::f64::consts::FRAC_1_SQRT_2).max(1e-12).log10()
 }
 
@@ -94,9 +92,26 @@ fn aurelia_eq_butterworth_12th_order_and_rbj_allpass() {
     let sos = eq.configure_bands(fs, &bands);
     assert_eq!(sos, 9);
 
-    let g100 = measure_sine_gain_db(|l, r| { eq.reset(); eq.process_in_place(l, r); }, fs, 100.0);
-    let g1k = measure_sine_gain_db(|l, r| { eq.reset(); eq.process_in_place(l, r); }, fs, 1000.0);
-    assert!(g100 < -65.0, "12th-order HPF expected ~-72 dB at 100 Hz, got {g100:.2} dB");
+    let g100 = measure_sine_gain_db(
+        |l, r| {
+            eq.reset();
+            eq.process_in_place(l, r);
+        },
+        fs,
+        100.0,
+    );
+    let g1k = measure_sine_gain_db(
+        |l, r| {
+            eq.reset();
+            eq.process_in_place(l, r);
+        },
+        fs,
+        1000.0,
+    );
+    assert!(
+        g100 < -65.0,
+        "12th-order HPF expected ~-72 dB at 100 Hz, got {g100:.2} dB"
+    );
     assert!((g1k - 4.0).abs() < 0.35, "1 kHz peak expected +4.0 dB, got {g1k:.2} dB");
 }
 
@@ -281,11 +296,7 @@ fn hot_noise(n: usize) -> Vec<f32> {
     let h: Vec<f32> = (0..127)
         .map(|k| {
             let t = f64::from(k) - 63.0;
-            let s = if t == 0.0 {
-                0.8
-            } else {
-                (0.8 * PI * t).sin() / (PI * t)
-            };
+            let s = if t == 0.0 { 0.8 } else { (0.8 * PI * t).sin() / (PI * t) };
             (s * (0.54 + 0.46 * (PI * t / 64.0).cos())) as f32
         })
         .collect();
@@ -300,10 +311,7 @@ fn true_peak_meter_agrees_with_independent_oversampling() {
         let mut x = sine(4096, 48_000.0, freq, 1.0, 0.4);
         fade(&mut x);
         let err = f64::from(TruePeakLimiter::measure_true_peak_db(&x)) - reference_true_peak_db(&x);
-        assert!(
-            err.abs() < 0.2,
-            "BS.1770 meter error at {freq} Hz: {err:+.2} dB"
-        );
+        assert!(err.abs() < 0.2, "BS.1770 meter error at {freq} Hz: {err:+.2} dB");
     }
 }
 
@@ -341,12 +349,7 @@ fn widener_unity_width_keeps_mono_flat_through_bass_crossover() {
         let x = sine(48_000, fs, freq, 0.5, 0.0);
         let (mut l, mut r) = (x.clone(), x.clone());
         w.process_in_place(&mut l, &mut r);
-        let p = |v: &[f32]| {
-            v[24_000..]
-                .iter()
-                .map(|&s| f64::from(s).powi(2))
-                .sum::<f64>()
-        };
+        let p = |v: &[f32]| v[24_000..].iter().map(|&s| f64::from(s).powi(2)).sum::<f64>();
         let db = 10.0 * (p(&l) / p(&x)).log10();
         assert!(db.abs() < 0.05, "widener at {freq} Hz: {db:+.2} dB");
     }
@@ -356,11 +359,7 @@ fn widener_unity_width_keeps_mono_flat_through_bass_crossover() {
 fn bessel_keeps_minus_3db_at_cutoff_near_nyquist() {
     let fs = 48_000.0;
     for mode in [EqMode::Lowpass, EqMode::Highpass] {
-        for order in [
-            FilterOrder::Order2,
-            FilterOrder::Order4,
-            FilterOrder::Order6,
-        ] {
+        for order in [FilterOrder::Order2, FilterOrder::Order4, FilterOrder::Order6] {
             for freq_hz in [100.0, 8000.0, 15_000.0] {
                 let mut eq = ParametricEqBank::new();
                 eq.configure_bands(
@@ -375,10 +374,7 @@ fn bessel_keeps_minus_3db_at_cutoff_near_nyquist() {
                     }],
                 );
                 let db = 20.0 * eq.combined_magnitude_at(fs, freq_hz).log10();
-                assert!(
-                    (db + 3.01).abs() < 0.05,
-                    "{mode:?} {order:?} {freq_hz} Hz: {db:.2} dB"
-                );
+                assert!((db + 3.01).abs() < 0.05, "{mode:?} {order:?} {freq_hz} Hz: {db:.2} dB");
             }
         }
     }
@@ -411,10 +407,7 @@ fn eq_low_frequency_bell_is_accurate_and_quiet_at_192k() {
     let amp = a.hypot(b);
     let gain_db = 20.0 * (amp / 0.1).log10();
     let noise_db = 10.0 * (residual / (amp * amp / 2.0)).log10();
-    assert!(
-        (gain_db - 12.0).abs() < 0.02,
-        "20 Hz bell gain {gain_db:.3} dB"
-    );
+    assert!((gain_db - 12.0).abs() < 0.02, "20 Hz bell gain {gain_db:.3} dB");
     assert!(noise_db < -110.0, "20 Hz bell THD+N {noise_db:.1} dB");
 }
 
@@ -443,10 +436,7 @@ fn q31_biquad_survives_full_scale_and_coefficients_above_two() {
         let yf = (c[0] * xf + c[1] * x1 + c[2] * x2 - c[3] * y1 - c[4] * y2)
             .round()
             .clamp(f64::from(i32::MIN), f64::from(i32::MAX));
-        assert!(
-            (f64::from(y) - yf).abs() < 16.0,
-            "Q31 diverged: {y} vs {yf}"
-        );
+        assert!((f64::from(y) - yf).abs() < 16.0, "Q31 diverged: {y} vs {yf}");
         (x2, x1, y2, y1) = (x1, xf, y1, f64::from(y));
     }
 }
@@ -503,10 +493,7 @@ fn gesemann_shapers_lower_noise_where_hearing_is_most_sensitive() {
             total
         };
         let db = 10.0 * (band_power(profile) / band_power(DitherProfile::FlatTpdf)).log10();
-        assert!(
-            db < -15.0,
-            "{profile:?}: 3-4 kHz noise vs flat TPDF {db:+.1} dB"
-        );
+        assert!(db < -15.0, "{profile:?}: 3-4 kHz noise vs flat TPDF {db:+.1} dB");
     }
 }
 
@@ -520,15 +507,9 @@ fn stateful_stages_recover_after_a_non_finite_sample() {
     d.process_in_place(&mut l2, &mut r2);
     let (mut l, mut r) = (vec![0.1f32; 512], vec![0.1f32; 512]);
     cf.process_in_place(&mut l, &mut r);
-    assert!(
-        l.iter().chain(&r).all(|v| v.is_finite()),
-        "crossfeed stayed poisoned"
-    );
+    assert!(l.iter().chain(&r).all(|v| v.is_finite()), "crossfeed stayed poisoned");
     d.process_in_place(&mut l, &mut r);
-    assert!(
-        l.iter().chain(&r).all(|v| v.is_finite()),
-        "dither stayed poisoned"
-    );
+    assert!(l.iter().chain(&r).all(|v| v.is_finite()), "dither stayed poisoned");
 }
 
 #[test]
@@ -565,9 +546,7 @@ fn core_processes_whole_block_when_scratch_is_shorter() {
     (l, r) = (vec![1 << 28; late + 300], vec![1 << 28; late + 300]);
     // A switch fades while audio runs; after a reset it applies from the first sample.
     core.reset();
-    core.process_q31_planar::<MicroFft, BypassLiveNode>(
-        &mut l, &mut r, &mut sl, &mut sr, None, None,
-    );
+    core.process_q31_planar::<MicroFft, BypassLiveNode>(&mut l, &mut r, &mut sl, &mut sr, None, None);
     assert!(
         l[late..].iter().chain(&r[late..]).all(|&v| v == 1 << 27),
         "tail of the block bypassed the chain"
@@ -583,12 +562,7 @@ fn core_uses_flat_tpdf_when_no_shaper_matches_the_sample_rate() {
     core.params.dither_enabled = true;
     let (mut l, mut r) = (vec![0.0f32; 32_768], vec![0.0f32; 32_768]);
     core.process_f32_planar::<MicroFft, BypassLiveNode>(&mut l, &mut r, None, None);
-    let rms = (l
-        .iter()
-        .map(|&v| (f64::from(v) * 8_388_608.0).powi(2))
-        .sum::<f64>()
-        / 32_768.0)
-        .sqrt();
+    let rms = (l.iter().map(|&v| (f64::from(v) * 8_388_608.0).powi(2)).sum::<f64>() / 32_768.0).sqrt();
     assert!((rms - 0.5).abs() < 0.03, "96 kHz dither rms {rms:.3} LSB");
 }
 

@@ -9,8 +9,8 @@ use core::f64::consts::PI;
 
 use aurelia_core::eq::{EqBand, EqMode, FilterFamily, FilterOrder, ParametricEqBank};
 use aurelia_host::{
-    ArbitraryPhaseSpec, FirWindow, WlsError, design_eq_arbitrary_phase_fir,
-    design_eq_minimum_phase_fir, fit_wls_type1_qr,
+    ArbitraryPhaseSpec, FirWindow, WlsError, design_eq_arbitrary_phase_fir, design_eq_minimum_phase_fir,
+    fit_wls_type1_qr,
 };
 
 const FS: f64 = 48_000.0;
@@ -139,22 +139,13 @@ fn wls_rejects_invalid_input() {
     let mut negative = ones.clone();
     negative[3] = -1.0;
     let invalid = |r: Result<_, WlsError>| matches!(r, Err(WlsError::InvalidInput(_)));
-    assert!(invalid(fit_wls_type1_qr(
-        &omega, &nan, &ones, 63, None, None
-    )));
-    assert!(invalid(fit_wls_type1_qr(
-        &nan, &ones, &ones, 63, None, None
-    )));
-    assert!(invalid(fit_wls_type1_qr(
-        &omega, &ones, &negative, 63, None, None
-    )));
+    assert!(invalid(fit_wls_type1_qr(&omega, &nan, &ones, 63, None, None)));
+    assert!(invalid(fit_wls_type1_qr(&nan, &ones, &ones, 63, None, None)));
+    assert!(invalid(fit_wls_type1_qr(&omega, &ones, &negative, 63, None, None)));
     for limit in [f64::NAN, 0.0] {
         for (bytes, flops) in [(Some(limit), None), (None, Some(limit))] {
             let r = fit_wls_type1_qr(&omega, &ones, &ones, 63, bytes, flops);
-            assert!(
-                matches!(r, Err(WlsError::ResourceLimitExceeded(_))),
-                "limit {limit}"
-            );
+            assert!(matches!(r, Err(WlsError::ResourceLimitExceeded(_))), "limit {limit}");
         }
     }
 }

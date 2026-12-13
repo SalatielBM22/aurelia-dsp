@@ -46,7 +46,13 @@ pub(crate) struct Smoother {
 impl Smoother {
     pub(crate) fn new(fs: f64) -> Self {
         let samples = ((fs * RAMP_SECONDS) as u32).max(1);
-        let idle = Ramp { stage: Stage::ALL[0], index: 0, from: 0.0, to: 0.0, tick: 0 };
+        let idle = Ramp {
+            stage: Stage::ALL[0],
+            index: 0,
+            from: 0.0,
+            to: 0.0,
+            tick: 0,
+        };
         Self {
             ramps: [idle; CONTROLS],
             len: 0,
@@ -58,7 +64,9 @@ impl Smoother {
     }
 
     fn position(&self, stage: Stage, index: usize) -> Option<usize> {
-        self.ramps[..self.len].iter().position(|r| r.stage == stage && r.index == index)
+        self.ramps[..self.len]
+            .iter()
+            .position(|r| r.stage == stage && r.index == index)
     }
 
     fn cancel(&mut self, stage: Stage, index: usize) {
@@ -83,7 +91,12 @@ pub(crate) struct GainRamp {
 
 impl GainRamp {
     const fn at(gain: f32) -> Self {
-        Self { now: gain, target: gain, step: 0.0, left: 0 }
+        Self {
+            now: gain,
+            target: gain,
+            step: 0.0,
+            left: 0,
+        }
     }
 }
 
@@ -107,7 +120,13 @@ impl AureliaCore<'_> {
             return true;
         };
         if ramped {
-            let ramp = Ramp { stage, index, from: module.get(index), to: value, tick: 0 };
+            let ramp = Ramp {
+                stage,
+                index,
+                from: module.get(index),
+                to: value,
+                tick: 0,
+            };
             let smoother = &mut self.smoother;
             match smoother.position(stage, index) {
                 Some(at) => smoother.ramps[at] = ramp,
@@ -153,7 +172,11 @@ impl AureliaCore<'_> {
         if moving && self.smoother.phase == 0 {
             self.tick();
         }
-        let len = if moving { rest.min(TICK - self.smoother.phase) } else { rest };
+        let len = if moving {
+            rest.min(TICK - self.smoother.phase)
+        } else {
+            rest
+        };
         self.smoother.phase = (self.smoother.phase + len % TICK) % TICK;
         len
     }
@@ -163,9 +186,19 @@ impl AureliaCore<'_> {
         let mut at = 0;
         while at < self.smoother.len {
             self.smoother.ramps[at].tick += 1;
-            let Ramp { stage, index, from, to, tick } = self.smoother.ramps[at];
+            let Ramp {
+                stage,
+                index,
+                from,
+                to,
+                tick,
+            } = self.smoother.ramps[at];
             let arrived = tick >= ticks;
-            let value = if arrived { to } else { from + (to - from) * (tick as f32 / ticks as f32) };
+            let value = if arrived {
+                to
+            } else {
+                from + (to - from) * (tick as f32 / ticks as f32)
+            };
             if let Some(module) = self.module_mut(stage) {
                 module.set(index, value);
             }

@@ -412,25 +412,13 @@ impl TptSvfStereo {
             EqMode::HighShelf => {
                 let g = g0 * libm::sqrt(a_amp);
                 let k = 1.0 / q;
-                (
-                    g,
-                    k,
-                    a_amp * a_amp,
-                    k * (1.0 - a_amp) * a_amp,
-                    1.0 - a_amp * a_amp,
-                )
+                (g, k, a_amp * a_amp, k * (1.0 - a_amp) * a_amp, 1.0 - a_amp * a_amp)
             }
             EqMode::TiltShelf => {
                 let g = g0 * libm::sqrt(a_amp);
                 let k = 1.0 / q;
                 let inv = 1.0 / a_amp;
-                (
-                    g,
-                    k,
-                    a_amp,
-                    k * (1.0 - a_amp),
-                    inv * (1.0 - a_amp * a_amp),
-                )
+                (g, k, a_amp, k * (1.0 - a_amp), inv * (1.0 - a_amp * a_amp))
             }
             EqMode::Allpass1 | EqMode::Bypass => (0.0, 1.0, 1.0, 0.0, 0.0),
         };
@@ -534,15 +522,7 @@ impl ParametricEqBank {
         }
     }
 
-    pub fn set_band(
-        &mut self,
-        index: usize,
-        fs: f64,
-        mode: EqMode,
-        freq_hz: f64,
-        q: f64,
-        gain_db: f64,
-    ) {
+    pub fn set_band(&mut self, index: usize, fs: f64, mode: EqMode, freq_hz: f64, q: f64, gain_db: f64) {
         if index < MAX_EQ_BANDS {
             self.finish_glide();
             self.bands[index].set_params(fs, mode, freq_hz, q, gain_db);
@@ -570,11 +550,7 @@ impl ParametricEqBank {
                             if idx >= MAX_EQ_BANDS {
                                 break;
                             }
-                            let q_k = if sections == 1 {
-                                b.q
-                            } else {
-                                b.order.butterworth_q(k)
-                            };
+                            let q_k = if sections == 1 { b.q } else { b.order.butterworth_q(k) };
                             self.bands[idx].set_params(fs, b.mode, b.freq_hz, q_k, 0.0);
                             idx += 1;
                         }
@@ -731,16 +707,13 @@ pub struct BiquadQ31 {
 
 impl BiquadQ31 {
     pub fn from_f64_coeffs(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Self {
-        let largest = [b0, b1, b2, a1, a2]
-            .iter()
-            .fold(0.0f64, |m, &v| m.max(libm::fabs(v)));
+        let largest = [b0, b1, b2, a1, a2].iter().fold(0.0f64, |m, &v| m.max(libm::fabs(v)));
         let mut frac_bits = 30u32;
         while frac_bits > 0 && largest * (1u64 << frac_bits) as f64 > i32::MAX as f64 {
             frac_bits -= 1;
         }
         let quantize = |v: f64| -> i32 {
-            (libm::round(v * (1u64 << frac_bits) as f64) as i64)
-                .clamp(i32::MIN as i64, i32::MAX as i64) as i32
+            (libm::round(v * (1u64 << frac_bits) as f64) as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32
         };
         Self {
             b0: quantize(b0),
@@ -766,8 +739,7 @@ impl BiquadQ31 {
         let numerator = forward(self.b0, x) + forward(self.b1, self.x1) + forward(self.b2, self.x2);
         let acc = (numerator << 32) + back(self.a1, self.y1) + back(self.a2, self.y2);
         let half = (1i128 << self.frac_bits) >> 1;
-        let y = ((acc + half) >> self.frac_bits)
-            .clamp(i128::from(i32::MIN) << 32, i128::from(i32::MAX) << 32) as i64;
+        let y = ((acc + half) >> self.frac_bits).clamp(i128::from(i32::MIN) << 32, i128::from(i32::MAX) << 32) as i64;
         self.x2 = self.x1;
         self.x1 = x;
         self.y2 = self.y1;

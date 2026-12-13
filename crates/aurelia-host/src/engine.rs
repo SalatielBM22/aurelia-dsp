@@ -54,7 +54,12 @@ impl Borrower for Core {
 
 /// Where the loudest tap of either response sits: what a linear-phase filter delays by.
 fn main_delay(left: &[f32], right: &[f32]) -> usize {
-    let peak = |ir: &[f32]| ir.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).map_or((0, 0.0), |(i, v)| (i, v.abs()));
+    let peak = |ir: &[f32]| {
+        ir.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .map_or((0, 0.0), |(i, v)| (i, v.abs()))
+    };
     let (a, b) = (peak(left), peak(right));
     if a.1 >= b.1 { a.0 } else { b.0 }
 }
@@ -79,9 +84,16 @@ impl StereoIr {
             let mut sizes = Vec::new();
             if ir.len() > DEFAULT_HEAD_LEN {
                 let plan = build_nupc_plan(ir.len(), DEFAULT_HEAD_LEN, CONVOLVER_BLOCK)?;
-                sizes.extend(plan.stages().iter().filter_map(|stage| FftSize::from_len(stage.fft_size).ok()));
+                sizes.extend(
+                    plan.stages()
+                        .iter()
+                        .filter_map(|stage| FftSize::from_len(stage.fft_size).ok()),
+                );
             }
-            Ok([TimeLessFftBackend::for_sizes(&sizes), TimeLessFftBackend::for_sizes(&sizes)])
+            Ok([
+                TimeLessFftBackend::for_sizes(&sizes),
+                TimeLessFftBackend::for_sizes(&sizes),
+            ])
         };
         let ([fft_left, spare_fft_left], [fft_right, spare_fft_right]) = (plans(left)?, plans(right)?);
         let size = |ir: &[f32], fft| {
@@ -108,7 +120,10 @@ impl StereoIr {
                 scratch_r,
             })
         })
-        .map(|pairs| Self { pairs, warm_up: main_delay(left, right) })
+        .map(|pairs| Self {
+            pairs,
+            warm_up: main_delay(left, right),
+        })
     }
 }
 
@@ -120,21 +135,38 @@ pub enum Command {
     /// A bank designed with [`ParametricEqBank::configure_bands`] at the engine's sample rate.
     Eq(Box<ParametricEqBank>),
     /// A control of a stage's module: `index` into [`Stage::params`].
-    Param { stage: Stage, index: usize, value: f32 },
-    Leveler { target_lufs: f32, max_boost_db: f32 },
+    Param {
+        stage: Stage,
+        index: usize,
+        value: f32,
+    },
+    Leveler {
+        target_lufs: f32,
+        max_boost_db: f32,
+    },
     /// Starts the loudness measurement over (a new track).
     ResetLoudness,
     /// Ceiling, release and lookahead can all be dragged without emptying the delay line: the
     /// limiter's delay is fixed by the sample rate, and the lookahead only sets how fast the gain
     /// comes down.
-    Limiter { ceiling_db: f32, release_ms: f32, lookahead_ms: f32 },
-    Dither { bits: u32, profile: DitherProfile },
+    Limiter {
+        ceiling_db: f32,
+        release_ms: f32,
+        lookahead_ms: f32,
+    },
+    Dither {
+        bits: u32,
+        profile: DitherProfile,
+    },
     /// Replaces (or removes) the convolver's response, crossfading from the old one to the new.
     ImpulseResponse(Option<Box<StereoIr>>),
     /// Replaces (or removes) the live node, the same way.
     LiveNode(Option<Box<dyn LiveDspNode + Send>>),
     /// A control of the live node, such as a Faust slider.
-    LiveParam { name: Box<str>, value: f64 },
+    LiveParam {
+        name: Box<str>,
+        value: f64,
+    },
 }
 
 /// What the engine is done with. Held only to be freed by the control thread.
@@ -183,7 +215,18 @@ impl Meters {
     }
 
     fn from_array(
-        [gr, a, b, c, leveler, momentary, short_term, integrated, peak_left, peak_right]: [f32; 10],
+        [
+            gr,
+            a,
+            b,
+            c,
+            leveler,
+            momentary,
+            short_term,
+            integrated,
+            peak_left,
+            peak_right,
+        ]: [f32; 10],
     ) -> Self {
         Self {
             limiter_gain_reduction_db: gr,
@@ -249,7 +292,9 @@ impl Controller {
         if self.commands.is_abandoned() {
             return Err(command);
         }
-        self.commands.push(command).map_err(|rtrb::PushError::Full(command)| command)
+        self.commands
+            .push(command)
+            .map_err(|rtrb::PushError::Full(command)| command)
     }
 
     /// Frees what the engine has handed back. [`Self::send`] does it too.
@@ -258,7 +303,9 @@ impl Controller {
     }
 
     pub fn meters(&self) -> Meters {
-        Meters::from_array(std::array::from_fn(|i| f32::from_bits(self.meters[i].load(Ordering::Relaxed))))
+        Meters::from_array(std::array::from_fn(|i| {
+            f32::from_bits(self.meters[i].load(Ordering::Relaxed))
+        }))
     }
 }
 
@@ -306,7 +353,16 @@ impl Engine {
             spectral_fft: TimeLessFftBackend::for_sizes(Compressor3::spectral_fft_size(fs).as_slice()),
         };
         engine.publish(&[], &[]);
-        Some((engine, Controller { fs, latency, commands, retired: retired_rx, meters }))
+        Some((
+            engine,
+            Controller {
+                fs,
+                latency,
+                commands,
+                retired: retired_rx,
+                meters,
+            },
+        ))
     }
 
     /// Processes one block of any length in place. No locks, no heap.
@@ -415,18 +471,24 @@ impl Engine {
                 Command::Param { stage, index, value } => {
                     core.set_param(stage, index, value);
                 }
-                Command::Leveler { target_lufs, max_boost_db } => {
+                Command::Leveler {
+                    target_lufs,
+                    max_boost_db,
+                } => {
                     core.leveler.set_params(target_lufs, max_boost_db);
                 }
                 Command::ResetLoudness => core.leveler.reset_meter(),
-                Command::Limiter { ceiling_db, release_ms, lookahead_ms } => {
+                Command::Limiter {
+                    ceiling_db,
+                    release_ms,
+                    lookahead_ms,
+                } => {
                     core.limiter.configure(fs, ceiling_db, release_ms, lookahead_ms);
                 }
                 Command::Dither { bits, profile } => core.dither = StereoDither::new(bits, profile),
-                Command::Eq(_)
-                | Command::ImpulseResponse(_)
-                | Command::LiveNode(_)
-                | Command::LiveParam { .. } => unreachable!("handled above"),
+                Command::Eq(_) | Command::ImpulseResponse(_) | Command::LiveNode(_) | Command::LiveParam { .. } => {
+                    unreachable!("handled above")
+                }
             }),
         }
     }
@@ -443,7 +505,11 @@ impl Engine {
         // The outgoing node's instance that was playing.
         let spare_live: Option<&mut dyn LiveDspNode> = match &mut self.old_live {
             Some(old) => {
-                if self.old_live_spare && old.twin().is_some() { old.twin() } else { Some(&mut **old) }
+                if self.old_live_spare && old.twin().is_some() {
+                    old.twin()
+                } else {
+                    Some(&mut **old)
+                }
             }
             None => None,
         };

@@ -12,8 +12,8 @@ use aurelia_host::{FaustBackend, FaustLiveNode};
 const LEN: usize = 256;
 
 fn run(source: &str) -> ([f32; LEN], [f32; LEN]) {
-    let mut node = FaustLiveNode::from_source("t", source, 48_000.0, 64, FaustBackend::Interp)
-        .unwrap_or_else(|e| panic!("{e:?}"));
+    let mut node =
+        FaustLiveNode::from_source("t", source, 48_000.0, 64, FaustBackend::Interp).unwrap_or_else(|e| panic!("{e:?}"));
     let (mut l, mut r) = ([0.5f32; LEN], [-0.25f32; LEN]);
     node.process_in_place(&mut l, &mut r);
     (l, r)

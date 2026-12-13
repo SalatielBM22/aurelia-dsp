@@ -128,7 +128,9 @@ impl<'a, const N: usize> Kernel<'a, N> {
 
     /// The node whose processor is being replaced.
     pub(crate) fn replacing(&self) -> Option<usize> {
-        self.moving.filter(|m| m.from == m.to).map(|m| usize::from(m.from[m.first]))
+        self.moving
+            .filter(|m| m.from == m.to)
+            .map(|m| usize::from(m.from[m.first]))
     }
 
     /// Samples left of the move or replacement under way.
@@ -154,13 +156,22 @@ impl<'a, const N: usize> Kernel<'a, N> {
             return Err(wait);
         }
         let Some(order) = self.order else { return Ok(false) };
-        let Some(at) = order.iter().position(|&other| usize::from(other) == node) else { return Ok(false) };
+        let Some(at) = order.iter().position(|&other| usize::from(other) == node) else {
+            return Ok(false);
+        };
         self.old_lines[node].copy_from(&self.lines[node]);
         self.settle[node] = settle;
         // Heard before, heard still.
         self.slots[node] = self.full(node);
         let len = self.fade + self.lines[node].len() + settle + self.fade;
-        self.moving = Some(Move { from: order, to: order, first: at, last: at, progress: 0, len });
+        self.moving = Some(Move {
+            from: order,
+            to: order,
+            first: at,
+            last: at,
+            progress: 0,
+            len,
+        });
         Ok(true)
     }
 
@@ -187,7 +198,14 @@ impl<'a, const N: usize> Kernel<'a, N> {
     }
 
     /// Runs one block of any length through the nodes in `asked` order, those in `on` switched on.
-    pub(crate) fn process(&mut self, rack: &mut impl Rack, asked: [u8; N], on: u16, left: &mut [f32], right: &mut [f32]) {
+    pub(crate) fn process(
+        &mut self,
+        rack: &mut impl Rack,
+        asked: [u8; N],
+        on: u16,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) {
         if self.order.is_none() {
             // The first block: everything as asked for, at once.
             for node in 0..N {
@@ -265,7 +283,14 @@ impl<'a, const N: usize> Kernel<'a, N> {
             self.take_up(rack, node);
             self.slots[node] = self.full(node);
             let len = self.fade + self.lines[node].len() + self.settle[node] + self.fade;
-            self.moving = Some(Move { from: order, to: order, first: at, last: at, progress: 0, len });
+            self.moving = Some(Move {
+                from: order,
+                to: order,
+                first: at,
+                last: at,
+                progress: 0,
+                len,
+            });
             return;
         }
     }
@@ -284,7 +309,9 @@ impl<'a, const N: usize> Kernel<'a, N> {
             return;
         }
         let differs = |i: &usize| order[*i] != asked[*i];
-        let (Some(first), Some(last)) = ((0..N).find(differs), (0..N).rfind(differs)) else { return };
+        let (Some(first), Some(last)) = ((0..N).find(differs), (0..N).rfind(differs)) else {
+            return;
+        };
         let stretch = order[first..=last].iter().map(|&node| usize::from(node));
         let alone = stretch
             .clone()
@@ -304,7 +331,14 @@ impl<'a, const N: usize> Kernel<'a, N> {
             }
             // The inputs turn to their new sources, the new order fills up, then the output turns.
             let len = self.fade + delay + self.fade;
-            self.moving = Some(Move { from: order, to: asked, first, last, progress: 0, len });
+            self.moving = Some(Move {
+                from: order,
+                to: asked,
+                first,
+                last,
+                progress: 0,
+                len,
+            });
         }
     }
 
@@ -333,12 +367,16 @@ impl<'a, const N: usize> Kernel<'a, N> {
             let node = usize::from(node);
             // From the old source to the new one: a jump here would be echoed by the node later.
             if let Some(heard) = &heard {
-                crossfade(l, r, &heard[node], |i| (m.progress + i + 1).min(fade) as f32 / fade as f32);
+                crossfade(l, r, &heard[node], |i| {
+                    (m.progress + i + 1).min(fade) as f32 / fade as f32
+                });
             }
             self.run_in_move(rack, node, false, l, r);
         }
         let turn = m.len - fade;
-        crossfade(l, r, &old, |i| (m.progress + i + 1).saturating_sub(turn).min(fade) as f32 / fade as f32);
+        crossfade(l, r, &old, |i| {
+            (m.progress + i + 1).saturating_sub(turn).min(fade) as f32 / fade as f32
+        });
         for &node in &m.to[m.last + 1..] {
             self.run_slot(rack, usize::from(node), on, l, r);
         }
@@ -348,7 +386,11 @@ impl<'a, const N: usize> Kernel<'a, N> {
     fn run_in_move(&mut self, rack: &mut impl Rack, node: usize, old: bool, l: &mut [f32], r: &mut [f32]) {
         let on = self.slots[node] == self.full(node);
         let outgoing = old && self.replacing().is_some();
-        let line = if old { &mut self.old_lines[node] } else { &mut self.lines[node] };
+        let line = if old {
+            &mut self.old_lines[node]
+        } else {
+            &mut self.lines[node]
+        };
         if on {
             line.feed(l, r);
             if outgoing {
@@ -390,10 +432,18 @@ impl<'a, const N: usize> Kernel<'a, N> {
         }
         rack.process(node, false, l, r);
         crossfade(l, r, &dry, |i| {
-            let slot = if wanted { (from + i + 1).min(full) } else { from.saturating_sub(i + 1) };
+            let slot = if wanted {
+                (from + i + 1).min(full)
+            } else {
+                from.saturating_sub(i + 1)
+            };
             slot.saturating_sub(prime) as f32 / fade as f32
         });
-        let to = if wanted { (from + len).min(full) } else { from.saturating_sub(len) };
+        let to = if wanted {
+            (from + len).min(full)
+        } else {
+            from.saturating_sub(len)
+        };
         self.slots[node] = if !wanted && to <= prime { 0 } else { to };
     }
 }

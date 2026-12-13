@@ -20,12 +20,26 @@ pub struct Param {
 impl Param {
     /// A continuous control.
     pub const fn new(name: &'static str, unit: &'static str, min: f32, max: f32, default: f32) -> Self {
-        Self { name, unit, min, max, default, smooth: true }
+        Self {
+            name,
+            unit,
+            min,
+            max,
+            default,
+            smooth: true,
+        }
     }
 
     /// A control that is not ramped: a choice among `0..=max`, or a time constant.
     pub const fn stepped(name: &'static str, unit: &'static str, min: f32, max: f32, default: f32) -> Self {
-        Self { name, unit, min, max, default, smooth: false }
+        Self {
+            name,
+            unit,
+            min,
+            max,
+            default,
+            smooth: false,
+        }
     }
 }
 

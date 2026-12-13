@@ -26,7 +26,6 @@ use core::f64::consts::PI;
 use rtconv_simd::fft::{FftEngine, FftSize, MicroFft};
 use spectral::Spectral;
 
-
 use crate::simd::flush_denormal;
 
 /// Default upper edges of the low and middle bands.
@@ -53,7 +52,13 @@ pub struct CompressorBand {
 
 impl Default for CompressorBand {
     fn default() -> Self {
-        Self { threshold_db: -24.0, ratio: 2.5, lift_below_db: -45.0, lift_ratio: 1.5, makeup_db: 0.0 }
+        Self {
+            threshold_db: -24.0,
+            ratio: 2.5,
+            lift_below_db: -45.0,
+            lift_ratio: 1.5,
+            makeup_db: 0.0,
+        }
     }
 }
 
@@ -182,7 +187,11 @@ impl<'a> Compressor3<'a> {
             return None;
         }
         let spectral = Spectral::prepare(fs, workspace)?;
-        let silent = Ballistics { detector: 0.0, attack: 0.0, release: 0.0 };
+        let silent = Ballistics {
+            detector: 0.0,
+            attack: 0.0,
+            release: 0.0,
+        };
         let mut compressor = Self {
             fs,
             active: SplitDomain::Time,
@@ -224,7 +233,9 @@ impl<'a> Compressor3<'a> {
         }
         self.crossover_hz = [low_hz.clamp(40.0, 1_000.0), high_hz.clamp(1_000.0, 16_000.0)];
         let fs = self.fs;
-        self.split = self.crossover_hz.map(|hz| (1.0 - libm::exp(-2.0 * PI * f64::from(hz) / fs)) as f32);
+        self.split = self
+            .crossover_hz
+            .map(|hz| (1.0 - libm::exp(-2.0 * PI * f64::from(hz) / fs)) as f32);
         // The spectral weights cost more: once per frame at most, when next needed.
         self.retune = true;
     }
@@ -236,7 +247,13 @@ impl<'a> Compressor3<'a> {
     /// Band `0` is below the first crossover, `1` between them, `2` above the second. An unknown
     /// index or a non-finite value is ignored.
     pub fn set_band(&mut self, index: usize, band: CompressorBand) {
-        let values = [band.threshold_db, band.ratio, band.lift_below_db, band.lift_ratio, band.makeup_db];
+        let values = [
+            band.threshold_db,
+            band.ratio,
+            band.lift_below_db,
+            band.lift_ratio,
+            band.makeup_db,
+        ];
         if let Some(slot) = self.bands.get_mut(index)
             && values.iter().all(|v| v.is_finite())
         {
@@ -265,7 +282,11 @@ impl<'a> Compressor3<'a> {
 
     /// Present gain of a band in dB, without makeup, for a meter.
     pub fn gain_db(&self, index: usize) -> f32 {
-        self.levels[self.active as usize].gain.get(index).copied().unwrap_or(0.0)
+        self.levels[self.active as usize]
+            .gain
+            .get(index)
+            .copied()
+            .unwrap_or(0.0)
     }
 
     /// Delay of the domain in use, in samples: it follows [`Self::domain`] once the chain has

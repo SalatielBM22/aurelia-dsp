@@ -83,7 +83,9 @@ fn rfft_plan(n: usize) -> Rfft<f64> {
 fn irfft_f64(re: &[f64], im: &[f64]) -> Vec<f64> {
     let n = 2 * (re.len() - 1);
     let mut out = vec![0.0; n];
-    rfft_plan(n).try_backward_soa_normalized(re, im, &mut out).expect("buffers sized from the plan");
+    rfft_plan(n)
+        .try_backward_soa_normalized(re, im, &mut out)
+        .expect("buffers sized from the plan");
     out
 }
 
@@ -91,15 +93,15 @@ fn irfft_f64(re: &[f64], im: &[f64]) -> Vec<f64> {
 fn rfft_f64(x: &[f64]) -> (Vec<f64>, Vec<f64>) {
     let bins = x.len() / 2 + 1;
     let (mut re, mut im) = (vec![0.0; bins], vec![0.0; bins]);
-    rfft_plan(x.len()).try_forward_soa(x, &mut re, &mut im).expect("buffers sized from the plan");
+    rfft_plan(x.len())
+        .try_forward_soa(x, &mut re, &mut im)
+        .expect("buffers sized from the plan");
     (re, im)
 }
 
 #[inline]
 pub fn analytical_dht_fft_len(ir_len: usize) -> usize {
-    (ir_len.saturating_mul(8))
-        .next_power_of_two()
-        .clamp(512, 32768)
+    (ir_len.saturating_mul(8)).next_power_of_two().clamp(512, 32768)
 }
 
 /// Window for responses whose energy is not centred in the IR: flat over the first three
@@ -203,9 +205,7 @@ pub fn fit_wls_type1_qr(
         ));
     }
     if sqrt_w.iter().any(|&w| w < 0.0) {
-        return Err(WlsError::InvalidInput(
-            "sqrt_w weights must be non-negative".to_owned(),
-        ));
+        return Err(WlsError::InvalidInput("sqrt_w weights must be non-negative".to_owned()));
     }
     let m = (taps - 1) / 2;
     let cols = m + 1;
@@ -289,9 +289,7 @@ pub fn fit_wls_type1_qr(
     for k in 0..cols {
         let d = a[k * rows + k].abs();
         if !d.is_finite() {
-            return Err(WlsError::NumericalFailure(
-                "non-finite diagonal after QR".to_owned(),
-            ));
+            return Err(WlsError::NumericalFailure("non-finite diagonal after QR".to_owned()));
         }
         max_diag = max_diag.max(d);
         min_diag = min_diag.min(d);
@@ -354,12 +352,7 @@ pub fn design_eq_wls_fir(fs: f64, bands: &[EqBand], taps: usize) -> Result<Vec<f
     Ok(sol.coefficients.into_iter().map(|v| v as f32).collect())
 }
 
-pub fn design_eq_linear_phase_fir(
-    fs: f64,
-    bands: &[EqBand],
-    ir_len: usize,
-    window: FirWindow,
-) -> Vec<f32> {
+pub fn design_eq_linear_phase_fir(fs: f64, bands: &[EqBand], ir_len: usize, window: FirWindow) -> Vec<f32> {
     let ir_len = ir_len.clamp(65, 16383) | 1;
     let fft_len = (ir_len * 2).next_power_of_two().clamp(256, 32768);
     let mut bank = ParametricEqBank::new();
@@ -407,12 +400,7 @@ fn compute_f64_dht_spectrum(fs: f64, bands: &[EqBand], fft_len: usize) -> (Vec<f
     (mags, phi_min)
 }
 
-pub fn design_eq_minimum_phase_fir(
-    fs: f64,
-    bands: &[EqBand],
-    ir_len: usize,
-    window: FirWindow,
-) -> Vec<f32> {
+pub fn design_eq_minimum_phase_fir(fs: f64, bands: &[EqBand], ir_len: usize, window: FirWindow) -> Vec<f32> {
     let ir_len = ir_len.clamp(64, 4096);
     let fft_len = analytical_dht_fft_len(ir_len);
     let half_fft = fft_len / 2;
@@ -495,7 +483,12 @@ pub fn design_eq_arbitrary_phase_fir(
     let mut re = vec![0.0_f64; half_fft + 1];
     let mut im = vec![0.0_f64; half_fft + 1];
     re[0] = mags[0] * phi_blend[0].cos();
-    re[half_fft] = mags[half_fft] * (if (tau.round() as usize).is_multiple_of(2) { 1.0 } else { -1.0 });
+    re[half_fft] = mags[half_fft]
+        * (if (tau.round() as usize).is_multiple_of(2) {
+            1.0
+        } else {
+            -1.0
+        });
 
     for k in 1..half_fft {
         let f_hz = (k as f64) * fs / (fft_len as f64);

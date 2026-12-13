@@ -29,8 +29,11 @@ pub(super) struct Glide {
 }
 
 impl Glide {
-    pub(super) const REST: Self =
-        Self { target: [(EqMode::Bypass, wire(0.0, 0.0)); MAX_EQ_BANDS], sections: 0, left: 0 };
+    pub(super) const REST: Self = Self {
+        target: [(EqMode::Bypass, wire(0.0, 0.0)); MAX_EQ_BANDS],
+        sections: 0,
+        left: 0,
+    };
 
     pub(super) fn stop(&mut self) {
         self.left = 0;
@@ -48,7 +51,9 @@ impl RbjBiquadStereo {
 
     /// Nothing left in the state above -120 dBFS.
     fn is_quiet(&self) -> bool {
-        [self.s1_l, self.s2_l, self.s1_r, self.s2_r].iter().all(|s| libm::fabs(*s) < 1e-6)
+        [self.s1_l, self.s2_l, self.s1_r, self.s2_r]
+            .iter()
+            .all(|s| libm::fabs(*s) < 1e-6)
     }
 }
 

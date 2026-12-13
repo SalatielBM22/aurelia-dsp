@@ -6,9 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use aurelia_core::{
-    AureliaCore, BypassLiveNode, EqBand, ParametricEqBank, Stage, StageSet, core_workspace_len,
-};
+use aurelia_core::{AureliaCore, BypassLiveNode, EqBand, ParametricEqBank, Stage, StageSet, core_workspace_len};
 use rtconv_simd::fft::MicroFft;
 
 const FS: f64 = 48_000.0;
@@ -110,7 +108,10 @@ fn a_change_of_level_does_not_step() {
         let loud = largest_step(&left[20_000..]);
         let moving = largest_step(&left[11_000..16_000]);
         assert!(moving < 1.05 * loud, "step {moving} against {loud} once settled");
-        assert!(loud > 3.0 * largest_step(&left[8_000..11_000]), "the control did nothing");
+        assert!(
+            loud > 3.0 * largest_step(&left[8_000..11_000]),
+            "the control did nothing"
+        );
     });
 }
 
@@ -126,7 +127,11 @@ fn the_post_gain_ramps_sample_by_sample() {
             run(core, &mut left[4_000..], &mut right[4_000..], 64);
             // Past the chain's delay; a constant input shows the gain itself.
             let heard = &left[core.latency_samples()..];
-            assert!(largest_step(heard) < 0.25 / 900.0, "limiter {limiter}: {}", largest_step(heard));
+            assert!(
+                largest_step(heard) < 0.25 / 900.0,
+                "limiter {limiter}: {}",
+                largest_step(heard)
+            );
             assert_eq!(left[7_999], 0.5);
         });
     }
@@ -145,7 +150,16 @@ fn the_first_block_takes_the_post_gain_at_once() {
 
 fn bell_at(freq_hz: f64, q: f64, gain_db: f64) -> ParametricEqBank {
     let mut bank = ParametricEqBank::new();
-    bank.configure_bands(FS, &[EqBand { enabled: true, freq_hz, q, gain_db, ..EqBand::default() }]);
+    bank.configure_bands(
+        FS,
+        &[EqBand {
+            enabled: true,
+            freq_hz,
+            q,
+            gain_db,
+            ..EqBand::default()
+        }],
+    );
     bank
 }
 
@@ -156,7 +170,9 @@ fn bell(gain_db: f64) -> ParametricEqBank {
 /// Largest second difference: a click shows here, while the changing level and phase of a filter
 /// on the move barely do.
 fn roughness(signal: &[f32]) -> f32 {
-    signal.windows(3).fold(0.0, |m, w| m.max((w[2] - 2.0 * w[1] + w[0]).abs()))
+    signal
+        .windows(3)
+        .fold(0.0, |m, w| m.max((w[2] - 2.0 * w[1] + w[0]).abs()))
 }
 
 /// `first` from the start, then `second` at sample 48 007. Returns the output and the sections
@@ -179,18 +195,30 @@ fn change_eq(hz: f64, first: &ParametricEqBank, second: Option<&ParametricEqBank
 fn an_equalizer_change_glides_and_arrives() {
     let (flat, loud) = (ParametricEqBank::new(), bell(12.0));
     let (heard, sections) = change_eq(300.0, &flat, Some(&loud));
-    assert!(roughness(&heard[47_000..56_000]) < 1.1 * roughness(&heard[88_000..96_000]), "click going up");
+    assert!(
+        roughness(&heard[47_000..56_000]) < 1.1 * roughness(&heard[88_000..96_000]),
+        "click going up"
+    );
     assert_eq!(sections, 1);
     let (reference, _) = change_eq(300.0, &loud, None);
     for i in 88_000..96_000 {
-        assert!((heard[i] - reference[i]).abs() < 1e-5, "sample {i}: {} vs {}", heard[i], reference[i]);
+        assert!(
+            (heard[i] - reference[i]).abs() < 1e-5,
+            "sample {i}: {} vs {}",
+            heard[i],
+            reference[i]
+        );
     }
 }
 
 #[test]
 fn a_removed_band_rings_out_before_it_is_dropped() {
     // The narrow low one rings for seconds: dropping it after the 20 ms glide was a step of 0.36.
-    for (hz, bank) in [(300.0, bell(12.0)), (30.0, bell_at(30.0, 10.0, 12.0)), (300.0, bell_at(300.0, 6.0, -18.0))] {
+    for (hz, bank) in [
+        (300.0, bell(12.0)),
+        (30.0, bell_at(30.0, 10.0, 12.0)),
+        (300.0, bell_at(300.0, 6.0, -18.0)),
+    ] {
         let (heard, sections) = change_eq(hz, &bank, Some(&ParametricEqBank::new()));
         let steady = roughness(&heard[40_000..47_000]).max(roughness(&heard[232_000..]));
         let moving = roughness(&heard[47_000..232_000]);
@@ -203,20 +231,29 @@ fn a_removed_band_rings_out_before_it_is_dropped() {
 #[test]
 fn ramps_do_not_depend_on_the_block_size() {
     let render = |block: usize| {
-        with_core(&[Stage::Saturator, Stage::Eq, Stage::Widener, Stage::Reverb, Stage::Compressor], |core| {
-            core.params.limiter_enabled = true;
-            let mut left = sine(150.0, 0.5, 6_000);
-            let mut right = sine(211.0, 0.4, 6_000);
-            run(core, &mut left[..1_003], &mut right[..1_003], block);
-            set(core, Stage::Saturator, "drive", 9.0);
-            set(core, Stage::Widener, "mono below", 300.0);
-            set(core, Stage::Reverb, "wet", 0.6);
-            set(core, Stage::Compressor, "low threshold", -40.0);
-            core.params.post_gain_lin = 0.5;
-            core.set_eq(&bell(-9.0));
-            run(core, &mut left[1_003..], &mut right[1_003..], block);
-            (left, right)
-        })
+        with_core(
+            &[
+                Stage::Saturator,
+                Stage::Eq,
+                Stage::Widener,
+                Stage::Reverb,
+                Stage::Compressor,
+            ],
+            |core| {
+                core.params.limiter_enabled = true;
+                let mut left = sine(150.0, 0.5, 6_000);
+                let mut right = sine(211.0, 0.4, 6_000);
+                run(core, &mut left[..1_003], &mut right[..1_003], block);
+                set(core, Stage::Saturator, "drive", 9.0);
+                set(core, Stage::Widener, "mono below", 300.0);
+                set(core, Stage::Reverb, "wet", 0.6);
+                set(core, Stage::Compressor, "low threshold", -40.0);
+                core.params.post_gain_lin = 0.5;
+                core.set_eq(&bell(-9.0));
+                run(core, &mut left[1_003..], &mut right[1_003..], block);
+                (left, right)
+            },
+        )
     };
     let whole = render(4_096);
     for block in [1, 7, 16, 64, 480] {

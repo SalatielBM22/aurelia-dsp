@@ -69,7 +69,9 @@ fn fourth(filter: &mut Fourth, left: f32, right: f32) -> (f32, f32) {
 
 #[inline]
 fn mono(sections: &mut [TptSvfStereo], x: f32) -> f32 {
-    sections.iter_mut().fold(x, |x, section| section.process_sample(x, 0.0).0)
+    sections
+        .iter_mut()
+        .fold(x, |x, section| section.process_sample(x, 0.0).0)
 }
 
 #[derive(Clone, Copy)]
@@ -164,7 +166,8 @@ impl VirtualBass {
             for (section, q) in self.align.iter_mut().zip(EIGHTH_Q) {
                 section.set_params(self.fs, SvfMode::Allpass, EDGES[1] * fc, q, 0.0);
             }
-            self.ceiling.set_params(self.fs, SvfMode::Lowpass, 5.0 * fc, FRAC_1_SQRT_2, 0.0);
+            self.ceiling
+                .set_params(self.fs, SvfMode::Lowpass, 5.0 * fc, FRAC_1_SQRT_2, 0.0);
         }
     }
 

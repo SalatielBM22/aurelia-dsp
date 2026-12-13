@@ -124,7 +124,11 @@ pub(crate) struct Oversampler4 {
 
 impl Oversampler4 {
     pub(crate) fn new() -> Self {
-        Self { a: Halfband::new(), b: Halfband::new(), late: 0.0 }
+        Self {
+            a: Halfband::new(),
+            b: Halfband::new(),
+            late: 0.0,
+        }
     }
 
     pub(crate) fn reset(&mut self) {

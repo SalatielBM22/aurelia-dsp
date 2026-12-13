@@ -18,11 +18,7 @@ use rtconv_simd::{ConvError, DirectConfig, DirectConvolver, NonUniformConvolver}
 pub const DEFAULT_HEAD_LEN: usize = 64;
 
 /// Builds a validated `rtconv_simd::NonUniformPlan` for an impulse response of length `ir_len`.
-pub fn build_nupc_plan(
-    ir_len: usize,
-    head_len: usize,
-    host_block_max: usize,
-) -> Result<NonUniformPlan, ConvError> {
+pub fn build_nupc_plan(ir_len: usize, head_len: usize, host_block_max: usize) -> Result<NonUniformPlan, ConvError> {
     if ir_len == 0 {
         return Err(ConvError::EmptyIr);
     }
@@ -155,7 +151,10 @@ impl<'a, F: FftEngine> HybridNupcConvolver<'a, F> {
             let plan = build_nupc_plan(ir.len(), head_len, host_block_max)?;
             Inner::Nupc(NonUniformConvolver::prepare(ir, plan, workspace, backend, fft)?)
         };
-        Ok(Self { inner, ir_len: ir.len() })
+        Ok(Self {
+            inner,
+            ir_len: ir.len(),
+        })
     }
 
     /// Processes an audio block (`input.len() == output.len()`) with zero algorithmic latency.

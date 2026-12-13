@@ -23,7 +23,11 @@ const SHORT_TERM: usize = 30;
 const MOMENTARY: usize = 4;
 
 fn lufs(energy: f64) -> f64 {
-    if energy > 0.0 { -0.691 + 10.0 * libm::log10(energy) } else { f64::NEG_INFINITY }
+    if energy > 0.0 {
+        -0.691 + 10.0 * libm::log10(energy)
+    } else {
+        f64::NEG_INFINITY
+    }
 }
 
 /// `[b0, b1, b2, a1, a2]` of the high shelf and the high-pass.
@@ -129,7 +133,9 @@ impl LoudnessMeter {
     }
 
     fn mean_of_last(&self, count: usize) -> f64 {
-        let sum: f64 = (1..=count).map(|k| self.steps[(self.pos + SHORT_TERM - k) % SHORT_TERM]).sum();
+        let sum: f64 = (1..=count)
+            .map(|k| self.steps[(self.pos + SHORT_TERM - k) % SHORT_TERM])
+            .sum();
         sum / count as f64
     }
 
@@ -231,17 +237,24 @@ impl Leveler {
     }
 
     pub fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32], enabled: bool) {
-        let mut wanted = if enabled { f64::from(db_to_lin(self.wanted_db)) } else { 1.0 };
+        let mut wanted = if enabled {
+            f64::from(db_to_lin(self.wanted_db))
+        } else {
+            1.0
+        };
         for (l, r) in left.iter_mut().zip(right) {
             if self.meter.push(*l, *r) && self.meter.momentary_lufs() > HOLD_BELOW_LUFS {
-                self.wanted_db = (self.target_lufs - self.meter.short_term_lufs())
-                    .clamp(-24.0, self.max_boost_db);
+                self.wanted_db = (self.target_lufs - self.meter.short_term_lufs()).clamp(-24.0, self.max_boost_db);
                 if enabled {
                     wanted = f64::from(db_to_lin(self.wanted_db));
                 }
             }
             if self.gain != wanted {
-                let (up, down) = if enabled { (self.rise, self.fall) } else { (self.release, 1.0 / self.release) };
+                let (up, down) = if enabled {
+                    (self.rise, self.fall)
+                } else {
+                    (self.release, 1.0 / self.release)
+                };
                 self.gain = if self.gain < wanted {
                     (self.gain * up).min(wanted)
                 } else {
@@ -262,7 +275,13 @@ mod tests {
     #[test]
     fn the_48_khz_filters_are_the_tabulated_ones() {
         let table = [
-            [1.535_124_859_586_97, -2.691_696_189_406_38, 1.198_392_810_852_85, -1.690_659_293_182_41, 0.732_480_774_215_85],
+            [
+                1.535_124_859_586_97,
+                -2.691_696_189_406_38,
+                1.198_392_810_852_85,
+                -1.690_659_293_182_41,
+                0.732_480_774_215_85,
+            ],
             [1.0, -2.0, 1.0, -1.990_047_454_833_98, 0.990_072_250_366_21],
         ];
         for (got, want) in k_weighting(48_000.0).iter().flatten().zip(table.iter().flatten()) {

@@ -92,12 +92,8 @@ impl Bs2bCrossfeed {
             let r = f64::from(flush_denormal(right[i]));
             self.lo[0] = flush_denormal_f64(self.a0_lo * l + self.b1_lo * self.lo[0]);
             self.lo[1] = flush_denormal_f64(self.a0_lo * r + self.b1_lo * self.lo[1]);
-            self.hi[0] = flush_denormal_f64(
-                self.a0_hi * l + self.a1_hi * self.asis[0] + self.b1_hi * self.hi[0],
-            );
-            self.hi[1] = flush_denormal_f64(
-                self.a0_hi * r + self.a1_hi * self.asis[1] + self.b1_hi * self.hi[1],
-            );
+            self.hi[0] = flush_denormal_f64(self.a0_hi * l + self.a1_hi * self.asis[0] + self.b1_hi * self.hi[0]);
+            self.hi[1] = flush_denormal_f64(self.a0_hi * r + self.a1_hi * self.asis[1] + self.b1_hi * self.hi[1]);
             self.asis[0] = l;
             self.asis[1] = r;
             left[i] = ((self.hi[0] + self.lo[1]) * self.gain) as f32;

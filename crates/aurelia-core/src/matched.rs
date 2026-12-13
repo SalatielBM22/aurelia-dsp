@@ -19,7 +19,11 @@ pub(crate) fn design(mode: EqMode, w0: f64, q: f64, gain_db: f64) -> Option<[f64
     // Of the boost and the cut, design the one whose poles lie lower (at or below `w0`) and
     // invert it for the other: the numerator below is minimum phase.
     let magnitude = libm::fabs(gain_db).min(60.0);
-    let designed_db = if mode == EqMode::HighShelf { -magnitude } else { magnitude };
+    let designed_db = if mode == EqMode::HighShelf {
+        -magnitude
+    } else {
+        magnitude
+    };
     let a = libm::pow(10.0, designed_db / 40.0);
     let sa = libm::sqrt(a);
     // |c2 s^2 + c1 s + c0|^2 at s = j w / w0
@@ -75,7 +79,10 @@ pub(crate) fn design(mode: EqMode, w0: f64, q: f64, gain_db: f64) -> Option<[f64
         let wm = w0.min(0.7 * PI);
         let (p0, p1) = phi(wm);
         let b1 = analog(PI) * big_a1;
-        (b1, (analog(wm) * denominator(wm) - big_b0 * p0 - b1 * p1) / (4.0 * p0 * p1))
+        (
+            b1,
+            (analog(wm) * denominator(wm) - big_b0 * p0 - b1 * p1) / (4.0 * p0 * p1),
+        )
     };
 
     let (root0, root1) = (libm::sqrt(big_b0.max(0.0)), libm::sqrt(big_b1.max(0.0)));

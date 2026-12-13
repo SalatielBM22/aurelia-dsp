@@ -232,7 +232,12 @@ impl<'a> Spectral<'a> {
         for channel in 0..2 {
             let history = &self.history[channel * n..(channel + 1) * n];
             let (newer, older) = history.split_at(self.oldest);
-            for ((t, &x), &w) in self.time.iter_mut().zip(older.iter().chain(newer)).zip(self.window.iter()) {
+            for ((t, &x), &w) in self
+                .time
+                .iter_mut()
+                .zip(older.iter().chain(newer))
+                .zip(self.window.iter())
+            {
                 *t = x * w;
             }
             let (re, im) = self.spectrum[2 * channel * bins..2 * (channel + 1) * bins].split_at_mut(bins);
@@ -271,9 +276,7 @@ impl<'a> Spectral<'a> {
         for channel in 0..2 {
             let (re, im) = self.spectrum[2 * channel * bins..2 * (channel + 1) * bins].split_at_mut(bins);
             for k in 0..bins {
-                let gain = mid_gain
-                    + self.low[k] * (low_gain - mid_gain)
-                    + self.high[k] * (high_gain - mid_gain);
+                let gain = mid_gain + self.low[k] * (low_gain - mid_gain) + self.high[k] * (high_gain - mid_gain);
                 re[k] *= gain;
                 im[k] *= gain;
             }

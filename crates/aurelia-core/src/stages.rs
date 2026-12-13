@@ -5,8 +5,8 @@
 //! switches, the ordering, the controls, the engine and the conformance tests follow from it.
 
 use crate::{
-    AnalogSaturator, AureliaCore, Bs2bCrossfeed, Compressor3, DspModule, FdnReverb, Param,
-    ParametricEqBank, StereoWidener, VirtualBass,
+    AnalogSaturator, AureliaCore, Bs2bCrossfeed, Compressor3, DspModule, FdnReverb, Param, ParametricEqBank,
+    StereoWidener, VirtualBass,
 };
 
 macro_rules! module_ref {

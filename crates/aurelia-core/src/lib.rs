@@ -32,29 +32,29 @@ pub mod vbass;
 
 pub use analog::{AnalogSaturator, StereoWidener};
 pub use chain::ChainOrder;
-pub use rack::SpareConvolvers;
-use kernel::Kernel;
-use rtconv_simd::fft::MicroFft;
-use rack::{Block, Nodes, Spares};
 pub use compressor::{Compressor3, CompressorBand, SplitDomain, compressor_workspace_len};
 pub use convolver::{DEFAULT_HEAD_LEN, HybridNupcConvolver, HybridNupcMemoryReq, build_nupc_plan};
 pub use crossfeed::{Bs2bCrossfeed, Bs2bPreset};
 pub use dither::{DitherProfile, StereoDither};
 pub use eq::{
-    BiquadQ31, EqBand, EqMode, FilterFamily, FilterOrder, MAX_EQ_BANDS, ParametricEqBank,
-    RbjBiquadStereo, SvfMode, TptSvfStereo,
+    BiquadQ31, EqBand, EqMode, FilterFamily, FilterOrder, MAX_EQ_BANDS, ParametricEqBank, RbjBiquadStereo, SvfMode,
+    TptSvfStereo,
 };
+use kernel::Kernel;
 pub use limiter::{MAX_LOOKAHEAD, TruePeakLimiter};
 pub use live::{BypassLiveNode, LiveDspNode};
 pub use loudness::{Leveler, LoudnessMeter};
 pub use module::{DspModule, Param};
+pub use rack::SpareConvolvers;
+use rack::{Block, Nodes, Spares};
 pub use reverb::{FDN_CHANNELS, FdnReverb, fdn_workspace_len, hadamard8_in_place, householder_in_place};
+use rtconv_simd::fft::MicroFft;
+pub use simd::{
+    DENORMAL_GUARD, cheap_energy_crossfade, db_to_lin, detect_level, f32_to_q31, flush_denormal, lin_to_db, q31_add,
+    q31_mul, q31_to_f32,
+};
 pub use stages::{STAGE_COUNT, Stage, StageSet};
 pub use vbass::VirtualBass;
-pub use simd::{
-    DENORMAL_GUARD, cheap_energy_crossfade, db_to_lin, detect_level, f32_to_q31, flush_denormal,
-    lin_to_db, q31_add, q31_mul, q31_to_f32,
-};
 
 /// Sample rates the core is designed for.
 const RATES: core::ops::RangeInclusive<f64> = 8_000.0..=384_000.0;
@@ -66,7 +66,11 @@ pub(crate) fn valid_sample_rate(fs: f64) -> Option<f64> {
 
 /// A rate to size memory for: never more than a usable rate needs, whatever `fs` is (NaN too).
 pub(crate) fn sizing_rate(fs: f64) -> f64 {
-    if fs.is_nan() { *RATES.start() } else { fs.clamp(*RATES.start(), *RATES.end()) }
+    if fs.is_nan() {
+        *RATES.start()
+    } else {
+        fs.clamp(*RATES.start(), *RATES.end())
+    }
 }
 
 /// What [`AureliaCore::replace`] asks of the host.
@@ -207,7 +211,9 @@ impl<'a> AureliaCore<'a> {
     /// what it was taken up with: the compressor's frame in the frequency domain, the `warm_up` of
     /// the impulse response or live program passed to [`Self::replace`].
     pub fn latency_samples(&self) -> usize {
-        let on = Stage::ALL.into_iter().filter(|&stage| self.params.stages.contains(stage));
+        let on = Stage::ALL
+            .into_iter()
+            .filter(|&stage| self.params.stages.contains(stage));
         let settle: usize = on.map(|stage| self.kernel.settle(stage as usize)).sum();
         self.kernel.latency() + self.limiter.latency_samples() + settle
     }
@@ -365,10 +371,7 @@ impl<'a> AureliaCore<'a> {
         if n == 0 || step == 0 {
             return;
         }
-        for (cl, cr) in left_q31[..n]
-            .chunks_mut(step)
-            .zip(right_q31[..n].chunks_mut(step))
-        {
+        for (cl, cr) in left_q31[..n].chunks_mut(step).zip(right_q31[..n].chunks_mut(step)) {
             let m = cl.len();
             for i in 0..m {
                 scratch_l[i] = q31_to_f32(cl[i]);
@@ -377,12 +380,7 @@ impl<'a> AureliaCore<'a> {
             let conv = convolver_lr
                 .as_mut()
                 .map(|(a, b, c, d)| (&mut **a, &mut **b, &mut **c, &mut **d));
-            self.process_f32_planar(
-                &mut scratch_l[..m],
-                &mut scratch_r[..m],
-                conv,
-                live_node.as_deref_mut(),
-            );
+            self.process_f32_planar(&mut scratch_l[..m], &mut scratch_r[..m], conv, live_node.as_deref_mut());
             for i in 0..m {
                 cl[i] = f32_to_q31(scratch_l[i]);
                 cr[i] = f32_to_q31(scratch_r[i]);

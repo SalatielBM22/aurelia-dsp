@@ -13,8 +13,8 @@
 use std::time::Instant;
 
 use aurelia_core::{
-    AureliaCore, BypassLiveNode, Compressor3, CoreParams, DEFAULT_HEAD_LEN, EqBand, HybridNupcConvolver,
-    compressor_workspace_len, core_workspace_len, fdn_workspace_len, SplitDomain, Stage, StageSet,
+    AureliaCore, BypassLiveNode, Compressor3, CoreParams, DEFAULT_HEAD_LEN, EqBand, HybridNupcConvolver, SplitDomain,
+    Stage, StageSet, compressor_workspace_len, core_workspace_len, fdn_workspace_len,
 };
 use aurelia_host::TimeLessFftBackend;
 use rtconv_simd::fft::Backend as SimdBackend;
@@ -33,14 +33,14 @@ fn run(params: CoreParams, domain: SplitDomain, ir_len: usize, block: usize) -> 
         })
         .collect();
     let (fft_l, fft_r) = (TimeLessFftBackend::new(), TimeLessFftBackend::new());
-    let req = HybridNupcConvolver::memory_requirements(ir.len(), DEFAULT_HEAD_LEN, block, &fft_l)
-        .expect("convolver size");
+    let req =
+        HybridNupcConvolver::memory_requirements(ir.len(), DEFAULT_HEAD_LEN, block, &fft_l).expect("convolver size");
     let (mut wa, mut wb) = (vec![0.0; req.total_f32], vec![0.0; req.total_f32]);
     let simd = SimdBackend::detect_or_baseline();
-    let mut ca = HybridNupcConvolver::prepare(&ir, DEFAULT_HEAD_LEN, block, &mut wa, simd, fft_l)
-        .expect("left convolver");
-    let mut cb = HybridNupcConvolver::prepare(&ir, DEFAULT_HEAD_LEN, block, &mut wb, simd, fft_r)
-        .expect("right convolver");
+    let mut ca =
+        HybridNupcConvolver::prepare(&ir, DEFAULT_HEAD_LEN, block, &mut wa, simd, fft_l).expect("left convolver");
+    let mut cb =
+        HybridNupcConvolver::prepare(&ir, DEFAULT_HEAD_LEN, block, &mut wb, simd, fft_r).expect("right convolver");
 
     // The engine's transform for the compressor's frequency domain.
     let spectral = TimeLessFftBackend::for_sizes(Compressor3::spectral_fft_size(FS).as_slice());
@@ -92,7 +92,11 @@ fn run(params: CoreParams, domain: SplitDomain, ir_len: usize, block: usize) -> 
     times.sort_by(f64::total_cmp);
     let p999 = times[(times.len() - 1) * 999 / 1000];
     let worst = times[times.len() - 1];
-    (100.0 * mean / deadline, 100.0 * p999 / deadline, 100.0 * worst / deadline)
+    (
+        100.0 * mean / deadline,
+        100.0 * p999 / deadline,
+        100.0 * worst / deadline,
+    )
 }
 
 fn main() {
@@ -124,12 +128,18 @@ fn main() {
     println!("\nMemory");
     let fft = TimeLessFftBackend::new();
     for ir_len in [4096, 65_536] {
-        let req = HybridNupcConvolver::memory_requirements(ir_len, DEFAULT_HEAD_LEN, 2048, &fft)
-            .expect("convolver size");
-        println!("convolver {ir_len:6} taps: {:6} KiB per channel", req.total_f32 * 4 / 1024);
+        let req =
+            HybridNupcConvolver::memory_requirements(ir_len, DEFAULT_HEAD_LEN, 2048, &fft).expect("convolver size");
+        println!(
+            "convolver {ir_len:6} taps: {:6} KiB per channel",
+            req.total_f32 * 4 / 1024
+        );
     }
     println!("reverb workspace      : {:6} KiB", fdn_workspace_len(FS) * 4 / 1024);
-    println!("compressor workspace  : {:6} KiB", compressor_workspace_len(FS) * 4 / 1024);
+    println!(
+        "compressor workspace  : {:6} KiB",
+        compressor_workspace_len(FS) * 4 / 1024
+    );
     // Reverb and compressor twice, and the delay lines of the chain.
     println!("core workspace, all   : {:6} KiB", core_workspace_len(FS) * 4 / 1024);
     println!("core state            : {:6} KiB", size_of::<AureliaCore>() / 1024);
@@ -137,18 +147,103 @@ fn main() {
     println!("\nOne stage at a time, 192 frames, mean load % of one core");
     let stages: [(&str, CoreParams, usize); 13] = [
         ("empty chain", off, 64),
-        ("saturator", CoreParams { stages: StageSet::of(&[Stage::Saturator]), ..off }, 64),
-        ("EQ, 10 bands", CoreParams { stages: StageSet::of(&[Stage::Eq]), ..off }, 64),
-        ("convolver 4096", CoreParams { stages: StageSet::of(&[Stage::Convolver]), ..off }, 4096),
-        ("convolver 65536", CoreParams { stages: StageSet::of(&[Stage::Convolver]), ..off }, 65_536),
-        ("virtual bass", CoreParams { stages: StageSet::of(&[Stage::VirtualBass]), ..off }, 64),
-        ("crossfeed", CoreParams { stages: StageSet::of(&[Stage::Crossfeed]), ..off }, 64),
-        ("widener", CoreParams { stages: StageSet::of(&[Stage::Widener]), ..off }, 64),
-        ("reverb", CoreParams { stages: StageSet::of(&[Stage::Reverb]), ..off }, 64),
-        ("compressor", CoreParams { stages: StageSet::of(&[Stage::Compressor]), ..off }, 64),
-        ("leveler", CoreParams { leveler_enabled: true, ..off }, 64),
-        ("true-peak limiter", CoreParams { limiter_enabled: true, post_gain_lin: 1.5, ..off }, 64),
-        ("dither", CoreParams { dither_enabled: true, ..off }, 64),
+        (
+            "saturator",
+            CoreParams {
+                stages: StageSet::of(&[Stage::Saturator]),
+                ..off
+            },
+            64,
+        ),
+        (
+            "EQ, 10 bands",
+            CoreParams {
+                stages: StageSet::of(&[Stage::Eq]),
+                ..off
+            },
+            64,
+        ),
+        (
+            "convolver 4096",
+            CoreParams {
+                stages: StageSet::of(&[Stage::Convolver]),
+                ..off
+            },
+            4096,
+        ),
+        (
+            "convolver 65536",
+            CoreParams {
+                stages: StageSet::of(&[Stage::Convolver]),
+                ..off
+            },
+            65_536,
+        ),
+        (
+            "virtual bass",
+            CoreParams {
+                stages: StageSet::of(&[Stage::VirtualBass]),
+                ..off
+            },
+            64,
+        ),
+        (
+            "crossfeed",
+            CoreParams {
+                stages: StageSet::of(&[Stage::Crossfeed]),
+                ..off
+            },
+            64,
+        ),
+        (
+            "widener",
+            CoreParams {
+                stages: StageSet::of(&[Stage::Widener]),
+                ..off
+            },
+            64,
+        ),
+        (
+            "reverb",
+            CoreParams {
+                stages: StageSet::of(&[Stage::Reverb]),
+                ..off
+            },
+            64,
+        ),
+        (
+            "compressor",
+            CoreParams {
+                stages: StageSet::of(&[Stage::Compressor]),
+                ..off
+            },
+            64,
+        ),
+        (
+            "leveler",
+            CoreParams {
+                leveler_enabled: true,
+                ..off
+            },
+            64,
+        ),
+        (
+            "true-peak limiter",
+            CoreParams {
+                limiter_enabled: true,
+                post_gain_lin: 1.5,
+                ..off
+            },
+            64,
+        ),
+        (
+            "dither",
+            CoreParams {
+                dither_enabled: true,
+                ..off
+            },
+            64,
+        ),
     ];
     for (name, params, ir_len) in stages {
         let (mean, _, _) = run(params, SplitDomain::Time, ir_len, 192);
@@ -158,7 +253,10 @@ fn main() {
     // A frame comes due every 256 samples: short blocks take turns carrying it.
     println!("\nCompressor in the frequency domain, alone");
     println!("frames | mean load % | p99.9 % of deadline");
-    let compressor = CoreParams { stages: StageSet::of(&[Stage::Compressor]), ..off };
+    let compressor = CoreParams {
+        stages: StageSet::of(&[Stage::Compressor]),
+        ..off
+    };
     for block in [64, 192, 256] {
         let (mean, p999, _) = run(compressor, SplitDomain::Frequency, 64, block);
         println!("{block:6} | {mean:11.2} | {p999:19.2}");

@@ -24,7 +24,12 @@ pub(crate) fn ramp(left: &mut [f32], right: &mut [f32], gain: impl Fn(usize) -> 
 
 /// Mixes the block with `other`: `share(i)` 0 is all `other`, 1 all block.
 pub(crate) fn crossfade(left: &mut [f32], right: &mut [f32], other: &[[f32; CHUNK]; 2], share: impl Fn(usize) -> f32) {
-    for (i, ((a, b), (&oa, &ob))) in left.iter_mut().zip(right).zip(other[0].iter().zip(&other[1])).enumerate() {
+    for (i, ((a, b), (&oa, &ob))) in left
+        .iter_mut()
+        .zip(right)
+        .zip(other[0].iter().zip(&other[1]))
+        .enumerate()
+    {
         let s = smooth_step(share(i));
         *a = oa + s * (*a - oa);
         *b = ob + s * (*b - ob);

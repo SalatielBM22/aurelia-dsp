@@ -60,8 +60,7 @@ impl AnalogSaturator {
     }
 
     pub fn set_sample_rate(&mut self, fs: f64) {
-        self.dc_r = (1.0 - (2.0 * core::f64::consts::PI * 10.0 / fs.max(8_000.0))).clamp(0.9, 0.9999)
-            as f32;
+        self.dc_r = (1.0 - (2.0 * core::f64::consts::PI * 10.0 / fs.max(8_000.0))).clamp(0.9, 0.9999) as f32;
     }
 
     /// Sets drive (`0..=12 dB`) and even-harmonic warmth (`0.0..=1.0`). NaN or infinity is ignored.
@@ -186,13 +185,7 @@ impl StereoWidener {
             .map(|s| (s, SvfMode::Lowpass))
             .chain(self.high_svf.iter_mut().map(|s| (s, SvfMode::Highpass)))
         {
-            svf.set_params(
-                fs,
-                mode,
-                self.bass_mono_hz,
-                core::f64::consts::FRAC_1_SQRT_2,
-                0.0,
-            );
+            svf.set_params(fs, mode, self.bass_mono_hz, core::f64::consts::FRAC_1_SQRT_2, 0.0);
         }
     }
 
@@ -250,7 +243,10 @@ impl DspModule for StereoWidener {
     }
 
     fn get(&self, index: usize) -> f32 {
-        [self.width, self.bass_mono_hz as f32].get(index).copied().unwrap_or(0.0)
+        [self.width, self.bass_mono_hz as f32]
+            .get(index)
+            .copied()
+            .unwrap_or(0.0)
     }
 
     fn set(&mut self, index: usize, value: f32) {
