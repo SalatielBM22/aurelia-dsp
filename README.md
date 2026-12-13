@@ -74,6 +74,7 @@ crates/aurelia-core/src/   lib.rs (AureliaCore, CoreParams, HostSlots), error.rs
                            convolver, analog, vbass, crossfeed, dither, live
   runtime/                 stage registry, chain order, kernel, rack, delay lines, fades, smoothing, DspModule
 crates/aurelia-host/src/
+  convolver/               native unordered NUPC convolver (`TimeLessNupcConvolver`, `PreparedIr`, Wefers plan/stage)
   runtime/                 engine (Engine, Controller, Command, Meters), state (ChainState), swap, faust_node
   fft/                     timeless (TimeLessFftBackend)
   fir/                     eq_fir (FIR design), parsers (AutoEq)
@@ -91,7 +92,7 @@ The DSP engines work in memory lent to them, which keeps the core `no_std` and a
 
 - `aurelia-core`, `aurelia-host` and `aurelia-cli` are `#![forbid(unsafe_code)]`.
 - `aurelia-jni` enforces `#![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]`, keeps all session, jitter buffer, metadata, and status code logic in safe Rust, and confines `unsafe` strictly to `crates/aurelia-jni/src/ffi/` with `// SAFETY:` comments and `catch_unwind` at every exported boundary.
-- CI fails if `unsafe` appears anywhere outside `aurelia-owned`, `aurelia-jni/src/ffi/`, and the counting allocators of the real-time zero-alloc tests (`aurelia-host/tests/realtime.rs`, `aurelia-jni/tests/jitter_and_rt.rs`), and runs the tests of `aurelia-owned` under [Miri](https://github.com/rust-lang/miri).
+- CI fails if `unsafe` appears anywhere outside `aurelia-owned`, `aurelia-jni/src/ffi/`, and the counting allocators of the real-time zero-alloc tests (`aurelia-host/tests/realtime.rs`, `aurelia-host/tests/convolver_timeless.rs`, `aurelia-jni/tests/jitter_and_rt.rs`), and runs the tests of `aurelia-owned` under [Miri](https://github.com/rust-lang/miri).
 - Dependencies have their own `unsafe` code, SIMD and the Faust JIT among them; this is a statement about this repository's code.
 
 ## DSP Modules & Provenance
@@ -104,7 +105,7 @@ Every source file carries explicit SPDX headers and full license attributions ar
   - **Linear-Phase FIR**: Type-I **WLS Householder QR** & **Power / Fractional Kaiser** windowing via Hybrid Direct+NUPC convolution.
   - **Minimum-Phase FIR**: Analytically-sized `f64` **discrete Hilbert transform (DHilbT)** of the log magnitude, Kolmogorov's minimum phase (`N_fft >= 8L`; not the Hartley transform) + Power-Kaiser tail taper.
   - **Arbitrary-Phase FIR**: Frequency-dependent **group-delay** blend of minimum-phase lows and linear-phase highs (plus optional excess phase), with zero extra runtime CPU cost. Only the Linear/Minimum blend is implemented; a Natural reference and region profiles are not. FIR modes design from magnitude only: all-pass EQ bands have no effect there.
-- **Hybrid Direct + NUPC Convolver** (`aurelia-core/src/dsp/convolver.rs`, powered by [`SM-Acoustics/rtconv-simd`](https://github.com/SM-Acoustics/rtconv-simd) + `timeless-fft`). A response up to 64 taps runs in the time domain alone; a longer one is one non-uniform partitioned convolver whose first stage is those 64 taps in the time domain.
+- **Zero-Latency NUPC Convolvers** (`aurelia-host/src/convolver/` and `aurelia-core/src/dsp/convolver.rs`): `StereoIr` runs `TimeLessNupcConvolver` (64-tap `fearless_simd` direct FIR head + Wefers practical FDL stages executing directly in `timeless-fft`'s unordered domain via `try_forward_unordered`, `try_zconvolve_accumulate` with exact dyadic `2.0 / N` scaling, and `try_backward_unordered`, with L1d 4K-aliasing stride padding and shared `Arc<PreparedIr>` spectra between primary and spare pairs; zero `unsafe`, zero heap allocations in audio). `HybridNupcConvolver` (`SM-Acoustics/rtconv-simd`) remains in `#![no_std]` `aurelia-core`.
 - **True-Peak Lookahead Limiter** (`aurelia-core/src/dsp/limiter.rs`, ITU-R BS.1770-5 Annex 2 4× polyphase detector; the held gain requirement is released exponentially and averaged over the lookahead, 24 samples minimum; concepts from `bogware/damp` & `Signalsmith DSP`).
 - **8-Channel FDN Reverb** (`aurelia-core/src/dsp/reverb.rs`, `Signalsmith DSP` Hadamard/Householder orthogonal diffusion; damping proportional to each delay length, after Jot & Chaigne).
 - **Loudness meter and leveler** (`aurelia-core/src/dsp/loudness.rs`, ITU-R BS.1770-5 gating) and **three-band compressor** (`aurelia-core/src/dsp/compressor/`, after Giannoulis, Massberg & Reiss 2012 and Holighaus et al. 2013) with movable crossovers, configurable detector `time constant` (`0.0..=100.0 ms`, `<= 0.05 ms` instantaneous peak preserving `0.5 ms` attacks), 4 granularities (`512`/`1024`/`2048`/`4096` base at 48 kHz), and 4 transforms: `TimeLr4` (zero-latency 24 dB/oct LR4 + AP2 phase-aligned crossover in `f64`, flat within `±0.001 dB`), `SpectralTightWola` (sqrt-Hann 75% overlap exact NOLA tight frame, `> 139 dB` SNR in `f32`), `SpectralPseudoMr` (bidirectional frequency-axis sidechain over tight WOLA), and `SpectralDualRes` (parallel `N` low/mid + `N/4` high WOLA aligned by exact `3N/4` delay line with complementary residual synthesis, `> 139 dB` SNR in `f32`). All spectral hot loops are `fearless_simd`-vectorized and driven by `TimeLessFftBackend` in production (zero `MicroFft` outside `no_std` core unit tests).
@@ -125,17 +126,20 @@ cargo run --release -p aurelia-host --example block_sizing # cost per stage and 
 
 ## Block Size
 
-Measured with `block_sizing` on one ARM64 Android phone (2.5 GHz performance core `cpu 7` and 2.0 GHz efficiency core `cpu 0`, pinned with `taskset`, other processes running), 48 kHz, every native stage enabled, 10-band EQ, no Faust node, 8 s per row. Each cell is *mean load of one core / 99.9th-percentile block as a share of its deadline*, from one run (2026-12-13, `timeless-fft` backend + `fearless_simd` compressor); peaks vary between runs.
+Measured with `block_sizing` on one ARM64 Android phone (2.5 GHz performance core `cpu 7` and 2.0 GHz efficiency core `cpu 0`, pinned with `taskset`, other processes running), 48 kHz, every native stage enabled, 10-band EQ, no Faust node, 8 s per row. Paired interleaved A/B benchmark (`n = 5` each, `A/B/B/A/A/B/B/A/A/B`, 2026-12-13) comparing `rtconv-simd` ordered (`A`) vs `TimeLessNupcConvolver` native unordered (`B`), reporting median (IQR):
 
-| Frames | ms | Fast core, IR 4096 | Fast core, IR 65536 | Slow core, IR 4096 | Slow core, IR 65536 |
-| ---: | ---: | :--- | :--- | :--- | :--- |
-| 32 | 0.67 | 7.7 % / 29.8 % | 9.2 % / 43.9 % | 25.7 % / 87.3 % | 38.2 % / 216.8 % |
-| 64 | 1.33 | 7.6 % / 21.8 % | 9.1 % / 30.5 % | 25.4 % / 73.8 % | 39.7 % / 167.2 % |
-| 128 | 2.67 | 7.6 % / 20.5 % | 9.1 % / 20.3 % | 27.9 % / 75.1 % | 41.1 % / 140.3 % |
-| 192 | 4.00 | 7.6 % / 19.1 % | 9.1 % / 19.8 % | 29.8 % / 79.6 % | 37.6 % / 76.1 % |
-| 256 | 5.33 | 7.6 % / 17.6 % | 9.0 % / 14.9 % | 29.5 % / 61.4 % | 41.2 % / 87.7 % |
-| 512 | 10.67 | 7.5 % / 12.5 % | 8.9 % / 18.5 % | 29.1 % / 48.7 % | 31.1 % / 41.0 % |
-| 1024 | 21.33 | 7.4 % / 10.9 % | 8.9 % / 12.1 % | 27.9 % / 39.6 % | 31.9 % / 39.9 % |
+| Metric | Fast core A (`rtconv` ordered) | Fast core B (`TimeLessNupc`) | Fast Delta | Slow core A (`rtconv` ordered) | Slow core B (`TimeLessNupc`) | Slow Delta |
+| :--- | :--- | :--- | ---: | :--- | :--- | ---: |
+| `convolver 4096` alone @ 192 | 1.83 % (0.03) | 1.39 % (0.00) | -24.0 % | 9.74 % (3.33) | 6.07 % (0.33) | -37.7 % |
+| `convolver 65536` alone @ 192 | 2.77 % (0.03) | 2.14 % (0.06) | -22.7 % | 17.44 % (4.73) | 9.08 % (1.47) | -47.9 % |
+| Full chain IR 4096 @ 64 (mean / p99.9) | 6.40 % / 8.90 % | 6.00 % / 8.20 % | -6.3 % / -7.9 % | 28.60 % / 82.50 % | 22.50 % / 61.80 % | -21.3 % / -25.1 % |
+| Full chain IR 4096 @ 192 (mean / p99.9) | 6.40 % / 8.30 % | 5.90 % / 7.30 % | -7.8 % / -12.0 % | 28.40 % / 48.50 % | 22.30 % / 34.80 % | -21.5 % / -28.2 % |
+| Full chain IR 4096 @ 256 (mean / p99.9) | 6.30 % / 7.20 % | 5.90 % / 6.80 % | -6.3 % / -5.6 % | 28.10 % / 45.00 % | 21.60 % / 30.80 % | -23.1 % / -31.6 % |
+| Full chain IR 4096 @ 512 (mean / p99.9) | 6.30 % / 6.90 % | 5.90 % / 6.40 % | -6.3 % / -7.2 % | 27.90 % / 40.50 % | 21.50 % / 27.20 % | -22.9 % / -32.8 % |
+| Full chain IR 65536 @ 64 (mean / p99.9) | 7.60 % / 18.00 % | 7.00 % / 15.80 % | -7.9 % / -12.2 % | 38.00 % / 105.60 % | 25.10 % / 61.90 % | -33.9 % / -41.4 % |
+| Full chain IR 65536 @ 192 (mean / p99.9) | 7.50 % / 11.80 % | 6.90 % / 13.10 % | -8.0 % / +11.0 % | 36.60 % / 56.40 % | 25.10 % / 45.90 % | -31.4 % / -18.6 % |
+| Full chain IR 65536 @ 256 (mean / p99.9) | 7.50 % / 10.80 % | 6.70 % / 9.30 % | -10.7 % / -13.9 % | 36.50 % / 53.70 % | 25.60 % / 58.60 % | -29.9 % / +9.1 % |
+| Full chain IR 65536 @ 512 (mean / p99.9) | 7.50 % / 9.80 % | 6.70 % / 10.40 % | -10.7 % / +6.1 % | 35.80 % / 50.90 % | 24.10 % / 33.10 % | -32.7 % / -35.0 % |
 
 Compressor alone at 48 kHz (default granularity `2048`, including the `0.70 % / 1.90 %` empty-chain floor):
 
@@ -146,10 +150,8 @@ Compressor alone at 48 kHz (default granularity `2048`, including the `0.70 % / 
 | `SpectralPseudoMr` (lat 2048) | 1.11 % / 3.79 % (p99.9 4.6 / 29.0 %) | 1.10 % / 3.81 % (p99.9 2.2 / 21.4 %) | 1.09 % / 3.78 % (p99.9 1.8 / 18.8 %) |
 | `SpectralDualRes` (2048+512, lat 2048) | 1.14 % / 4.41 % (p99.9 4.1 / 35.8 %) | 1.12 % / 4.27 % (p99.9 2.7 / 21.3 %) | 1.12 % / 4.27 % (p99.9 1.9 / 10.6 %) |
 
-- The mean hardly depends on the block size; the peaks do.
-- On the fast core the 99.9th percentile stayed under 44 % of the deadline even at 32 frames with a 65536-tap stereo convolver. On the slow core keep the block at 192–512 frames or pin audio off efficiency cores.
-- With every movable stage off the chain costs `0.70 / 1.90 %` (fast / slow core): the saturator's delay line and the limiter's detector. On top of that, mean load at 192 frames: convolver 4096 taps `1.44 / 10.1 %`, 65536 taps `2.56 / 21.3 %`, virtual bass `1.83 / 4.7 %`, saturator `1.12 / 4.2 %`, 10-band EQ `0.75 / 1.5 %`, compressor `TimeLr4` `0.72 / 1.9 %`, reverb `0.30 / 1.6 %`, widener `0.20 / 0.5 %`, dither `0.14 / 0.6 %`.
-- Memory at 48 kHz: convolver workspace `131 KiB` per channel for 4096 taps and `1307 KiB` for 65536, core workspace `674 KiB` (reverb `60 KiB` and worst-case compressor `276 KiB` covering `G4096 + DualRes`, each twice, plus delay lines), core state `49.5 KiB`.
+- Subtracting the `0.61 % / 1.80 %` empty-chain floor at 192 frames, `TimeLessNupcConvolver` reduces net convolver load by **36.1 %** (4096 taps) and **29.2 %** (65536 taps) on the fast core, and by **45.5 %** (4096 taps) and **53.1 %** (65536 taps, 2.13× speedup) on the slow core, bringing slow-core 65536-tap p99.9 at 64 frames safely below the deadline (`105.6 % -> 61.9 %`).
+- Memory at 48 kHz: `StereoIr` (primary + spare stereo pairs sharing `Arc<PreparedIr>` spectra) uses `482 KiB` total for 4096 taps (`38 KiB` shared + `100 KiB` runtime per instance; vs `524 KiB` previously) and `4282 KiB` (`4.18 MiB`) total for 65536 taps (`543 KiB` shared + `798 KiB` runtime per instance; vs `5228 KiB` previously, `-18.1 %`). Core workspace is `674 KiB` (reverb `60 KiB` and worst-case compressor `276 KiB` covering `G4096 + DualRes`, each twice, plus delay lines); core state is `49.5 KiB`.
 
 ## Verification
 

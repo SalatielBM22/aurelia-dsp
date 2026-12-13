@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Native unordered `timeless-fft` NUPC convolver (`crates/aurelia-host/src/convolver/`: `TimeLessNupcConvolver`, `PreparedIr`, Wefers practical schedule with collision-free staggers, L1d 4K-aliasing stride padding, 64-tap `fearless_simd` direct FIR head, zero `unsafe`, zero heap allocations in audio), integrated into `StereoIr` with `Arc<PreparedIr>` spectrum sharing across primary and spare pairs (-24% to -48% isolated convolver load and -18% `StereoIr` memory at 65536 taps on ARM64).
+- `StereoConvolverSlot<'a>` in `aurelia-core` generalizing `HostSlots<'a, L>::convolver` to `&mut dyn ConvolverNode`, plus `aurelia_hotloop_convolver_timeless` audited by `scripts/check_asm.py` (`aurelia_host::convolver::*`).
 - True multiband time/frequency compressor (`crates/aurelia-core/src/dsp/compressor/`):
   - `TimeLr4` (`time_lr4.rs`): zero-latency 4th-order Linkwitz-Riley (24 dB/oct) parallel 3-band crossover with 2nd-order All-Pass (`AP2`) phase alignment in `f64` (unity sum flat to `< 1e-10 dB` across 20 Hz–20 kHz).
   - Canonical Giannoulis 2012 log-domain ballistics (`ballistics.rs`) with configurable detector `time constant` (`0.0..=100.0 ms`, default `10.0 ms`; `<= 0.05 ms` instantaneous peak preserving `0.5 ms` attacks).

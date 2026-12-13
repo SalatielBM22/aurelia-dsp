@@ -48,10 +48,12 @@ crates/aurelia-core/src/
     └── smooth.rs          20 ms control ramps, post gain ramp
 
 crates/aurelia-host/src/
-├── lib.rs                 public re-exports (33 LOC)
+├── lib.rs                 public re-exports (37 LOC)
+├── convolver/             mod.rs (TimeLessNupcConvolver, PreparedIr, 64-tap fearless_simd HeadFir),
+│                          plan.rs (Wefers schedule & collision-free staggers), stage.rs (unordered FDL)
 ├── runtime/
 │   ├── engine/            mod.rs (Engine on the audio thread, Controller on the control thread),
-│   │                      command.rs, meters.rs, stereo_ir.rs
+│   │                      command.rs, meters.rs, stereo_ir.rs (Arc<PreparedIr> shared across spares)
 │   ├── state.rs           ChainState and its preset text (tests in state/tests.rs)
 │   ├── swap.rs            AtomicCoreParams, for hosts driving AureliaCore directly
 │   └── faust_node.rs      FaustLiveNode
@@ -81,7 +83,7 @@ input → scrub NaN/Inf → leveler → [kernel: movable stages in ChainOrder] �
 
 - **Kernel** (`runtime/kernel.rs`). Knows its nodes by number only. A stage that is off is replaced by a delay line of its latency, so switching never moves the audio in time. A switch crossfades that stage over 10 ms. A new order is run beside the old one on second instances that carry on from the same state, then crossfaded: about 20 ms, 47 ms when the stretch includes the compressor. A change asked for during another waits for it.
 - **Rack** (`runtime/rack.rs`). Maps node numbers to the core's modules, their spares, and the host's processors in `HostSlots`.
-- **Host slots.** The convolver pair and the live node belong to the host and are lent for each block. To be moved without dropping out each needs a second instance (a second convolver pair; `LiveDspNode::twin`). During a replacement the spare is the outgoing processor. `HostSlots` has two lifetimes: `'a` for the borrows and `'w` for the convolver's memory. The spare convolver is `&mut dyn ConvolverNode`, like the spare live node: during a replacement it belongs to another response, whose memory has a lifetime of its own, and `&mut HybridNupcConvolver<'w, F>` is invariant in `'w`. One virtual call per convolved chunk is the price.
+- **Host slots.** The convolver pair and the live node belong to the host and are lent for each block via `HostSlots<'a, L>`. Both primary (`StereoConvolverSlot<'a>`) and spare (`SpareConvolvers<'a>`) convolvers are `&mut dyn ConvolverNode`, allowing the host to plug in either `TimeLessNupcConvolver` (100% safe, owned, native unordered `timeless-fft`) or `HybridNupcConvolver` (`no_std`) cleanly without extra lifetimes or generics on `HostSlots`. One virtual call per convolved chunk is the price.
 - **Latency.** Fixed by the sample rate: the saturator's 40 samples and the limiter's lookahead (240 at 48 kHz) are spent whether they run or not. It grows only while the compressor runs in a spectral transform (`Tight WOLA`, `Pseudo-MR`, or `Dual-Res` — frame length `512`/`1024`/`2048` default/`4096` at 44.1/48 kHz, scaled at 96/192 kHz up to `16384`) and by the delay built into an impulse response (its loudest tap). `Controller::latency_samples` reports it one block later.
 
 | fs | 44.1 kHz | 48 kHz | 96 kHz | 192 kHz |
@@ -96,7 +98,7 @@ input → scrub NaN/Inf → leveler → [kernel: movable stages in ChainOrder] �
 - **Errors are values.** `AureliaError` (`#[non_exhaustive]`, `Display`, `core::error::Error` under `no_std`) is the one error type of the core and the engine. `try_prepare` and `Engine::try_new` refuse a sample rate outside 8–384 kHz (NaN and infinity included) and short memory; `Controller::try_send` hands the command back with `QueueFull` or `EngineDisconnected`, and refuses a `Param` the stage does not have, or a non-finite value, before it reaches the queue. `prepare` (an `Option`), `send` (the command alone) and `Engine::new` (panics) remain as thin wrappers.
 - **SemVer.** `AureliaError`, `Command` and `Meters` are `#[non_exhaustive]`. `CoreParams` and `EqBand` are not, on purpose: callers build them as `CoreParams { stages, ..CoreParams::default() }`, which `#[non_exhaustive]` forbids outside the crate.
 - **Non-finite input.** Audio is scrubbed at the input and after a live node; a non-finite control is ignored by the stage that receives it (and refused by `try_send`).
-- **`unsafe`.** Confined to `aurelia-owned` (Miri in CI), `crates/aurelia-jni/src/ffi/` (`// SAFETY:` + `catch_unwind` at every C/JNI boundary), and the counting allocators of the real-time zero-alloc tests (`aurelia-host/tests/realtime.rs`, `aurelia-jni/tests/jitter_and_rt.rs`). CI greps for any other.
+- **`unsafe`.** Confined to `aurelia-owned` (Miri in CI), `crates/aurelia-jni/src/ffi/` (`// SAFETY:` + `catch_unwind` at every C/JNI boundary), and the counting allocators of the real-time zero-alloc tests (`aurelia-host/tests/realtime.rs`, `aurelia-host/tests/convolver_timeless.rs`, `aurelia-jni/tests/jitter_and_rt.rs`). CI greps for any other.
 
 ## 5. Memory and stack
 
@@ -106,8 +108,8 @@ Measured at 48 kHz (`examples/block_sizing.rs`, README):
 | :--- | ---: |
 | `AureliaCore` state, with the copies a move takes (`N` stereo chunks of 64 samples, 4.5 KiB) kept there rather than on the stack | 49.5 KiB |
 | Core workspace (`core_workspace_len`): reverb 60 KiB and worst-case compressor (`G4096 + DualRes`) 276 KiB, each twice, and the delay lines | 674 KiB |
-| Convolver workspace per channel, 4096 taps / 65536 taps | 131 KiB / 1.28 MiB |
-| `StereoIr` | four convolvers (a second pair for moves), so twice the above per channel |
+| `TimeLessNupcConvolver` per channel (`PreparedIr` + runtime), 4096 taps / 65536 taps | 139 KiB (38 shared + 100 rt) / 1341 KiB (543 shared + 798 rt) |
+| `StereoIr` total (primary + spare stereo pairs sharing `Arc<PreparedIr>`), 4096 / 65536 taps | 482 KiB / 4282 KiB (4.18 MiB) |
 | Command queue | 256 places |
 
 Memory that depends on the sample rate is lent by the caller, sized by `*_workspace_len(fs)`. The stack frames of the audio thread are bounded by the assembly audit (section 7): at most 1744 B on AArch64, in the kernel's move path; 1152 B for a steady block of the whole chain.
@@ -133,7 +135,7 @@ Memory that depends on the sample rate is lent by the caller, sized by `*_worksp
 
 `crates/aurelia-host/examples/asm_hotloops.rs` has one outlined `aurelia_hotloop_*` function per stage the audio thread runs (EQ, limiter, reverb, compressor in either domain, saturator, virtual bass, crossfeed, widener, dither, and the whole chain in a steady block). `scripts/check_asm.py` reads `llvm-objdump -d --demangle` of its release build, follows direct calls from those roots into `aurelia_core`, and fails on any allocator call, any panic edge inside a loop (a branch from inside a backward-branch range to a panic call or its cold block) and any stack frame over 2048 B. Calls through a vtable cannot be followed; every module reached that way has a root of its own. `HybridNupcConvolver` is not followed: its loops are those of `rtconv-simd`, inlined into it, which this repository does not change; the auditor lists it as not followed.
 
-The first run found 142 panic edges in the loops of 11 functions and a 7600 B frame. Indices the compiler could not see in range (node numbers from orders read at run time, ring positions, slices at offsets) are now taken `% N`, saturated with `min`, or asked with `get`, `get_mut` and `split_at_*_checked`; the copies a reorder takes live in the kernel's state, and its move path is out of line. None of it changes a sample for a valid state: the suites and the oracle give the same numbers. Measured on an ARM64 Android phone, release build as in CI (including `aurelia_hotloop_compressor_lr4`, `_wola`, and `_dual_res`): 44 functions reached, 0 allocator calls, 0 panic edges in loops, largest frame 1744 B.
+The first run found 142 panic edges in the loops of 11 functions and a 7600 B frame. Indices the compiler could not see in range (node numbers from orders read at run time, ring positions, slices at offsets) are now taken `% N`, saturated with `min`, or asked with `get`, `get_mut` and `split_at_*_checked`; the copies a reorder takes live in the kernel's state, and its move path is out of line. None of it changes a sample for a valid state: the suites and the oracle give the same numbers. Measured on an ARM64 Android phone, release build as in CI (including `aurelia_hotloop_compressor_lr4`, `_wola`, `_dual_res`, and `aurelia_hotloop_convolver_timeless` following `aurelia_host::convolver::*`): 49 functions reached, 0 allocator calls, 0 panic edges in loops, largest frame 1744 B (`TimeLessNupcConvolver::process_block` = 240 B, `StageRuntime::*` <= 192 B).
 
 ### 7.2 Metrological oracle (`oracle-mpmath`)
 
