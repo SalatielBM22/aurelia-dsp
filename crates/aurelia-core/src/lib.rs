@@ -7,29 +7,14 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub mod analog;
-pub mod chain;
-pub mod compressor;
-pub mod convolver;
-pub mod crossfeed;
-mod delay;
-pub mod dither;
-pub mod eq;
+mod dsp;
 mod error;
-mod fade;
-mod kernel;
-pub mod limiter;
-pub mod live;
-pub mod loudness;
-mod matched;
-pub mod module;
-mod oversample;
-mod rack;
-pub mod reverb;
+mod runtime;
 pub mod simd;
-mod smooth;
-mod stages;
-pub mod vbass;
+
+// The modules keep the paths they had before the tree was split in two.
+pub use dsp::{analog, compressor, convolver, crossfeed, dither, eq, limiter, live, loudness, reverb, vbass};
+pub use runtime::{chain, module};
 
 pub use analog::{AnalogSaturator, StereoWidener};
 pub use chain::ChainOrder;
@@ -42,20 +27,20 @@ pub use eq::{
     TptSvfStereo,
 };
 pub use error::AureliaError;
-use kernel::Kernel;
 pub use limiter::{MAX_LOOKAHEAD, TruePeakLimiter};
 pub use live::{BypassLiveNode, LiveDspNode};
 pub use loudness::{Leveler, LoudnessMeter};
 pub use module::{DspModule, Param};
-pub use rack::SpareConvolvers;
-use rack::{Block, Nodes, Spares};
 pub use reverb::{FDN_CHANNELS, FdnReverb, fdn_workspace_len, hadamard8_in_place, householder_in_place};
 use rtconv_simd::fft::MicroFft;
+use runtime::kernel::Kernel;
+pub use runtime::rack::SpareConvolvers;
+use runtime::rack::{Block, Nodes, Spares};
+pub use runtime::stages::{STAGE_COUNT, Stage, StageSet};
 pub use simd::{
     DENORMAL_GUARD, cheap_energy_crossfade, db_to_lin, detect_level, f32_to_q31, flush_denormal, lin_to_db, q31_add,
     q31_mul, q31_to_f32,
 };
-pub use stages::{STAGE_COUNT, Stage, StageSet};
 pub use vbass::VirtualBass;
 
 /// Sample rates the core is designed for.
@@ -187,12 +172,12 @@ pub struct AureliaCore<'a> {
     pub compressor: Compressor3<'a>,
     pub limiter: TruePeakLimiter,
     pub dither: StereoDither,
-    /// Runs the movable stages, see [`kernel`].
+    /// Runs the movable stages, see `runtime/kernel.rs`.
     kernel: Kernel<'a, STAGE_COUNT>,
     spare: Spares<'a>,
     /// Host processors whose second instance is the one in use, one bit each.
     flipped: u16,
-    smoother: smooth::Smoother,
+    smoother: runtime::smooth::Smoother,
 }
 
 impl<'a> AureliaCore<'a> {
@@ -239,7 +224,7 @@ impl<'a> AureliaCore<'a> {
                 compressor: Compressor3::try_prepare(fs, spare_compressor_workspace)?,
             },
             flipped: 0,
-            smoother: smooth::Smoother::new(fs),
+            smoother: runtime::smooth::Smoother::new(fs),
         };
         let delays = Stage::ALL.map(|stage| core.module(stage).map_or(0, |module| module.latency() as usize));
         // 10 ms for every crossfade of the chain.

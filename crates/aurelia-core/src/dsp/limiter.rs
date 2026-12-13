@@ -10,7 +10,7 @@
 //! lookahead set, which only says how long the gain takes to come down, and whether it limits or
 //! not: neither changing it nor switching the limiter off moves the audio in time.
 
-use crate::fade::smooth_step;
+use crate::runtime::fade::smooth_step;
 use crate::simd::{db_to_lin, flush_denormal};
 
 pub const MAX_LOOKAHEAD: usize = 256;

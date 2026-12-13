@@ -9,8 +9,8 @@
 use core::f64::consts::PI;
 
 mod glide;
+mod matched;
 
-use crate::matched;
 use crate::module::{DspModule, Param};
 use crate::simd::{flush_denormal, flush_denormal_f64};
 

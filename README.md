@@ -28,16 +28,21 @@ output
 `CoreParams::order` is a `ChainOrder`, a validated permutation of the movable stages. A UI strip with the input on top maps to it directly. `Engine` runs on the audio thread and a `Controller` sends it every change while it plays:
 
 ```rust
-let (engine, mut control) = Engine::new(48_000.0);      // move `engine` to the audio thread
+let (engine, mut control) = Engine::try_new(48_000.0)?; // move `engine` to the audio thread
 params.stages.set(Stage::VirtualBass, true);
 params.order = params.order.moved(7, 0);                // drag the reverb to the top
-control.send(Command::Params(params)).ok();
+control.try_send(Command::Params(params)).map_err(|(error, _command)| error)?;
 let cutoff = Stage::VirtualBass.param_index("cutoff").unwrap();
 control.send(Command::Param { stage: Stage::VirtualBass, index: cutoff, value: 90.0 }).ok();
+control.send(Command::LiveParamByIndex { index: 0, value: 0.5 }).ok(); // a Faust slider, no allocation
 control.send(Command::ImpulseResponse(Some(Box::new(StereoIr::new(&left, &right)?)))).ok();
 ```
 
-The chain is run by a small real-time kernel (`aurelia-core/src/kernel.rs`) that knows its stages only by number, the way a console strip knows its inserts. It does not allocate, and its worst case is bounded.
+Errors are one enum, `AureliaError` (`#[non_exhaustive]`): a sample rate outside 8–384 kHz, too little memory, a control a stage does not have or a non-finite value, a full queue (the audio thread is not running), an engine that is gone, an order that names a stage twice. `try_send` hands the command back with the reason.
+
+`ChainState` keeps what was sent: `state.to_string()` is a preset keyed by stage and control names (never positions), `text.parse::<ChainState>()?` reads one back and skips what it does not know, and `state.apply_to(&mut control)?` restores everything on an engine rebuilt at another sample rate.
+
+The chain is run by a small real-time kernel (`aurelia-core/src/runtime/kernel.rs`) that knows its stages only by number, the way a console strip knows its inserts. It does not allocate, and its worst case is bounded.
 
 - **Latency only where it is needed.** The saturator and the limiter cost their delay whether they run or not (a delay line stands in), so switching and reordering never move the audio in time: 280 samples at 48 kHz (5.8 ms; limiter 240, saturator 40). The compressor in the frequency domain adds its frame (1280 samples at 48 kHz) only while it is on in that domain, and an impulse response or Faust program adds the delay built into it; `Controller::latency_samples()` follows, one block later. Changing the domain crossfades over 10 ms; during that crossfade the two domains are 26.7 ms apart, so a sustained tone can comb-filter briefly.
 - **No holes, no clicks.** A switch crossfades its stage with that delay line. A new order is run beside the old one on second instances carrying on from the same state; the old one is heard until the new one has filled up, then they are crossfaded. A new impulse response or Faust program is crossfaded from the old one the same way.
@@ -45,11 +50,11 @@ The chain is run by a small real-time kernel (`aurelia-core/src/kernel.rs`) that
 
 While a stage plays, a change to one of its controls travels there over 20 ms (in steps of 16 samples, whatever the block size), the post gain moves every sample and an EQ change glides its coefficients.
 
-Every movable stage is a `DspModule` listed once in `stages.rs`, with its controls described as data. To add an algorithm see [`docs/ADDING_A_MODULE.md`](./docs/ADDING_A_MODULE.md).
+Every movable stage is a `DspModule` listed once in `runtime/stages.rs`, with its controls described as data. To add an algorithm see [`docs/ADDING_A_MODULE.md`](./docs/ADDING_A_MODULE.md).
 
 For the app layer see [`docs/UI_HANDOFF.md`](./docs/UI_HANDOFF.md). The stages are checked against the literature in [`docs/LITERATURE_REVIEW.md`](./docs/LITERATURE_REVIEW.md); candidate algorithms are in [`docs/FLUIDEQ_ALGORITHMS.md`](./docs/FLUIDEQ_ALGORITHMS.md).
 
-`AureliaCore::process_f32_planar` and `process_q31_planar` accept any block length.
+`AureliaCore::process_f32_planar` and `process_q31_planar` accept any block length; `process_with_spares` takes what the host lends for the block (convolvers, live node, their spares, the compressor's FFT) as one `HostSlots`.
 
 ## Architecture & Real-Time Guarantees
 
@@ -57,6 +62,21 @@ For the app layer see [`docs/UI_HANDOFF.md`](./docs/UI_HANDOFF.md). The stages a
 - **`aurelia-host`**: Control plane (`#![forbid(unsafe_code)]`) with `Engine`/`Controller` (wait-free [`rtrb`](https://github.com/mgeier/rtrb) SPSC rings; replaced objects return to the control thread to be freed), `AtomicCoreParams`, [`timeless-fft`](https://github.com/SalatielBM22/TimeLessFFT) real FFT backend (runtime SIMD detection, for the convolver and the compressor's frequency domain), **AureliaEq** FIR synthesis (Type-I WLS QR, `f64` DHT, Arbitrary Phase, Power-Kaiser, Wilson/Orchard-Willson Spectral Factorization), and live **`faust-rs`** compilation (`Cranelift` JIT + `Interp` VM).
 - **`aurelia-owned`**: `no_std`, no dependencies. A block of samples together with the value that borrows it, so that an impulse response or the core can be built on one thread and moved to another.
 - **`aurelia-cli`**: Verification suite & ARM64 NEON / x86_64 real-time benchmark.
+
+## Layout
+
+```text
+crates/aurelia-core/src/   lib.rs (AureliaCore, CoreParams, HostSlots), error.rs (AureliaError), simd.rs
+  dsp/                     the stages and their processors: eq/ (glide, matched), compressor/ (controls,
+                           spectral), limiter, reverb, loudness, convolver, analog, vbass, crossfeed, dither, live
+  runtime/                 stage registry, chain order, kernel, rack, delay lines, fades, smoothing, DspModule
+crates/aurelia-host/src/
+  runtime/                 engine (Engine, Controller, Command, Meters), state (ChainState), swap, faust_node
+  fft/                     timeless (TimeLessFftBackend)
+  fir/                     eq_fir (FIR design), parsers (AutoEq)
+```
+
+Every public path of the flat layout (`aurelia_core::eq::EqBand`, `aurelia_host::fft_backend::TimeLessFftBackend`, ...) is still there. Why it is split this way, the real-time contracts and the measured limits are in [`docs/ARCHITECTURE_AND_LIMITATIONS.md`](./docs/ARCHITECTURE_AND_LIMITATIONS.md).
 
 ## Unsafe code
 
@@ -70,19 +90,19 @@ The DSP engines work in memory lent to them, which keeps the core `no_std` and a
 
 Every source file carries explicit SPDX headers and full license attributions are documented in [`THIRD_PARTY.md`](./THIRD_PARTY.md):
 
-- **AureliaEq Parametric & Crossover Engine** (`aurelia-core/src/eq.rs`, `aurelia-host/src/eq_fir.rs`):
+- **AureliaEq Parametric & Crossover Engine** (`aurelia-core/src/dsp/eq.rs`, `aurelia-host/src/fir/eq_fir.rs`):
   - **Analog-matched bells and shelves** (`FilterFamily::Matched`, after Vicanek 2016): follow the analog curve up to 20 kHz.
   - **Zero-Latency IIR**: Full RBJ Audio EQ Cookbook (`Lowpass`, `Highpass`, `BandpassSkirt`, `BandpassPeak`, `Notch`, `Allpass`, `Allpass1`, `Peak`, `LowShelf`, `HighShelf`, `TiltShelf`), Zavalishin TPT/SVF, and multi-order **Butterworth** (up to 12th order / `72 dB/oct`), **Linkwitz-Riley** (`LR4`/`LR8`/`LR12`, `0 dB` flat crossover sum), and **Bessel** (`Order2`/`4`/`6`).
   - **Linear-Phase FIR**: Type-I **WLS Householder QR** (from `sm-fir-compiler`) & **Power / Fractional Kaiser** windowing via Hybrid Direct+NUPC convolution.
   - **Minimum-Phase FIR**: Analytically-sized `f64` **Discrete Hilbert Transform (DHT)** (`N_fft >= 8L`) + Power-Kaiser tail taper.
   - **Arbitrary-Phase FIR**: Frequency-dependent **group-delay** blend of minimum-phase lows and linear-phase highs (plus optional excess phase), with zero extra runtime CPU cost. This is the Linear/Minimum subset of `sm-fir-compiler` Arbitrary Phase; the Natural reference and region profiles are not implemented. FIR modes design from magnitude only: all-pass EQ bands have no effect there.
-- **Hybrid Direct + NUPC Convolver** (`aurelia-core/src/convolver.rs`, powered by [`SM-Acoustics/rtconv-simd`](https://github.com/SM-Acoustics/rtconv-simd) + `timeless-fft`). A response up to 64 taps runs in the time domain alone; a longer one is one non-uniform partitioned convolver whose first stage is those 64 taps in the time domain.
-- **True-Peak Lookahead Limiter** (`aurelia-core/src/limiter.rs`, ITU-R BS.1770-5 Annex 2 4× polyphase detector; the held gain requirement is released exponentially and averaged over the lookahead, 24 samples minimum; concepts from `bogware/damp` & `Signalsmith DSP`).
-- **8-Channel FDN Reverb** (`aurelia-core/src/reverb.rs`, `Signalsmith DSP` Hadamard/Householder orthogonal diffusion; damping proportional to each delay length, after Jot & Chaigne).
-- **Loudness meter and leveler** (`aurelia-core/src/loudness.rs`, ITU-R BS.1770-5 gating) and **three-band compressor** (`aurelia-core/src/compressor.rs`, after Giannoulis, Massberg & Reiss 2012) with movable crossovers and a choice of split: first-order filters without delay, or pseudo multiresolution on an undersampled STFT frame (`compressor/spectral.rs`, an independent implementation of the technique JamesDSP's compander offers under that name). The time split adds no delay; the frequency split delays by its frame, 1280 samples at 44.1 and 48 kHz (2560 at 96 kHz, 5120 at 192 kHz), only while it is the one in use.
-- **4× oversampled saturator** (`aurelia-core/src/analog.rs`, `oversample.rs`).
-- **Virtual bass** (`aurelia-core/src/vbass.rs`): harmonics 2 to 5 of the missing fundamental by Chebyshev polynomials on three peak-normalized bands (after Oo & Gan 2008, Lee, Lee & Park 2013, Moon, Park & Whang 2016); no added latency.
-- **TPDF + Psychoacoustic Noise-Shaped Dither** (`aurelia-core/src/dither.rs`, coefficients from `CamillaDSP`).
+- **Hybrid Direct + NUPC Convolver** (`aurelia-core/src/dsp/convolver.rs`, powered by [`SM-Acoustics/rtconv-simd`](https://github.com/SM-Acoustics/rtconv-simd) + `timeless-fft`). A response up to 64 taps runs in the time domain alone; a longer one is one non-uniform partitioned convolver whose first stage is those 64 taps in the time domain.
+- **True-Peak Lookahead Limiter** (`aurelia-core/src/dsp/limiter.rs`, ITU-R BS.1770-5 Annex 2 4× polyphase detector; the held gain requirement is released exponentially and averaged over the lookahead, 24 samples minimum; concepts from `bogware/damp` & `Signalsmith DSP`).
+- **8-Channel FDN Reverb** (`aurelia-core/src/dsp/reverb.rs`, `Signalsmith DSP` Hadamard/Householder orthogonal diffusion; damping proportional to each delay length, after Jot & Chaigne).
+- **Loudness meter and leveler** (`aurelia-core/src/dsp/loudness.rs`, ITU-R BS.1770-5 gating) and **three-band compressor** (`aurelia-core/src/dsp/compressor.rs`, after Giannoulis, Massberg & Reiss 2012) with movable crossovers and a choice of split: first-order filters without delay, or pseudo multiresolution on an undersampled STFT frame (`dsp/compressor/spectral.rs`, an independent implementation of the technique JamesDSP's compander offers under that name). The time split adds no delay; the frequency split delays by its frame, 1280 samples at 44.1 and 48 kHz (2560 at 96 kHz, 5120 at 192 kHz), only while it is the one in use.
+- **4× oversampled saturator** (`aurelia-core/src/dsp/analog.rs`, `dsp/oversample.rs`).
+- **Virtual bass** (`aurelia-core/src/dsp/vbass.rs`): harmonics 2 to 5 of the missing fundamental by Chebyshev polynomials on three peak-normalized bands (after Oo & Gan 2008, Lee, Lee & Park 2013, Moon, Park & Whang 2016); no added latency.
+- **TPDF + Psychoacoustic Noise-Shaped Dither** (`aurelia-core/src/dsp/dither.rs`, coefficients from `CamillaDSP`).
 - **Binaural Crossfeed (`bs2b`)**, **Analog Saturation & Stereo Widener (`Airwindows`)**, and **Live Faust DSP (`grame-cncm/faust-rs`)**.
 
 ## Building

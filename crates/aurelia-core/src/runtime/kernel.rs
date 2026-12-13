@@ -15,8 +15,8 @@
 //! - a node whose processor is replaced is crossfaded from the outgoing one to the incoming one
 //!   the same way.
 
-use crate::delay::Delay;
-use crate::fade::{CHUNK, copy, crossfade, ramp};
+use crate::runtime::delay::Delay;
+use crate::runtime::fade::{CHUNK, copy, crossfade, ramp};
 
 /// The processors behind the node numbers.
 pub(crate) trait Rack {

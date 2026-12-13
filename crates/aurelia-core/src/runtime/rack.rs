@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! What the [`Kernel`](crate::kernel::Kernel)'s node numbers stand for: the core's own modules and
+//! What the [`Kernel`](crate::runtime::kernel::Kernel)'s node numbers stand for: the core's own modules and
 //! the processors the host lends for a block, each with the second instance a move needs. This is
 //! the only place where the kernel meets the DSP.
 
 use rtconv_simd::fft::FftEngine;
 
-use crate::fade::CHUNK;
-use crate::kernel::Rack;
+use crate::runtime::fade::CHUNK;
+use crate::runtime::kernel::Rack;
 use crate::{
     AnalogSaturator, Bs2bCrossfeed, Compressor3, ConvolverNode, DspModule, FdnReverb, HostSlots, LiveDspNode,
     ParametricEqBank, Stage, StereoWidener, VirtualBass, scrub,

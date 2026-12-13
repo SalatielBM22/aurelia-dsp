@@ -5,9 +5,9 @@
 //! Zero-allocation Analog Tube/Tape Saturator, Psychoacoustic Bass Enhancer, and
 //! Bass-Safe M/S Stereo Widener (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
+use crate::dsp::oversample::{self, Oversampler4};
 use crate::eq::{SvfMode, TptSvfStereo};
 use crate::module::{DspModule, Param};
-use crate::oversample::{self, Oversampler4};
 use crate::simd::{db_to_lin, flush_denormal};
 
 /// `tanh` as the ninth convergent of Lambert's continued fraction: within 7e-6 of it, and

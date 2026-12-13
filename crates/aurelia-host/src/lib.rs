@@ -7,14 +7,16 @@
 
 #![forbid(unsafe_code)]
 
-pub mod engine;
-pub mod eq_fir;
+mod fft;
+mod fir;
+mod runtime;
+
+// The modules keep the paths they had before the tree was split.
+pub use fft::timeless as fft_backend;
+pub use fir::{eq_fir, parsers};
 #[cfg(feature = "faust")]
-pub mod faust_node;
-pub mod fft_backend;
-pub mod parsers;
-pub mod state;
-pub mod swap;
+pub use runtime::faust_node;
+pub use runtime::{engine, state, swap};
 
 pub use aurelia_core::AureliaError;
 pub use engine::{Command, Controller, Engine, Meters, StereoIr};
