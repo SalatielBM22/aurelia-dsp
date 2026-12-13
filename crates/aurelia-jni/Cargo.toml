@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+[package]
+name = "aurelia-jni"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "C ABI and Android JNI bridge for AureliaDSP with wait-free SPSC capture jitter buffer."
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[features]
+default = []
+faust = ["aurelia-host/faust"]
+
+[dependencies]
+aurelia-core = { path = "../aurelia-core", features = ["std"] }
+aurelia-host = { path = "../aurelia-host", default-features = false }
+rtrb.workspace = true
+jni = "0.21"

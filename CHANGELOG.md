@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `crates/aurelia-jni`: C ABI (`include/aurelia_audio.h`) and Android JNI bridge implementing `docs/FFI_CONTRACT.md` 1:1, with a wait-free SPSC stereo jitter buffer (`rtrb`: 2-burst prefill, fade-out underrun, non-blocking overrun, 1 s >3-burst drift drop, saturating `u32` counters), built-in 440 Hz `-18 dBFS` diagnostic test tone, `StereoIr::from_wav_bytes` WAV resampling, `ChainState` preset round-trip, lightweight JSON metadata (`Stage::ALL`, EQ curve), optional `faust` feature (`FaustBackend::Interp` only, off by default), and multi-threaded zero-alloc real-time tests.
+- `android/`: minimal Android app (`minSdk = 29`, `targetSdk = 35`, `arm64-v8a`) integrating Google Oboe (`oboe_engine.cpp`), `AudioPlaybackCapture` (`AudioCaptureThread`), a foreground service with strict teardown and route-change preset/IR recovery (`AureliaForegroundService`), ~100 ms debounced heavy control coordination (`ControlCoordinator`), and a lightweight diagnostic UI (`MainActivity`), plus `scripts/build_android_libs.sh` and `android/README.md`.
+- CI job `android-aarch64-lib`: cross-compiles `libaurelia_jni.so` for `aarch64-linux-android`, verifies `SONAME` and exported C/JNI symbols, builds `:app:assembleDebug`, and uploads the debug APK artifact.
 - `LICENSE` (GNU AGPL v3.0 text), this changelog and a pull request template.
 - `docs/FFI_CONTRACT.md`: status codes, meters, handle lifetime, jitter buffer, IR files and Faust policy for the JNI layer.
 - Impulse responses from WAV files: `decode_wav_stereo` (PCM 16/24/32-bit, float 32-bit, mono or stereo, also extensible), `resample_ir` and `resample_lead` (Kaiser-windowed sinc in `f64`), `StereoIr::from_wav_bytes`, and `AureliaError::InvalidIr` / `InvalidWav`.

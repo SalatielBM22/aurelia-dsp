@@ -1,6 +1,6 @@
 # FFI contract: what the JNI layer exposes
 
-This is the contract a future `aurelia-jni` crate implements over `aurelia-host`. It is fixed before the code: the Kotlin side and the native side are written against this page. Nothing here exists as code yet; the Rust items it maps onto do.
+This is the contract `crates/aurelia-jni` implements over `aurelia-host`. Both the Kotlin side and the native C++ Oboe layer are written against this page, matching `crates/aurelia-jni/include/aurelia_audio.h` 1:1.
 
 Conventions: every function returns an `i32` status (below) unless it says otherwise; `0` is success. Audio is planar `f32`. Sample rates are `f64` in Hz. Strings are UTF-8.
 
@@ -54,12 +54,18 @@ One handle owns one `Engine` and its `Controller` (`Engine::try_new`). The `Cont
 
 | Function | Thread | Does |
 | :--- | :--- | :--- |
-| `aurelia_create(fs, out_handle)` | control | `Engine::try_new(fs)`; on error writes no handle |
-| `aurelia_take_audio(handle, out_audio)` | control, before the stream starts | moves the `Engine` out to an audio pointer; `-104` if it is already out |
-| `aurelia_process(audio, left, right, frames)` | audio callback | `Engine::process`; no lock, no allocation, no JNI |
-| `aurelia_return_audio(handle, audio)` | control, after the stream has stopped | gives the `Engine` back; the audio pointer is then invalid |
-| `aurelia_try_destroy(handle)` | control | frees everything; `-104` while the audio half is out, and nothing is freed |
+| `aurelia_create(fs, out_handle)` | control | `Engine::try_new(fs)` with default burst sizing; on error writes no handle |
+| `aurelia_create_with_burst(fs, burst_frames, out_handle)` | control | same as `aurelia_create`, sizing the jitter ring for the device's real Oboe burst (`>= max(8192, 4 * burst_frames)`) |
+| `aurelia_take_audio(handle, out_audio)` | control, before the stream starts | moves the audio half (`Engine` + jitter consumer + planar scratch) out to an audio pointer and resets capture counters to 0; `-104` if it is already out |
+| `aurelia_process(audio, left, right, frames)` | audio callback | `Engine::process` on planar buffers; no lock, no allocation, no JNI |
+| `aurelia_process_interleaved_from_ring(audio, interleaved, frames)` | audio callback | pulls from the SPSC jitter ring (or internal 440 Hz `-18 dBFS` test tone), runs `Engine::process`, and writes interleaved stereo `f32`; no lock, no allocation, no JNI |
+| `aurelia_return_audio(handle, audio)` | control, after the stream has stopped | gives the audio half back; the audio pointer is then invalid |
+| `aurelia_take_capture(handle, out_capture)` | control, before capture starts | moves the jitter ring producer half out to a capture pointer; `-104` if it is already out |
+| `aurelia_push_capture_interleaved(capture, interleaved, frames, out_written)` | capture thread | pushes interleaved stereo `f32` frames into the SPSC jitter ring without blocking; drops excess on overrun |
+| `aurelia_return_capture(handle, capture)` | control, after capture thread joins | gives the capture half back; the capture pointer is then invalid |
+| `aurelia_try_destroy(handle)` | control | frees everything; `-104` while either audio or capture half is out, and nothing is freed |
 | `aurelia_capture_stats(handle, out: u32[4])` | control | the jitter buffer's counters (section 4); separate from `aurelia_meters` |
+| `aurelia_set_test_tone(handle, enabled)` | control | toggles the built-in 440 Hz `-18 dBFS` diagnostic sine routed through `Engine::process` |
 
 Order at teardown: stop the Oboe stream and wait for it to close, `return_audio`, then `try_destroy`. `try_destroy` refuses rather than free an `Engine` a callback may still be running. Replaced responses and programs come back to the control thread and are freed in `send`/`collect`, never in `aurelia_process`.
 

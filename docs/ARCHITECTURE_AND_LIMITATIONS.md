@@ -9,6 +9,7 @@ What the code is split into and why, what the audio thread is promised, what mem
 | `aurelia-core` | All DSP and the real-time kernel | `#![no_std]` without `alloc`; `#![forbid(unsafe_code)]`; depends only on `fearless_simd`, `rtconv-simd` and `libm`; builds for `aarch64-unknown-none` and `thumbv7em-none-eabihf` |
 | `aurelia-owned` | A block of memory together with the value that borrows it (`Owned<B>`) | The project's only `unsafe` code, tested under Miri |
 | `aurelia-host` | `Engine`/`Controller`, `ChainState`, FFT backend, FIR design, Faust | `#![forbid(unsafe_code)]`; allocates only off the audio thread |
+| `aurelia-jni` | C ABI (`include/aurelia_audio.h`), Android JNI bridge, wait-free SPSC jitter buffer (`rtrb`) | `#![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]`; safe core logic, `unsafe` strictly in `src/ffi/` with `catch_unwind`; zero heap in audio callback |
 | `aurelia-cli` | End-to-end verification and timing | `#![forbid(unsafe_code)]` |
 
 ## 2. Module organization
@@ -56,6 +57,17 @@ crates/aurelia-host/src/
 ├── fft/timeless.rs        TimeLessFftBackend
 ├── fir/                   eq_fir/ (mod.rs: linear, minimum, arbitrary phase; wls.rs; factor.rs), parsers.rs (AutoEq)
 └── resample/              mod.rs (impulse responses at another rate), wav.rs (RIFF/WAVE reader)
+
+crates/aurelia-jni/
+├── include/aurelia_audio.h C ABI header matching docs/FFI_CONTRACT.md
+└── src/
+    ├── lib.rs             crate root (`#![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]`)
+    ├── status.rs          contract status codes (`0`, `-1..-9`, `-100..-105`) and `BridgeError`
+    ├── codes.rs           boundary enum decoders (`Stage`, `EqMode`, `FilterFamily`, `FilterOrder`, `DitherProfile`)
+    ├── jitter.rs          wait-free SPSC stereo ring (`rtrb`), prefill/underrun/overrun/drift, 440 Hz test tone
+    ├── metadata.rs        no-serde JSON serializers (`Stage::ALL`, state, Faust controls) and EQ curve eval
+    ├── session.rs         safe `AureliaSession` managing `Controller`, `ChainState`, and lent halves
+    └── ffi/               only `unsafe` in `aurelia-jni`: `mod.rs`, `c_api.rs`, `jni_api.rs`, `jni_controls.rs`
 ```
 
 The modules of the flat layout are re-exported at the crate roots (`pub use dsp::{eq, ...}`, `pub use fft::timeless as fft_backend`), so every path that worked before the split still does.
@@ -83,7 +95,7 @@ input → scrub NaN/Inf → leveler → [kernel: movable stages in ChainOrder] �
 - **Errors are values.** `AureliaError` (`#[non_exhaustive]`, `Display`, `core::error::Error` under `no_std`) is the one error type of the core and the engine. `try_prepare` and `Engine::try_new` refuse a sample rate outside 8–384 kHz (NaN and infinity included) and short memory; `Controller::try_send` hands the command back with `QueueFull` or `EngineDisconnected`, and refuses a `Param` the stage does not have, or a non-finite value, before it reaches the queue. `prepare` (an `Option`), `send` (the command alone) and `Engine::new` (panics) remain as thin wrappers.
 - **SemVer.** `AureliaError`, `Command` and `Meters` are `#[non_exhaustive]`. `CoreParams` and `EqBand` are not, on purpose: callers build them as `CoreParams { stages, ..CoreParams::default() }`, which `#[non_exhaustive]` forbids outside the crate.
 - **Non-finite input.** Audio is scrubbed at the input and after a live node; a non-finite control is ignored by the stage that receives it (and refused by `try_send`).
-- **`unsafe`.** Only in `aurelia-owned` (Miri in CI) and in the counting allocator of the real-time test. CI greps for any other.
+- **`unsafe`.** Confined to `aurelia-owned` (Miri in CI), `crates/aurelia-jni/src/ffi/` (`// SAFETY:` + `catch_unwind` at every C/JNI boundary), and the counting allocators of the real-time zero-alloc tests (`aurelia-host/tests/realtime.rs`, `aurelia-jni/tests/jitter_and_rt.rs`). CI greps for any other.
 
 ## 5. Memory and stack
 
@@ -110,7 +122,8 @@ Memory that depends on the sample rate is lent by the caller, sized by `*_worksp
 | `hygiene-and-provenance` | `cargo fmt --check`; SPDX license and copyright on every `.rs` and `.py` (`scripts/check_headers.py`); `cargo doc` with warnings as errors; `#![forbid(unsafe_code)]` in every crate root; `unsafe` confined; no third-party trademarks anywhere in the tree |
 | `aurelia-owned-miri` | The only `unsafe` code under Miri |
 | `aurelia-core-nostd` | `aurelia-core` alone with exactly its three dependencies: `no_std` on the host, `aarch64-unknown-none` and `thumbv7em-none-eabihf`; clippy; its tests |
-| `workspace` | Clippy and the tests of every crate (x86-64), the CLI end to end |
+| `workspace` | Clippy and the tests of every crate (x86-64), `aurelia-host --no-default-features`, `aurelia-jni` with and without `faust`, the CLI end to end |
+| `android-aarch64-lib` | Cross-compiles `libaurelia_jni.so` (`aarch64-linux-android`), checks `SONAME` and exported C/JNI symbols, builds `:app:assembleDebug` and uploads the APK artifact |
 | `workspace-aarch64` | Release tests of every crate and the CLI on ARM64 |
 | `asm-audit` | The hot loops in the release disassembly, x86-64 AVX2+FMA (`target-cpu=x86-64-v3`) and AArch64 NEON |
 | `oracle-mpmath` | The real code against a 169-bit reference, on x86-64 and ARM64 |

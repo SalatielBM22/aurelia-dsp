@@ -6,11 +6,13 @@ For whoever builds the Android app (Kotlin and/or Slint): the engine is driven t
 
 | Exists | Does not exist |
 | :--- | :--- |
-| DSP engine (`aurelia-core`, `no_std`, no heap on the audio thread) | Android app, audio capture and playback |
-| `Engine` / `Controller` in `aurelia-host`: every change reaches the audio thread while it plays | JNI layer or any `cdylib` crate |
-| FIR design, Faust, loudness, gain and output peak meters, verification CLI | Spectrum meter |
+| DSP engine (`aurelia-core`, `no_std`, no heap on the audio thread) | Spectrum meter |
+| `Engine` / `Controller` in `aurelia-host`: every change reaches the audio thread while it plays | Full graphic EQ curve editor UI |
+| FIR design, Faust, loudness, gain and output peak meters, verification CLI | |
+| C ABI + Android JNI bridge (`crates/aurelia-jni`, `docs/FFI_CONTRACT.md`) with `rtrb` jitter buffer | |
+| Minimal Android diagnostic app (`android/`, API 29+, Oboe + `AudioPlaybackCapture` + 440 Hz test tone) | |
 
-`cargo test --workspace` passes natively on ARM64 Android (Termux). Nothing was tried inside an app process.
+`cargo test --workspace` and `cargo test -p aurelia-jni` pass natively on ARM64 Android (Termux); CI cross-compiles `libaurelia_jni.so` for `aarch64-linux-android` and publishes the debug APK artifact for on-device listening tests.
 
 ## Threading
 

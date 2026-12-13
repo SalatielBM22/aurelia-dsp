@@ -37,17 +37,25 @@ jobs:
         run: |
           python3 scripts/check_headers.py --self-test
           python3 scripts/check_headers.py
-      - name: Verify #![forbid(unsafe_code)] in all crate roots
+      - name: Verify #![forbid(unsafe_code)] in safe crate roots and #![deny(...)] in aurelia-jni
         run: |
           for root in crates/aurelia-core/src/lib.rs crates/aurelia-host/src/lib.rs crates/aurelia-cli/src/main.rs; do
             grep -q '#!\[forbid(unsafe_code)\]' "$root" || { echo "Missing forbid(unsafe_code) in $root"; exit 1; }
           done
-      - name: Verify unsafe code stays in aurelia-owned
-        # The one other place is the counting allocator of the real-time test.
+          grep -q '#!\[deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)\]' crates/aurelia-jni/src/lib.rs \
+            || { echo "Missing unsafe deny lints in crates/aurelia-jni/src/lib.rs"; exit 1; }
+      - name: Verify unsafe code stays in aurelia-owned and aurelia-jni/src/ffi
+        # Other permitted places: the counting allocators of the real-time zero-alloc tests
+        # and the C ABI integration test calling `extern "C"` functions in `aurelia-jni`.
         run: |
           if grep -rnE '^[^/]*\bunsafe (\{|fn |impl |extern )' crates --include='*.rs' \
-              | grep -v -e '^crates/aurelia-owned/' -e '^crates/aurelia-host/tests/realtime.rs:'; then
-            echo "unsafe code outside aurelia-owned"
+              | grep -v \
+                  -e '^crates/aurelia-owned/' \
+                  -e '^crates/aurelia-host/tests/realtime.rs:' \
+                  -e '^crates/aurelia-jni/src/ffi/' \
+                  -e '^crates/aurelia-jni/tests/jitter_and_rt.rs:' \
+                  -e '^crates/aurelia-jni/tests/session_lifecycle.rs:'; then
+            echo "unsafe code outside permitted modules"
             exit 1
           fi
       - name: No secrets, local paths, private names or third-party trademarks
@@ -132,8 +140,95 @@ jobs:
         run: |
           cargo clippy -p aurelia-host --no-default-features --all-targets -- -D warnings
           cargo test -p aurelia-host --no-default-features -- --nocapture
+      - name: aurelia-jni with and without Faust
+        run: |
+          cargo clippy -p aurelia-jni --all-targets -- -D warnings
+          cargo clippy -p aurelia-jni --features faust --all-targets -- -D warnings
+          cargo test -p aurelia-jni -- --nocapture
+          cargo test -p aurelia-jni --features faust -- --nocapture
       - name: CLI verification chain
         run: cargo run --release -p aurelia-cli
+
+  android-aarch64-lib:
+    name: Android ARM64 library (libaurelia_jni.so) and debug APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install Rust toolchain and Android aarch64 target
+        run: |
+          rustup toolchain install stable --profile minimal \
+            --component llvm-tools \
+            --target aarch64-linux-android
+          rustup default stable
+      - name: Cross-compile libaurelia_jni.so for aarch64-linux-android (without Faust)
+        run: |
+          set -euo pipefail
+          ./scripts/build_android_libs.sh
+      - name: Verify SONAME and exported C ABI + JNI symbols
+        run: |
+          set -euo pipefail
+          SO="android/app/src/main/jniLibs/arm64-v8a/libaurelia_jni.so"
+          NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          NDK_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$NDK_BIN/llvm-readelf" -d "$SO" | grep -F "SONAME" | grep -F "libaurelia_jni.so"
+          SYMS="$("$NDK_BIN/llvm-nm" -D --defined-only "$SO")"
+          for sym in \
+            aurelia_create \
+            aurelia_create_with_burst \
+            aurelia_take_audio \
+            aurelia_process \
+            aurelia_process_interleaved_from_ring \
+            aurelia_return_audio \
+            aurelia_take_capture \
+            aurelia_push_capture_interleaved \
+            aurelia_return_capture \
+            aurelia_try_destroy \
+            aurelia_meters \
+            aurelia_capture_stats \
+            aurelia_set_test_tone \
+            Java_com_smacoustics_aurelia_AureliaNative_nativeCreate \
+            Java_com_smacoustics_aurelia_AureliaNative_nativeTakeAudio \
+            Java_com_smacoustics_aurelia_AureliaNative_nativeReturnAudio \
+            Java_com_smacoustics_aurelia_AureliaNative_nativeTakeCapture \
+            Java_com_smacoustics_aurelia_AureliaNative_nativePushCapture \
+            Java_com_smacoustics_aurelia_AureliaNative_nativeReturnCapture \
+            Java_com_smacoustics_aurelia_AureliaNative_nativeTryDestroy \
+            Java_com_smacoustics_aurelia_AureliaNative_nativeReadMeters \
+            Java_com_smacoustics_aurelia_AureliaNative_nativeReadCaptureStats \
+            Java_com_smacoustics_aurelia_AureliaNative_nativeDescribeStages \
+            Java_com_smacoustics_aurelia_AureliaNative_nativeLoadIrWavBytes \
+            Java_com_smacoustics_aurelia_AureliaNative_nativeExportPreset \
+            Java_com_smacoustics_aurelia_AureliaNative_nativeImportPreset
+          do
+            printf '%s\n' "$SYMS" | grep -qE " ${sym}$" || { echo "Missing exported symbol: $sym"; exit 1; }
+          done
+          echo "All required C ABI and JNI symbols verified in $SO."
+      - name: Setup Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Build Android debug APK (Oboe + AudioPlaybackCapture)
+        run: |
+          set -euo pipefail
+          if [ -n "${JAVA_HOME_17_X64:-}" ]; then
+            export JAVA_HOME="$JAVA_HOME_17_X64"
+            export PATH="$JAVA_HOME/bin:$PATH"
+          fi
+          cd android
+          gradle :app:assembleDebug --no-daemon --stacktrace
+          test -f app/build/outputs/apk/debug/app-debug.apk
+          # Confirm libaurelia_oboe.so references libaurelia_jni.so by SONAME (no build-host path).
+          NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          OBOE_SO="$(find app/build -name libaurelia_oboe.so | head -n 1)"
+          "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d "$OBOE_SO" \
+            | grep -F "NEEDED" | grep -F "[libaurelia_jni.so]"
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aurelia-dsp-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
 
   workspace-aarch64:
     name: Full workspace on ARM64 (release tests, CLI end to end)
