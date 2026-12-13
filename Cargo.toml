@@ -8,6 +8,7 @@ members = [
     "crates/aurelia-core",
     "crates/aurelia-host",
     "crates/aurelia-cli",
+    "crates/aurelia-jni",
 ]
 
 [workspace.package]
