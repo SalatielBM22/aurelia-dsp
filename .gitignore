@@ -6,3 +6,9 @@ Cargo.lock
 __pycache__/
 *.pyc
 *.profraw
+android/.gradle/
+android/build/
+android/app/build/
+android/app/.cxx/
+android/app/src/main/jniLibs/
+android/local.properties

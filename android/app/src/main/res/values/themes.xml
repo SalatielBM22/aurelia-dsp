@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
+  SPDX-License-Identifier: AGPL-3.0-or-later
+-->
+<resources>
+    <style name="Theme.Aurelia" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">#111318</item>
+        <item name="android:textColorPrimary">#E6EAF2</item>
+        <item name="android:textColorSecondary">#9AA4B2</item>
+        <item name="colorAccent">#4EA1FF</item>
+    </style>
+</resources>
