@@ -101,7 +101,7 @@ pub fn aurelia_hotloop_dither(dither: &mut StereoDither, left: &mut [f32], right
 /// The whole chain once it runs steadily: every core stage on, no host slot.
 #[inline(never)]
 pub fn aurelia_hotloop_kernel(core: &mut AureliaCore<'_>, fft: &dyn FftEngine, left: &mut [f32], right: &mut [f32]) {
-    let slots: HostSlots<'_, '_, TimeLessFftBackend> = HostSlots::with_fft(fft);
+    let slots: HostSlots<'_> = HostSlots::with_fft(fft);
     core.process_with_spares(left, right, slots);
 }
 

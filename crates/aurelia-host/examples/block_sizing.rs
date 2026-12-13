@@ -74,7 +74,7 @@ fn run(params: CoreParams, mode: TransformMode, ir_len: usize, block: usize) -> 
             *x = (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
         }
         let start = Instant::now();
-        let slots: HostSlots<_> = HostSlots {
+        let slots: HostSlots<'_> = HostSlots {
             convolver: Some((&mut ca, &mut cb, &mut tl, &mut tr)),
             ..HostSlots::with_fft(&spectral)
         };

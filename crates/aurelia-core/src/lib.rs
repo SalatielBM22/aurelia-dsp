@@ -112,6 +112,14 @@ pub type StereoConvolverPair<'a, 'b, F> = (
     &'a mut [f32],
 );
 
+/// Type-erased stereo convolver pair with caller-owned scratch slices, accepted by [`HostSlots`].
+pub type StereoConvolverSlot<'a> = (
+    &'a mut dyn ConvolverNode,
+    &'a mut dyn ConvolverNode,
+    &'a mut [f32],
+    &'a mut [f32],
+);
+
 fn scrub(left: &mut [f32], right: &mut [f32]) {
     for x in left.iter_mut().chain(right) {
         if !x.is_finite() {
@@ -127,13 +135,13 @@ fn scrub(left: &mut [f32], right: &mut [f32]) {
 /// # use aurelia_core::{HostSlots, LiveDspNode};
 /// # use rtconv_simd::fft::FftEngine;
 /// # fn block<F: FftEngine>(fft: &F, live: &mut dyn LiveDspNode) {
-/// let slots = HostSlots::<F, dyn LiveDspNode> { live: Some(live), ..HostSlots::with_fft(fft) };
+/// let slots = HostSlots::<dyn LiveDspNode> { live: Some(live), ..HostSlots::with_fft(fft) };
 /// # let _ = slots;
 /// # }
 /// ```
-pub struct HostSlots<'a, 'w, F: rtconv_simd::fft::FftEngine, L: LiveDspNode + ?Sized = BypassLiveNode> {
+pub struct HostSlots<'a, L: LiveDspNode + ?Sized = BypassLiveNode> {
     /// The convolver pair, with scratch for it.
-    pub convolver: Option<StereoConvolverPair<'a, 'w, F>>,
+    pub convolver: Option<StereoConvolverSlot<'a>>,
     /// A second pair with the same responses lets the convolver be moved in the chain without
     /// dropping out (which pair plays is up to the core, so pass both on every call). During a
     /// [`AureliaCore::replace`], the outgoing pair instead, absent if there was none.
@@ -147,7 +155,7 @@ pub struct HostSlots<'a, 'w, F: rtconv_simd::fft::FftEngine, L: LiveDspNode + ?S
     pub spectral_fft: &'a dyn rtconv_simd::fft::FftEngine,
 }
 
-impl<'a, F: rtconv_simd::fft::FftEngine, L: LiveDspNode + ?Sized> HostSlots<'a, '_, F, L> {
+impl<'a, L: LiveDspNode + ?Sized> HostSlots<'a, L> {
     /// No processor lent, only the transform.
     pub fn with_fft(spectral_fft: &'a dyn rtconv_simd::fft::FftEngine) -> Self {
         Self {
@@ -313,7 +321,8 @@ impl<'a> AureliaCore<'a> {
         L: LiveDspNode + ?Sized,
     {
         let slots = HostSlots {
-            convolver: convolver_lr,
+            convolver: convolver_lr
+                .map(|(a, b, c, d)| (a as &mut dyn ConvolverNode, b as &mut dyn ConvolverNode, c, d)),
             live: live_node,
             ..HostSlots::with_fft(spectral_fft)
         };
@@ -322,9 +331,8 @@ impl<'a> AureliaCore<'a> {
 
     /// [`Self::process_f32_planar`] with everything the host lends for the block, spares included:
     /// see [`HostSlots`].
-    pub fn process_with_spares<F, L>(&mut self, left: &mut [f32], right: &mut [f32], mut slots: HostSlots<'_, '_, F, L>)
+    pub fn process_with_spares<L>(&mut self, left: &mut [f32], right: &mut [f32], mut slots: HostSlots<'_, L>)
     where
-        F: rtconv_simd::fft::FftEngine,
         L: LiveDspNode + ?Sized,
     {
         let n = left.len().min(right.len());

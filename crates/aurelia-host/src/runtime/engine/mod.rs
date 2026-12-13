@@ -363,7 +363,7 @@ impl Engine {
         let incoming_ir = self.core.with(|core| core.replacing() == Some(Stage::Convolver));
         let spectral = &self.spectral_fft;
         self.core.with_mut(|core| {
-            type Slots<'a, 'w> = HostSlots<'a, 'w, TimeLessFftBackend, dyn LiveDspNode + Send>;
+            type Slots<'a> = HostSlots<'a, dyn LiveDspNode + Send>;
             match (ir, old_ir) {
                 (Some(ir), None) => ir.pairs.with_mut(|p| {
                     let spare: SpareConvolvers = (&mut p.spare_left, &mut p.spare_right);
