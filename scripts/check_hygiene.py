@@ -7,7 +7,8 @@ Checked in every tracked text file except this script and `.github/workflows/ci.
 - secrets and tokens (GitHub, OpenAI-style `sk-`, Google `AIza`, AWS `AKIA`, private keys);
 - local paths and personal host names;
 - internal agent documents and the names of private repositories;
-- third-party trademarks.
+- third-party trademarks;
+- Rust files over the size budget: 550 lines under `src/`, 600 anywhere.
 
 Private repository names are compared by the SHA-256 of each word, so this public script does not
 spell them out. Findings print the file and line, never the secret itself.
@@ -45,6 +46,7 @@ PRIVATE_SHA256 = frozenset(
     }
 )
 WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+SRC_LINES, ANY_LINES = 550, 600
 
 
 def findings(text: str, private: frozenset[str] = PRIVATE_SHA256) -> list[tuple[int, str]]:
@@ -56,6 +58,14 @@ def findings(text: str, private: frozenset[str] = PRIVATE_SHA256) -> list[tuple[
         if any(hashlib.sha256(w.lower().encode()).hexdigest() in private for w in words):
             found.append((number, "private repository name"))
     return found
+
+
+def too_long(rel: str, lines: int) -> str | None:
+    """Why a Rust file of that many lines breaks the size budget, if it does."""
+    if not rel.endswith(".rs"):
+        return None
+    limit = SRC_LINES if "/src/" in f"/{rel}" else ANY_LINES
+    return f"{lines} lines, over {limit}: split it" if lines > limit else None
 
 
 def tracked() -> list[str]:
@@ -80,6 +90,9 @@ def self_test() -> int:
     # Ordinary words that share a prefix with a rule are not findings.
     clean = "task-list disk-free risk-aware SalatielBM22 progress approach sk-short"
     assert findings(clean) == [] and findings(clean, digest) == [], findings(clean)
+    assert too_long("crates/a/src/x.rs", 550) is None and too_long("crates/a/src/x.rs", 551)
+    assert too_long("crates/a/tests/x.rs", 600) is None and too_long("crates/a/tests/x.rs", 601)
+    assert too_long("docs/x.md", 5000) is None
     print("check_hygiene: self-test PASS")
     return 0
 
@@ -96,7 +109,10 @@ def main() -> int:
         data = (ROOT / rel).read_bytes()
         if b"\0" in data:
             continue
-        failures += [f"  - {rel}:{line}: {rule}" for line, rule in findings(data.decode("utf-8", "replace"))]
+        text = data.decode("utf-8", "replace")
+        failures += [f"  - {rel}:{line}: {rule}" for line, rule in findings(text)]
+        if why := too_long(rel, text.count("\n")):
+            failures.append(f"  - {rel}: {why}")
     if failures:
         sys.stderr.write("Hygiene audit FAILED:\n" + "\n".join(failures) + "\n")
         return 1

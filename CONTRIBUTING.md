@@ -35,7 +35,7 @@ See [`docs/ARCHITECTURE_AND_LIMITATIONS.md`](docs/ARCHITECTURE_AND_LIMITATIONS.m
 2. **`#![forbid(unsafe_code)]`** in every crate but `aurelia-owned`, the only `unsafe` code of the project (checked under Miri). The counting allocator of `aurelia-host/tests/realtime.rs` is the one other exception.
 3. **The audio thread never allocates, locks or blocks**: `AureliaCore::process_*`, `Engine::process` and every `DspModule::process`. `tests/realtime.rs` counts heap calls; `scripts/check_asm.py` audits the hot loops for allocator calls, panic edges and stack size.
 4. **Errors are values:** fallible functions of the core and the engine return `Result<_, AureliaError>` (`try_*`); the few that panic instead say so under `# Panics`.
-5. **Modularity:** no `.rs` file over 800 lines (aim for 200–550). New stages follow [`docs/ADDING_A_MODULE.md`](docs/ADDING_A_MODULE.md).
+5. **Modularity:** no `.rs` file under `src/` over 550 lines, and none anywhere over 600 (CI checks it). New stages follow [`docs/ADDING_A_MODULE.md`](docs/ADDING_A_MODULE.md).
 6. **Measured claims only:** a number in the docs comes from a test or a benchmark in the repository.
 
 ## 4. Verification Checklist Before Submitting a PR

@@ -333,7 +333,7 @@ def schur_cohn_max_reflection(taps: list):
 
 
 def kaiser(beta, gamma, u):
-    """`FirWindow::eval` of `fir/eq_fir.rs`."""
+    """`FirWindow::eval` of `fir/eq_fir/mod.rs`."""
     base = mp.besseli(0, beta * mp.sqrt(max(1 - u * u, 0))) / mp.besseli(0, beta)
     return base if gamma == 1 else base**gamma
 

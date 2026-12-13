@@ -90,7 +90,7 @@ The DSP engines work in memory lent to them, which keeps the core `no_std` and a
 
 Every source file carries explicit SPDX headers and full license attributions are documented in [`THIRD_PARTY.md`](./THIRD_PARTY.md):
 
-- **AureliaEq Parametric & Crossover Engine** (`aurelia-core/src/dsp/eq.rs`, `aurelia-host/src/fir/eq_fir.rs`):
+- **AureliaEq Parametric & Crossover Engine** (`aurelia-core/src/dsp/eq/`, `aurelia-host/src/fir/eq_fir/`):
   - **Analog-matched bells and shelves** (`FilterFamily::Matched`, after Vicanek 2016): follow the analog curve up to 20 kHz.
   - **Zero-Latency IIR**: Full RBJ Audio EQ Cookbook (`Lowpass`, `Highpass`, `BandpassSkirt`, `BandpassPeak`, `Notch`, `Allpass`, `Allpass1`, `Peak`, `LowShelf`, `HighShelf`, `TiltShelf`), Zavalishin TPT/SVF, and multi-order **Butterworth** (up to 12th order / `72 dB/oct`), **Linkwitz-Riley** (`LR4`/`LR8`/`LR12`, `0 dB` flat crossover sum), and **Bessel** (`Order2`/`4`/`6`).
   - **Linear-Phase FIR**: Type-I **WLS Householder QR** & **Power / Fractional Kaiser** windowing via Hybrid Direct+NUPC convolution.

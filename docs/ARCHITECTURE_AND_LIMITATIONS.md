@@ -13,11 +13,11 @@ What the code is split into and why, what the audio thread is promised, what mem
 
 ## 2. Module organization
 
-Split along what is likely to change (Parnas): the DSP of a stage, how stages are run, and how the host reaches them. No `.rs` file passes 800 lines.
+Split along what is likely to change (Parnas): the DSP of a stage, how stages are run, and how the host reaches them. No `.rs` file under `src/` passes 550 lines, and none in the repository passes 600 (`scripts/check_hygiene.py`).
 
 ```text
 crates/aurelia-core/src/
-├── lib.rs                 AureliaCore, CoreParams, HostSlots, core_workspace_len; public re-exports (404 LOC)
+├── lib.rs                 AureliaCore, CoreParams, HostSlots, core_workspace_len; public re-exports (406 LOC)
 ├── error.rs               AureliaError
 ├── simd.rs                fearless_simd helpers, denormal guard, dB and Q31 conversions
 ├── dsp/                   the stages and their processors; know nothing of order or switching
@@ -27,8 +27,9 @@ crates/aurelia-core/src/
 │   ├── convolver.rs       hybrid direct + non-uniform partitioned convolver, ConvolverNode
 │   ├── crossfeed.rs       bs2b
 │   ├── dither.rs          TPDF and noise shaping
-│   ├── eq.rs              RBJ, Butterworth, Linkwitz-Riley, Bessel, SVF, Q31, ParametricEqBank (749 LOC)
-│   ├── eq/                glide.rs (coefficient glide), matched.rs (Vicanek 2016)
+│   ├── eq/                mod.rs (EqBand, modes, Butterworth and Bessel sections), rbj.rs (RBJ biquad),
+│   │                      svf.rs (TPT SVF), bank.rs (ParametricEqBank), q31.rs (fixed point),
+│   │                      glide.rs (coefficient glide), matched.rs (Vicanek 2016)
 │   ├── limiter.rs         BS.1770-5 Annex 2 4x true-peak lookahead limiter
 │   ├── live.rs            LiveDspNode
 │   ├── loudness.rs        BS.1770-5 meter and leveler
@@ -39,7 +40,7 @@ crates/aurelia-core/src/
     ├── stages.rs          the registry: one line per movable stage (stages! macro)
     ├── chain.rs           ChainOrder
     ├── module.rs          DspModule, Param
-    ├── kernel.rs          order, switches and replacements with crossfades (449 LOC)
+    ├── kernel.rs          order, switches and replacements with crossfades (474 LOC)
     ├── rack.rs            what the kernel's node numbers stand for; the only place kernel meets DSP
     ├── delay.rs, fade.rs  stand-in delay lines, crossfade primitives
     └── smooth.rs          20 ms control ramps, post gain ramp
@@ -47,12 +48,13 @@ crates/aurelia-core/src/
 crates/aurelia-host/src/
 ├── lib.rs                 public re-exports (33 LOC)
 ├── runtime/
-│   ├── engine.rs          Engine (audio thread), Controller (control thread), Command, Meters, StereoIr (643 LOC)
+│   ├── engine/            mod.rs (Engine on the audio thread, Controller on the control thread),
+│   │                      command.rs, meters.rs, stereo_ir.rs
 │   ├── state.rs           ChainState and its preset text (tests in state/tests.rs)
 │   ├── swap.rs            AtomicCoreParams, for hosts driving AureliaCore directly
 │   └── faust_node.rs      FaustLiveNode
 ├── fft/timeless.rs        TimeLessFftBackend
-└── fir/                   eq_fir.rs (linear, minimum, arbitrary phase, WLS), parsers.rs (AutoEq)
+└── fir/                   eq_fir/ (mod.rs: linear, minimum, arbitrary phase; wls.rs; factor.rs), parsers.rs (AutoEq)
 ```
 
 The modules of the flat layout are re-exported at the crate roots (`pub use dsp::{eq, ...}`, `pub use fft::timeless as fft_backend`), so every path that worked before the split still does.
