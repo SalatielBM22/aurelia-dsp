@@ -182,7 +182,7 @@ impl Engine {
             retired,
             meters: Arc::clone(&meters),
             latency: Arc::clone(&latency),
-            spectral_fft: TimeLessFftBackend::for_sizes(Compressor3::spectral_fft_size(fs).as_slice()),
+            spectral_fft: TimeLessFftBackend::for_sizes(Compressor3::spectral_fft_sizes(fs)),
         };
         engine.publish(&[], &[]);
         Ok((

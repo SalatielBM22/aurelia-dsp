@@ -177,3 +177,12 @@ fn applying_the_state_sounds_like_sending_the_commands_by_hand() {
     let (_engine, mut control) = Engine::new(96_000.0);
     assert_eq!(state.apply_to(&mut control), Ok(()));
 }
+
+#[test]
+fn legacy_compressor_frequency_domain_key_maps_to_transform() {
+    let transform = index(Stage::Compressor, "transform");
+    let freq: ChainState = "Compressor.frequency domain = 1".parse().unwrap();
+    assert_eq!(freq.value(Stage::Compressor, transform), Some(2.0));
+    let time: ChainState = "Compressor.frequency domain = 0".parse().unwrap();
+    assert_eq!(time.value(Stage::Compressor, transform), Some(0.0));
+}

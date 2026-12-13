@@ -231,8 +231,9 @@ fn non_finite_parameters_are_ignored() {
                 x.set_band(1, bad);
                 x.set_band(9, Default::default());
                 x.set_times(NANF, NANF);
+                x.set_time_constant_ms(NANF);
             }
-            x.process_in_place(l, r);
+            x.process_in_place_with_fft(&MicroFft, l, r);
         },
         &mut failed,
     );
@@ -300,7 +301,7 @@ fn core_never_emits_what_a_live_node_poisons() {
     core.params.limiter_enabled = false;
     core.params.stages.set(Stage::Live, true);
     let (mut l, mut r) = program(64);
-    core.process_f32_planar::<MicroFft, _>(&mut l, &mut r, None, Some(&mut Poison));
+    core.process_f32_planar::<MicroFft, _>(&mut l, &mut r, None, Some(&mut Poison), &MicroFft);
     assert!(l.iter().chain(&r).all(|v| v.is_finite()));
 }
 

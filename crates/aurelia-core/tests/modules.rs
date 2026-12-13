@@ -159,7 +159,7 @@ fn every_stage_can_run_together() {
     with_core(|core| {
         core.params.stages = StageSet::of(&Stage::ALL);
         let (mut left, mut right) = signal();
-        core.process_f32_planar::<MicroFft, BypassLiveNode>(&mut left, &mut right, None, None);
+        core.process_f32_planar::<MicroFft, BypassLiveNode>(&mut left, &mut right, None, None, &MicroFft);
         assert!(left.iter().chain(&right).all(|x| x.is_finite() && x.abs() <= 1.0));
     });
 }

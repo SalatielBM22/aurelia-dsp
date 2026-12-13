@@ -5,7 +5,8 @@
 
 #![forbid(unsafe_code)]
 
-use aurelia_core::{Compressor3, CompressorBand, compressor_workspace_len};
+use aurelia_core::{Compressor3, CompressorBand, TransformMode, compressor_workspace_len};
+use rtconv_simd::fft::MicroFft;
 
 const FS: f64 = 48_000.0;
 
@@ -24,7 +25,7 @@ fn level_db(x: &[f32]) -> f64 {
 fn settled(c: &mut Compressor3<'_>, freq: f64, input_db: f64) -> f64 {
     let mut l = tone(freq, input_db, 96_000);
     let mut r = l.clone();
-    c.process_in_place(&mut l, &mut r);
+    c.process_in_place_with_fft(&MicroFft, &mut l, &mut r);
     level_db(&l[48_000..])
 }
 
@@ -44,9 +45,6 @@ const NEUTRAL: CompressorBand = CompressorBand {
 
 #[test]
 fn with_unit_ratios_the_three_bands_add_up_to_the_input() {
-    let mut ws = vec![0.0; compressor_workspace_len(FS)];
-    let mut c = Compressor3::prepare(FS, &mut ws).unwrap();
-    every_band(&mut c, NEUTRAL);
     let mut seed = 1u32;
     let x: Vec<f32> = (0..48_000)
         .map(|_| {
@@ -54,12 +52,28 @@ fn with_unit_ratios_the_three_bands_add_up_to_the_input() {
             (seed >> 8) as f32 / 16_777_216.0 - 0.5
         })
         .collect();
+
+    // TimeLr4: all-pass sum (LR4 + AP2) preserves steady-state tones across bands to < 0.001 dB.
+    let mut ws = vec![0.0; compressor_workspace_len(FS)];
+    let mut c_time = Compressor3::prepare(FS, &mut ws).unwrap();
+    every_band(&mut c_time, NEUTRAL);
+    for hz in [60.0, 150.0, 1_000.0, 4_000.0, 12_000.0] {
+        let out = settled(&mut c_time, hz, -12.0);
+        assert!((out + 12.0).abs() < 1e-3, "TimeLr4 {hz} Hz: {out:.5} dB");
+        c_time.reset();
+    }
+
+    // SpectralTightWola: exact linear-phase delay with sample-by-sample difference < 1e-6.
+    let mut ws2 = vec![0.0; compressor_workspace_len(FS)];
+    let mut c_spec = Compressor3::prepare(FS, &mut ws2).unwrap();
+    every_band(&mut c_spec, NEUTRAL);
+    c_spec.set_transform(TransformMode::SpectralTightWola);
     let (mut l, mut r) = (x.clone(), x.clone());
-    c.process_in_place(&mut l, &mut r);
-    let late = c.latency_samples();
+    c_spec.process_in_place_with_fft(&MicroFft, &mut l, &mut r);
+    let late = c_spec.latency_samples();
     let worst = x.iter().zip(&l[late..]).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
-    println!("compressor at unit ratios: largest difference {worst:.1e}");
-    assert!(worst < 5e-7, "{worst:e}");
+    println!("compressor SpectralTightWola at unit ratios: largest difference {worst:.1e}");
+    assert!(worst < 1e-6, "{worst:e}");
 }
 
 /// The static curve of Giannoulis, Massberg & Reiss (2012), checked away from the knees on the
@@ -130,7 +144,7 @@ fn the_gain_attacks_fast_and_releases_slowly() {
     let mut run = |level: f64, ms: f64| {
         let mut l = tone(700.0, level, (FS * ms / 1000.0) as usize);
         let mut r = l.clone();
-        c.process_in_place(&mut l, &mut r);
+        c.process_in_place_with_fft(&MicroFft, &mut l, &mut r);
         c.gain_db(1)
     };
     let settled = run(-6.0, 1000.0);
@@ -140,13 +154,13 @@ fn the_gain_attacks_fast_and_releases_slowly() {
     let early = {
         let mut l = tone(700.0, -6.0, 2_400);
         let mut r = l.clone();
-        c.process_in_place(&mut l, &mut r);
+        c.process_in_place_with_fft(&MicroFft, &mut l, &mut r);
         c.gain_db(1)
     };
     assert!(early < 0.8 * settled, "attack: {early} of {settled} after 50 ms");
     let mut quiet = vec![0.0f32; 2_400];
     let mut quiet_r = quiet.clone();
-    c.process_in_place(&mut quiet, &mut quiet_r);
+    c.process_in_place_with_fft(&MicroFft, &mut quiet, &mut quiet_r);
     assert!(
         c.gain_db(1) < 0.5 * early,
         "release must be slow: {} after 50 ms of silence",

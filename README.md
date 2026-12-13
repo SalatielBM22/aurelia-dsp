@@ -19,7 +19,7 @@ input  (NaN/Inf replaced by 0)
   6  binaural crossfeed        │
   7  stereo widener            │
   8  FDN reverb                │
-  9  three-band compressor     ┘ time or frequency domain
+  9  three-band compressor     ┘ LR4+AP2 time or Tight WOLA / Pseudo-MR / Dual-Res spectral
  10  post gain + true-peak limiter
  11  dither
 output
@@ -44,7 +44,7 @@ Errors are one enum, `AureliaError` (`#[non_exhaustive]`): a sample rate outside
 
 The chain is run by a small real-time kernel (`aurelia-core/src/runtime/kernel.rs`) that knows its stages only by number, the way a console strip knows its inserts. It does not allocate, and its worst case is bounded.
 
-- **Latency only where it is needed.** The saturator and the limiter cost their delay whether they run or not (a delay line stands in), so switching and reordering never move the audio in time: 280 samples at 48 kHz (5.8 ms; limiter 240, saturator 40). The compressor in the frequency domain adds its frame (1280 samples at 48 kHz) only while it is on in that domain, and an impulse response or Faust program adds the delay built into it; `Controller::latency_samples()` follows, one block later. Changing the domain crossfades over 10 ms; during that crossfade the two domains are 26.7 ms apart, so a sustained tone can comb-filter briefly.
+- **Latency only where it is needed.** The saturator and the limiter cost their delay whether they run or not (a delay line stands in), so switching and reordering never move the audio in time: 280 samples at 48 kHz (5.8 ms; limiter 240, saturator 40). The compressor adds its spectral frame (`512`, `1024`, `2048` default, or `4096` samples at 44.1/48 kHz, scaled at 96/192 kHz up to `16384`) only while running in a spectral transform (`Tight WOLA`, `Pseudo-MR`, or `Dual-Res`), and an impulse response or Faust program adds the delay built into it; `Controller::latency_samples()` follows, one block later. Changing transform or granularity crossfades click-free over 10 ms.
 - **No holes, no clicks.** A switch crossfades its stage with that delay line. A new order is run beside the old one on second instances carrying on from the same state; the old one is heard until the new one has filled up, then they are crossfaded. A new impulse response or Faust program is crossfaded from the old one the same way.
 - **Cost.** The stretch of the chain that changes runs twice for 20 to 47 ms, so allow twice the load of the chain for that long. An impulse response with a delay of its own (the position of its loudest tap, as in a long linear-phase filter) lengthens by that much the changes that involve it.
 
@@ -69,8 +69,9 @@ For the app layer see [`docs/UI_HANDOFF.md`](./docs/UI_HANDOFF.md). The literatu
 
 ```text
 crates/aurelia-core/src/   lib.rs (AureliaCore, CoreParams, HostSlots), error.rs (AureliaError), simd.rs
-  dsp/                     the stages and their processors: eq/ (glide, matched), compressor/ (controls,
-                           spectral), limiter, reverb, loudness, convolver, analog, vbass, crossfeed, dither, live
+  dsp/                     the stages and their processors: eq/ (glide, matched), compressor/ (ballistics,
+                           controls, time_lr4, spectral, spectral_simd, dual_res), limiter, reverb, loudness,
+                           convolver, analog, vbass, crossfeed, dither, live
   runtime/                 stage registry, chain order, kernel, rack, delay lines, fades, smoothing, DspModule
 crates/aurelia-host/src/
   runtime/                 engine (Engine, Controller, Command, Meters), state (ChainState), swap, faust_node
@@ -106,7 +107,7 @@ Every source file carries explicit SPDX headers and full license attributions ar
 - **Hybrid Direct + NUPC Convolver** (`aurelia-core/src/dsp/convolver.rs`, powered by [`SM-Acoustics/rtconv-simd`](https://github.com/SM-Acoustics/rtconv-simd) + `timeless-fft`). A response up to 64 taps runs in the time domain alone; a longer one is one non-uniform partitioned convolver whose first stage is those 64 taps in the time domain.
 - **True-Peak Lookahead Limiter** (`aurelia-core/src/dsp/limiter.rs`, ITU-R BS.1770-5 Annex 2 4× polyphase detector; the held gain requirement is released exponentially and averaged over the lookahead, 24 samples minimum; concepts from `bogware/damp` & `Signalsmith DSP`).
 - **8-Channel FDN Reverb** (`aurelia-core/src/dsp/reverb.rs`, `Signalsmith DSP` Hadamard/Householder orthogonal diffusion; damping proportional to each delay length, after Jot & Chaigne).
-- **Loudness meter and leveler** (`aurelia-core/src/dsp/loudness.rs`, ITU-R BS.1770-5 gating) and **three-band compressor** (`aurelia-core/src/dsp/compressor.rs`, after Giannoulis, Massberg & Reiss 2012) with movable crossovers and a choice of split: first-order filters without delay, or pseudo multiresolution on an undersampled STFT frame (`dsp/compressor/spectral.rs`, an independent implementation of the technique JamesDSP's compander offers under that name). The time split adds no delay; the frequency split delays by its frame, 1280 samples at 44.1 and 48 kHz (2560 at 96 kHz, 5120 at 192 kHz), only while it is the one in use.
+- **Loudness meter and leveler** (`aurelia-core/src/dsp/loudness.rs`, ITU-R BS.1770-5 gating) and **three-band compressor** (`aurelia-core/src/dsp/compressor/`, after Giannoulis, Massberg & Reiss 2012 and Holighaus et al. 2013) with movable crossovers, configurable detector `time constant` (`0.0..=100.0 ms`, `<= 0.05 ms` instantaneous peak preserving `0.5 ms` attacks), 4 granularities (`512`/`1024`/`2048`/`4096` base at 48 kHz), and 4 transforms: `TimeLr4` (zero-latency 24 dB/oct LR4 + AP2 phase-aligned crossover in `f64`, flat within `±0.001 dB`), `SpectralTightWola` (sqrt-Hann 75% overlap exact NOLA tight frame, `> 139 dB` SNR in `f32`), `SpectralPseudoMr` (bidirectional frequency-axis sidechain over tight WOLA), and `SpectralDualRes` (parallel `N` low/mid + `N/4` high WOLA aligned by exact `3N/4` delay line with complementary residual synthesis, `> 139 dB` SNR in `f32`). All spectral hot loops are `fearless_simd`-vectorized and driven by `TimeLessFftBackend` in production (zero `MicroFft` outside `no_std` core unit tests).
 - **4× oversampled saturator** (`aurelia-core/src/dsp/analog.rs`, `dsp/oversample.rs`).
 - **Virtual bass** (`aurelia-core/src/dsp/vbass.rs`): harmonics 2 to 5 of the missing fundamental by Chebyshev polynomials on three peak-normalized bands (after Oo & Gan 2008, Lee, Lee & Park 2013, Moon, Park & Whang 2016); no added latency.
 - **TPDF + Psychoacoustic Noise-Shaped Dither** (`aurelia-core/src/dsp/dither.rs`, coefficients from `CamillaDSP`).
@@ -124,25 +125,31 @@ cargo run --release -p aurelia-host --example block_sizing # cost per stage and 
 
 ## Block Size
 
-Measured with `block_sizing` on one ARM64 Android phone (2.5 GHz performance core and 2.0 GHz efficiency core, pinned with `taskset`, other processes running), 48 kHz, every native stage enabled, 10-band EQ, no Faust node, 8 s per row. Each cell is *mean load of one core / 99.9th-percentile block as a share of its deadline*, from one run (2026-12-12, `timeless-fft` backend); peaks vary a lot between runs.
+Measured with `block_sizing` on one ARM64 Android phone (2.5 GHz performance core `cpu 7` and 2.0 GHz efficiency core `cpu 0`, pinned with `taskset`, other processes running), 48 kHz, every native stage enabled, 10-band EQ, no Faust node, 8 s per row. Each cell is *mean load of one core / 99.9th-percentile block as a share of its deadline*, from one run (2026-12-13, `timeless-fft` backend + `fearless_simd` compressor); peaks vary between runs.
 
 | Frames | ms | Fast core, IR 4096 | Fast core, IR 65536 | Slow core, IR 4096 | Slow core, IR 65536 |
 | ---: | ---: | :--- | :--- | :--- | :--- |
-| 32 | 0.67 | 6.5 % / 9 % | 7.8 % / 27 % | 24 % / 36 % | 33 % / 117 % |
-| 64 | 1.33 | 6.4 % / 8 % | 7.7 % / 17 % | 24 % / 36 % | 32 % / 66 % |
-| 128 | 2.67 | 6.5 % / 16 % | 7.5 % / 13 % | 23 % / 32 % | 31 % / 50 % |
-| 192 | 4.00 | 6.7 % / 13 % | 7.6 % / 11 % | 23 % / 33 % | 30 % / 41 % |
-| 256 | 5.33 | 6.3 % / 7 % | 7.7 % / 11 % | 23 % / 32 % | 31 % / 44 % |
-| 512 | 10.67 | 6.3 % / 7 % | 7.6 % / 9 % | 23 % / 32 % | 31 % / 40 % |
-| 1024 | 21.33 | 6.3 % / 6 % | 7.5 % / 9 % | 23 % / 28 % | 31 % / 39 % |
+| 32 | 0.67 | 7.7 % / 29.8 % | 9.2 % / 43.9 % | 25.7 % / 87.3 % | 38.2 % / 216.8 % |
+| 64 | 1.33 | 7.6 % / 21.8 % | 9.1 % / 30.5 % | 25.4 % / 73.8 % | 39.7 % / 167.2 % |
+| 128 | 2.67 | 7.6 % / 20.5 % | 9.1 % / 20.3 % | 27.9 % / 75.1 % | 41.1 % / 140.3 % |
+| 192 | 4.00 | 7.6 % / 19.1 % | 9.1 % / 19.8 % | 29.8 % / 79.6 % | 37.6 % / 76.1 % |
+| 256 | 5.33 | 7.6 % / 17.6 % | 9.0 % / 14.9 % | 29.5 % / 61.4 % | 41.2 % / 87.7 % |
+| 512 | 10.67 | 7.5 % / 12.5 % | 8.9 % / 18.5 % | 29.1 % / 48.7 % | 31.1 % / 41.0 % |
+| 1024 | 21.33 | 7.4 % / 10.9 % | 8.9 % / 12.1 % | 27.9 % / 39.6 % | 31.9 % / 39.9 % |
 
-- The mean hardly depends on the block size. The peaks do.
-- On the fast core the 99.9th percentile stayed under a third of the deadline at every size. On the slow one it passed the deadline at 32 frames with the long response, and earlier runs passed it in scattered cells up to 256 frames: keep the audio thread off the slow cores, or use 512 frames or more.
-- Single blocks of many deadlines have appeared even on the fast core. Other processes are the likely cause (not verified); an app needs buffering that absorbs it.
-- With every movable stage off the chain costs 0.7 / 1.9 % (fast / slow core): the saturator's delay line and the limiter's detector, which runs whether it limits or not. On top of that, mean load at 192 frames: convolver 4096 taps 1.3 / 7.4 %, 65536 taps 2.4 / 13 %, virtual bass 1.8 / 4.7 %, saturator 1.0 / 3.9 %, 10-band EQ 0.7 / 1.3 %, reverb 0.3 / 1.4 %, compressor in the time domain 0.2 / 0.6 %, widener 0.2 / 0.6 %, dither 0.2 / 0.8 %; crossfeed, leveler and limiting under 0.2 %.
-- The compressor in the frequency domain, alone (that floor included), costs 1.5 / 5.6 % on average. Its frame falls due every 256 samples, so at 64 frames one block in four carries it: the 99.9th percentile there is 4 / 19 % of the deadline.
-- Against the `rtfft` backend of the previous commit, measured in the same session (one run each, so differences under about 5 % are noise): the 4096-tap convolver alone costs 17 / 20 % less (fast / slow core), the compressor in the frequency domain 6 / 13 % less, the 65536-tap convolver the same; the full chain with 4096 taps 6 / 10 % less on average.
-- Memory: convolver workspace 131 KiB per channel for 4096 taps and 1.28 MiB for 65536 (an impulse response in the engine holds two per channel, and each convolver its own FFT plans), core workspace 302 KiB (reverb 60 KiB and compressor 90 KiB, each twice, and the delay lines), core state 47.5 KiB.
+Compressor alone at 48 kHz (default granularity `2048`, including the `0.70 % / 1.90 %` empty-chain floor):
+
+| Compressor mode | 64 frames (fast / slow) | 192 frames (fast / slow) | 256 frames (fast / slow) |
+| :--- | :--- | :--- | :--- |
+| `TimeLr4` (LR4+AP2, lat 0) | 1.44 % / 3.80 % (p99.9 2.0 / 17.8 %) | 1.42 % / 3.82 % (p99.9 1.6 / 18.3 %) | 1.42 % / 4.09 % (p99.9 1.6 / 31.1 %) |
+| `SpectralTightWola` (lat 2048) | 0.93 % / 3.53 % (p99.9 2.8 / 64.2 %) | 0.92 % / 3.30 % (p99.9 2.3 / 17.9 %) | 0.90 % / 3.07 % (p99.9 1.3 / 7.5 %) |
+| `SpectralPseudoMr` (lat 2048) | 1.11 % / 3.79 % (p99.9 4.6 / 29.0 %) | 1.10 % / 3.81 % (p99.9 2.2 / 21.4 %) | 1.09 % / 3.78 % (p99.9 1.8 / 18.8 %) |
+| `SpectralDualRes` (2048+512, lat 2048) | 1.14 % / 4.41 % (p99.9 4.1 / 35.8 %) | 1.12 % / 4.27 % (p99.9 2.7 / 21.3 %) | 1.12 % / 4.27 % (p99.9 1.9 / 10.6 %) |
+
+- The mean hardly depends on the block size; the peaks do.
+- On the fast core the 99.9th percentile stayed under 44 % of the deadline even at 32 frames with a 65536-tap stereo convolver. On the slow core keep the block at 192–512 frames or pin audio off efficiency cores.
+- With every movable stage off the chain costs `0.70 / 1.90 %` (fast / slow core): the saturator's delay line and the limiter's detector. On top of that, mean load at 192 frames: convolver 4096 taps `1.44 / 10.1 %`, 65536 taps `2.56 / 21.3 %`, virtual bass `1.83 / 4.7 %`, saturator `1.12 / 4.2 %`, 10-band EQ `0.75 / 1.5 %`, compressor `TimeLr4` `0.72 / 1.9 %`, reverb `0.30 / 1.6 %`, widener `0.20 / 0.5 %`, dither `0.14 / 0.6 %`.
+- Memory at 48 kHz: convolver workspace `131 KiB` per channel for 4096 taps and `1307 KiB` for 65536, core workspace `674 KiB` (reverb `60 KiB` and worst-case compressor `276 KiB` covering `G4096 + DualRes`, each twice, plus delay lines), core state `49.5 KiB`.
 
 ## Verification
 

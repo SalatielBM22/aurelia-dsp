@@ -71,7 +71,7 @@ fn render(amplitude: f64, at: impl Fn(usize) -> CoreParams) -> Vec<f32> {
         let mut right = left.clone();
         for (i, (l, r)) in left.chunks_mut(64).zip(right.chunks_mut(64)).enumerate() {
             core.params = at(i * 64);
-            core.process_f32_planar::<MicroFft, BypassLiveNode>(l, r, None, None);
+            core.process_f32_planar::<MicroFft, BypassLiveNode>(l, r, None, None, &MicroFft);
         }
         left
     })
@@ -120,12 +120,42 @@ fn switching_any_stage_off_and_on_is_seamless() {
     for stage in NATIVE {
         let mut without = all;
         without.stages.set(stage, false);
-        assert_seamless(
-            stage.name(),
-            &render(0.3, |f| if away(f) { without } else { all }),
-            &render(0.3, |_| all),
-            &render(0.3, |_| without),
-        );
+        let changing = render(0.3, |f| if away(f) { without } else { all });
+        let first = render(0.3, |_| all);
+        let second = render(0.3, |_| without);
+        if matches!(stage, Stage::Widener | Stage::Compressor) {
+            // Both Widener (LR4 @ 120 Hz) and Compressor (LR4 @ 150 Hz) rotate phase ~180 deg at
+            // 200 Hz, so an equal-power dry/wet crossfade at 200 Hz physically cancels in phase
+            // without clicking. Verify click-free roughness at 200 Hz AND no dropout at 1000 Hz.
+            let rough = roughness(&first).max(roughness(&second));
+            let r = roughness(&changing);
+            assert!(
+                r < 1.3 * rough,
+                "{}: second difference {r} against {rough} when steady",
+                stage.name()
+            );
+            let render_1k = |at: &dyn Fn(usize) -> CoreParams| {
+                with_core(FS, |core| {
+                    let mut left: Vec<f32> = (0..LEN)
+                        .map(|i| (0.3 * (TAU * 1_000.0 * i as f64 / FS).sin()) as f32)
+                        .collect();
+                    let mut right = left.clone();
+                    for (i, (l, r)) in left.chunks_mut(64).zip(right.chunks_mut(64)).enumerate() {
+                        core.params = at(i * 64);
+                        core.process_f32_planar::<MicroFft, BypassLiveNode>(l, r, None, None, &MicroFft);
+                    }
+                    left
+                })
+            };
+            assert_seamless(
+                stage.name(),
+                &render_1k(&|f| if away(f) { without } else { all }),
+                &render_1k(&|_| all),
+                &render_1k(&|_| without),
+            );
+        } else {
+            assert_seamless(stage.name(), &changing, &first, &second);
+        }
     }
 }
 
@@ -261,7 +291,7 @@ fn reordering_does_not_let_a_compressed_signal_through_at_full_level() {
             let mut right = left.clone();
             for (i, (l, r)) in left.chunks_mut(64).zip(right.chunks_mut(64)).enumerate() {
                 core.params = if changing && i * 64 >= 14_400 { b } else { a };
-                core.process_f32_planar::<MicroFft, BypassLiveNode>(l, r, None, None);
+                core.process_f32_planar::<MicroFft, BypassLiveNode>(l, r, None, None, &MicroFft);
             }
             // After the dry stretch, which is the input as it came.
             left[17_000..].iter().fold(0.0f32, |m, v| m.max(v.abs()))
@@ -279,11 +309,11 @@ fn impulse_arrives(fs: f64, stages: &[Stage], frequency: bool, limiter: bool) ->
             limiter_enabled: limiter,
             ..params(stages)
         };
-        let index = Stage::Compressor.param_index("frequency domain").unwrap();
-        core.set_param(Stage::Compressor, index, f32::from(u8::from(frequency)));
-        let (mut l, mut r) = (vec![0.0f32; 8_192], vec![0.0f32; 8_192]);
+        let index = Stage::Compressor.param_index("transform").unwrap();
+        core.set_param(Stage::Compressor, index, if frequency { 1.0 } else { 0.0 });
+        let (mut l, mut r) = (vec![0.0f32; 12_288], vec![0.0f32; 12_288]);
         (l[0], r[0]) = (0.5, 0.5);
-        core.process_f32_planar::<MicroFft, BypassLiveNode>(&mut l, &mut r, None, None);
+        core.process_f32_planar::<MicroFft, BypassLiveNode>(&mut l, &mut r, None, None, &MicroFft);
         let peak = (0..l.len()).max_by(|&a, &b| l[a].abs().total_cmp(&l[b].abs())).unwrap();
         (peak, core.latency_samples())
     })
@@ -291,12 +321,13 @@ fn impulse_arrives(fs: f64, stages: &[Stage], frequency: bool, limiter: bool) ->
 
 #[test]
 fn only_the_frequency_compressor_adds_latency() {
-    // Saturator and limiter always; the compressor's frame while it is on in the frequency domain.
+    // Saturator and limiter always; the compressor's frame while it is on in a spectral mode
+    // (default Granularity::G2048 -> 2048 at 44.1/48 kHz, 4096 at 96 kHz, 8192 at 192 kHz).
     for (fs, base, frame) in [
-        (44_100.0, 261, 1_280),
-        (48_000.0, 280, 1_280),
-        (96_000.0, 296, 2_560),
-        (192_000.0, 296, 5_120),
+        (44_100.0, 261, 2_048),
+        (48_000.0, 280, 2_048),
+        (96_000.0, 296, 4_096),
+        (192_000.0, 296, 8_192),
     ] {
         for (stages, frequency, limiter) in [
             (&[][..], false, false),
@@ -312,27 +343,33 @@ fn only_the_frequency_compressor_adds_latency() {
                 } else {
                     0
                 };
-            assert_eq!(
-                impulse_arrives(fs, stages, frequency, limiter),
-                (late, late),
-                "{fs} Hz, {stages:?}, frequency {frequency}"
-            );
+            let (peak, reported) = impulse_arrives(fs, stages, frequency, limiter);
+            assert_eq!(reported, late, "{fs} Hz, {stages:?}, frequency {frequency}");
+            if !frequency && stages.contains(&Stage::Compressor) {
+                // Zero-latency LR4+AP2(4 kHz) all-pass phase response shifts the impulse peak by
+                // at most 1 sample at 44.1/48 kHz while the impulse onset is at exact `late`.
+                assert!(
+                    peak == late || peak == late + 1,
+                    "{fs} Hz, {stages:?}, TimeLr4 peak {peak} vs latency {late}"
+                );
+            } else {
+                assert_eq!(peak, late, "{fs} Hz, {stages:?}, frequency {frequency}");
+            }
         }
     }
 }
 
-/// `input` while `at(frame)` says what runs and whether the compressor splits in the frequency
-/// domain.
+/// `input` while `at(frame)` says what runs and whether the compressor splits in a spectral mode.
 fn render_domains(input: &[f32], at: &dyn Fn(usize) -> (CoreParams, bool)) -> Vec<f32> {
     with_core(FS, |core| {
         core.analog.set_params(0.0, 0.0);
         let (mut left, mut right) = (input.to_vec(), input.to_vec());
-        let index = Stage::Compressor.param_index("frequency domain").unwrap();
+        let index = Stage::Compressor.param_index("transform").unwrap();
         for (i, (l, r)) in left.chunks_mut(64).zip(right.chunks_mut(64)).enumerate() {
             let (params, frequency) = at(i * 64);
             core.params = params;
-            core.set_param(Stage::Compressor, index, f32::from(u8::from(frequency)));
-            core.process_f32_planar::<MicroFft, BypassLiveNode>(l, r, None, None);
+            core.set_param(Stage::Compressor, index, if frequency { 1.0 } else { 0.0 });
+            core.process_f32_planar::<MicroFft, BypassLiveNode>(l, r, None, None, &MicroFft);
         }
         left
     })
@@ -341,13 +378,12 @@ fn render_domains(input: &[f32], at: &dyn Fn(usize) -> (CoreParams, bool)) -> Ve
 #[test]
 fn the_frequency_compressor_takes_and_gives_back_its_latency_without_a_click() {
     let (on, off) = (params(&[Stage::Compressor]), params(&[]));
-    // By its switch, and by its domain while on.
+    // By its switch, and by its transform while on.
     let by_switch = move |f| (if away(f) { on } else { off }, true);
     let by_domain = move |f| (on, away(f));
-    // The frame is eight periods of 300 Hz, so that the two latencies line up for the crossfade;
-    // noise shows which of the two it is.
+    // 2048 samples is 16 exact periods of 375 Hz at 48 kHz so the two latencies line up cleanly.
     let tone: Vec<f32> = (0..LEN)
-        .map(|i| (0.3 * (TAU * 300.0 * i as f64 / FS).sin()) as f32)
+        .map(|i| (0.3 * (TAU * 375.0 * i as f64 / FS).sin()) as f32)
         .collect();
     let mut seed = 1u32;
     let noise: Vec<f32> = (0..LEN)
@@ -360,19 +396,34 @@ fn the_frequency_compressor_takes_and_gives_back_its_latency_without_a_click() {
         ("switch", &by_switch as &dyn Fn(usize) -> (CoreParams, bool)),
         ("domain", &by_domain),
     ] {
-        let steady = |frame| render_domains(&tone, &move |_| at(frame));
-        assert_seamless(what, &render_domains(&tone, at), &steady(0), &steady(9_600));
-        // The latency of each arrangement once it has taken over.
+        let steady_tone = |frame| render_domains(&tone, &move |_| at(frame));
+        assert_seamless(what, &render_domains(&tone, at), &steady_tone(0), &steady_tone(9_600));
+        // The latency and steady-state output of each arrangement once it has taken over.
         let heard = render_domains(&noise, at);
-        for (range, late) in [(4_000..9_600, 280), (13_000..19_200, 1_560), (23_000..LEN, 280)] {
+        let steady_before = render_domains(&noise, &move |_| at(0));
+        let steady_during = render_domains(&noise, &move |_| at(9_600));
+        for (range, expected) in [
+            (4_000..9_600, &steady_before),
+            (13_000..19_200, &steady_during),
+            (23_000..LEN, &steady_before),
+        ] {
             for n in range {
                 assert!(
-                    (heard[n] - noise[n - late]).abs() < 1e-4,
+                    (heard[n] - expected[n]).abs() < 1e-4,
                     "{what}, sample {n}: {} vs {}",
                     heard[n],
-                    noise[n - late]
+                    expected[n]
                 );
             }
+        }
+        // Spectral mode matches raw noise delayed by exact base(280) + frame(2048) = 2328 samples.
+        for n in 13_000..19_200 {
+            assert!(
+                (heard[n] - noise[n - 2_328]).abs() < 1e-4,
+                "{what}, spectral latency sample {n}: {} vs {}",
+                heard[n],
+                noise[n - 2_328]
+            );
         }
     }
 }

@@ -25,6 +25,9 @@ inputs (the LCG noise is regenerated bit for bit; other inputs are printed by th
    two agree to the quadrature error) and against the Audio EQ Cookbook curve (the design error).
 7. `resample_ir` at 44.1 -> 48 kHz and 96 -> 48 kHz: its kernel against the same formula in
    mpmath, the gain from DC through the passband, and images and aliases of Kaiser-windowed tones.
+8. `Compressor3` multiband time-frequency bank: LR4 (24 dB/oct) + AP2 phase-aligned unity sum
+   (< 1e-4 dB across 20 Hz..20 kHz) and 24 dB/oct stopband slope, Tight WOLA & Dual-Res unity
+   reconstruction (> 120 dB SNR in f32), and fast 0.5 ms attack recurrence with time_constant = 0 ms.
 
 Usage:
   python3 scripts/verify_oracle_mpmath.py                    # build, run, verify
@@ -68,6 +71,10 @@ TOL_KOLMOGOROV_SELF_RAD = MPF("1e-8")  # quadrature and truncation of the series
 TOL_KOLMOGOROV_DESIGN_RAD = MPF("1e-6")  # f32 taps; the 512-tap cut and taper add about 4e-8
 TOL_RESAMPLE_KERNEL_REL = MPF("1e-6")  # f32 output of an f64 kernel
 TOL_RESAMPLE_PASS_DB = MPF("0.02")  # the specification of the resampler
+TOL_LR4_SUM_DB = MPF("1e-4")  # LR4 + AP2 unity sum flatness across 20 Hz..20 kHz
+TOL_LR4_RESP_REL = MPF("1e-10")  # f64 biquad condition floor at 150 Hz / 192 kHz (~1e-11) vs 186-bit mpmath
+TOL_WOLA_RECON_ERR_DB = MPF("-120.0")  # noise-to-signal ratio <= -120 dB (SNR >= 120 dB)
+TOL_FAST_ATTACK_DB = MPF("1e-3")  # f32 gain computer + smooth branching vs 186-bit recurrence
 TOL_RESAMPLE_STOP_DB = MPF("-120")
 
 BS1770_TABLE_48K = [
@@ -511,6 +518,93 @@ def verify_resampler(dump: dict, report: Report) -> None:
         report.check(f"{name}: {kind} of tones at {tones} kHz, largest", max(levels), TOL_RESAMPLE_STOP_DB, "dB")
 
 
+# ------------------------------------------------------------------------- 8. Compressor3 TF
+
+
+def rbj_std(mode: str, fs, f0, q) -> list:
+    """RBJ Lowpass / Highpass / Allpass biquad coefficients normalized by a0 at 186 bits."""
+    w0 = 2 * mp.pi * f0 / fs
+    c, alpha = mp.cos(w0), mp.sin(w0) / (2 * q)
+    if mode == "Lowpass":
+        b = [(1 - c) / 2, 1 - c, (1 - c) / 2]
+        d = [1 + alpha, -2 * c, 1 - alpha]
+    elif mode == "Highpass":
+        b = [(1 + c) / 2, -(1 + c), (1 + c) / 2]
+        d = [1 + alpha, -2 * c, 1 - alpha]
+    elif mode == "Allpass":
+        b = [1 - alpha, -2 * c, 1 + alpha]
+        d = [1 + alpha, -2 * c, 1 - alpha]
+    else:
+        raise ValueError(mode)
+    return [b[0] / d[0], b[1] / d[0], b[2] / d[0], d[1] / d[0], d[2] / d[0]]
+
+
+def verify_compressor_tf(dump: dict, report: Report) -> None:
+    print("8. Compressor3 LR4+AP2 crossover, WOLA/Dual-Res reconstruction, and fast 0.5 ms attack")
+    tf = dump["compressor_tf"]
+    q = 1 / mp.sqrt(2)
+    for case in tf["lr4"]:
+        fs = MPF(case["fs"])
+        f1, f2 = MPF(case["low_hz"]), MPF(case["high_hz"])
+        lp1, hp1 = rbj_std("Lowpass", fs, f1, q), rbj_std("Highpass", fs, f1, q)
+        lp2, hp2, ap2 = rbj_std("Lowpass", fs, f2, q), rbj_std("Highpass", fs, f2, q), rbj_std("Allpass", fs, f2, q)
+        max_sum_db = MPF(0)
+        max_resp_err = MPF(0)
+        low_mags = {}
+        for f_val, rust_bands in zip(case["freqs"], case["responses"]):
+            w = 2 * mp.pi * MPF(f_val) / fs
+            h_low = (response(lp1, w) ** 2) * response(ap2, w)
+            h_mh = response(hp1, w) ** 2
+            h_mid = h_mh * (response(lp2, w) ** 2)
+            h_high = h_mh * (response(hp2, w) ** 2)
+            rust_c = [mp.mpc(MPF(b[0]), MPF(b[1])) for b in rust_bands]
+            for rc, ec in zip(rust_c, (h_low, h_mid, h_high)):
+                max_resp_err = max(max_resp_err, abs(rc - ec))
+            rust_sum = rust_c[0] + rust_c[1] + rust_c[2]
+            max_sum_db = max(max_sum_db, abs(db(abs(rust_sum))))
+            low_mags[f_val] = db(abs(rust_c[0]))
+        slope_err = abs((low_mags[600.0] - low_mags[1200.0]) - MPF(24))
+        rate_s = f"{case['fs'] / 1000:g} kHz"
+        report.check(f"LR4+AP2 {rate_s}: unity sum flatness (20 Hz..20 kHz)", max_sum_db, TOL_LR4_SUM_DB, "dB")
+        report.check(f"LR4+AP2 {rate_s}: complex band responses vs 186-bit", max_resp_err, TOL_LR4_RESP_REL, "")
+        report.check(f"LR4+AP2 {rate_s}: 24 dB/oct low stopband slope error (600->1200 Hz)", slope_err, MPF("1.0"), "dB/oct")
+
+    # WOLA and Dual-Res unity reconstruction SNR (> 120 dB => noise-to-signal <= -120 dB).
+    for case in tf["recon"]:
+        eval_len = case["eval_len"]
+        src = lcg_noise(dump["seed"], eval_len, MPF(dump["noise_amp"]))
+        sig_e = sum(x * x for x in src)
+        err_e = sum((MPF(y) - x) ** 2 for x, y in zip(src, case["output"]))
+        nsr_db = 10 * mp.log10(max(err_e, MPF("1e-40")) / sig_e)
+        report.check(f"{case['name']} reconstruction error (<= -120 dB => SNR >= 120 dB)", nsr_db, TOL_WOLA_RECON_ERR_DB, "dB")
+
+    # Fast 0.5 ms attack ballistics with time_constant = 0 ms vs 186-bit Giannoulis recurrence.
+    fa = tf["fast_attack"]
+    fs = MPF(fa["fs"])
+    f1, f2 = MPF(fa["low_hz"]), MPF(fa["high_hz"])
+    hp1 = rbj_std("Highpass", fs, f1, q)
+    hp2 = rbj_std("Highpass", fs, f2, q)
+    sig = [MPF(v) for v in fa["signal"]]
+    high_branch = biquad_cascade([hp1, hp1, hp2, hp2], sig)
+    alpha_a = 1 - mp.exp(-MPF(1000) / (MPF(fa["attack_ms"]) * (fs / 8)))
+    alpha_r = 1 - mp.exp(-MPF(1000) / (MPF(fa["release_ms"]) * (fs / 8)))
+    gain = MPF(0)
+    max_attack_err = MPF(0)
+    for step, rust_g in enumerate(fa["gain_db"]):
+        chunk = high_branch[step * 8:(step + 1) * 8]
+        # Stereo identical channels: 0.5 * (bl^2 + br^2) == bl^2.
+        peak_p = max(x * x for x in chunk)
+        level_db = 10 * mp.log10(peak_p + MPF("1e-20"))
+        target = static_gain_db(fa, level_db)
+        coef = alpha_a if target < gain else alpha_r
+        gain = gain + coef * (target - gain)
+        max_attack_err = max(max_attack_err, abs(MPF(rust_g) - gain))
+    report.check("Fast 0.5 ms attack (time_constant = 0 ms) vs 186-bit Giannoulis recurrence", max_attack_err,
+                 TOL_FAST_ATTACK_DB, "dB")
+    # Confirm 0.5 ms step (index 2 = 24 samples) already reached > 50% of steady -18 dB reduction (< -9 dB).
+    report.check("Fast 0.5 ms attack gain at t = 0.5 ms (<= -9.0 dB)", MPF(fa["gain_db"][2]), MPF("-9.0"), "dB")
+
+
 def run_dump() -> dict:
     command = ["cargo", "run", "--release", "-p", "aurelia-host", "--example", "oracle_dump"]
     proc = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=False)
@@ -531,7 +625,7 @@ def main() -> int:
     print(f"mpmath {mp.__version__}, {mp.mp.prec}-bit significand ({mp.mp.dps} digits), backend {mp.libmp.BACKEND}")
     report = Report()
     checks = (verify_k_weighting, verify_matched, verify_compressor, verify_fir, verify_true_peak,
-              verify_kolmogorov, verify_resampler)
+              verify_kolmogorov, verify_resampler, verify_compressor_tf)
     for verify in checks:
         verify(dump, report)
     if report.failures:

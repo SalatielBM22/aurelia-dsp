@@ -73,6 +73,7 @@ fn full_chain_never_touches_the_heap_while_processing() {
             post_gain_lin: 1.2,
             ..CoreParams::default()
         });
+        let spectral_fft = TimeLessFftBackend::for_sizes(aurelia_core::Compressor3::spectral_fft_sizes(FS));
         let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
         let (mut tl, mut tr) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
         let mut run = |blocks: usize| {
@@ -98,6 +99,7 @@ fn full_chain_never_touches_the_heap_while_processing() {
                     &mut r,
                     Some((&mut ca, &mut cb, &mut tl, &mut tr)),
                     Some(&mut node),
+                    &spectral_fft,
                 );
                 slowest = slowest.max(start.elapsed().as_secs_f64());
             }
@@ -174,7 +176,11 @@ fn the_engine_takes_every_command_without_touching_the_heap() {
                 param(Stage::Compressor, "high threshold", -30.0),
                 param(Stage::Compressor, "attack", 5.0),
             ],
-            vec![param(Stage::Compressor, "frequency domain", 1.0)],
+            vec![
+                param(Stage::Compressor, "transform", 3.0),
+                param(Stage::Compressor, "granularity", 1.0),
+                param(Stage::Compressor, "time constant", 0.0),
+            ],
             vec![
                 param(Stage::Compressor, "low crossover", 300.0),
                 param(Stage::Compressor, "high crossover", 6_000.0),
@@ -282,7 +288,8 @@ fn the_audio_thread_never_touches_the_heap_while_the_control_thread_works() {
         stages: StageSet::of(&Stage::ALL),
         ..CoreParams::default()
     };
-    let domain = Stage::Compressor.param_index("frequency domain").unwrap();
+    let transform = Stage::Compressor.param_index("transform").unwrap();
+    let granularity = Stage::Compressor.param_index("granularity").unwrap();
     let mut send = |mut command: Command| loop {
         match ctl.send(command) {
             Ok(()) => return,
@@ -307,8 +314,13 @@ fn the_audio_thread_never_touches_the_heap_while_the_control_thread_works() {
         send(Command::Eq(Box::new(bank)));
         send(Command::Param {
             stage: Stage::Compressor,
-            index: domain,
-            value: (round % 2) as f32,
+            index: transform,
+            value: (round % 4) as f32,
+        });
+        send(Command::Param {
+            stage: Stage::Compressor,
+            index: granularity,
+            value: ((round / 2) % 4) as f32,
         });
         send(response(500 + 1_500 * round));
         #[cfg(feature = "faust")]

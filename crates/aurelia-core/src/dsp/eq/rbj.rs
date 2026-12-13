@@ -204,11 +204,10 @@ impl RbjBiquadStereo {
     }
 
     #[inline]
-    pub fn process_sample(&mut self, xl: f32, xr: f32) -> (f32, f32) {
+    pub fn process_sample_f64(&mut self, xl: f64, xr: f64) -> (f64, f64) {
         if self.mode == EqMode::Bypass {
             return (xl, xr);
         }
-        let (xl, xr) = (f64::from(xl), f64::from(xr));
         let yl = flush_denormal_f64(self.b0 * xl + self.s1_l);
         self.s1_l = flush_denormal_f64(self.b1 * xl - self.a1 * yl + self.s2_l);
         self.s2_l = flush_denormal_f64(self.b2 * xl - self.a2 * yl);
@@ -216,6 +215,12 @@ impl RbjBiquadStereo {
         let yr = flush_denormal_f64(self.b0 * xr + self.s1_r);
         self.s1_r = flush_denormal_f64(self.b1 * xr - self.a1 * yr + self.s2_r);
         self.s2_r = flush_denormal_f64(self.b2 * xr - self.a2 * yr);
+        (yl, yr)
+    }
+
+    #[inline]
+    pub fn process_sample(&mut self, xl: f32, xr: f32) -> (f32, f32) {
+        let (yl, yr) = self.process_sample_f64(f64::from(xl), f64::from(xr));
         (yl as f32, yr as f32)
     }
 

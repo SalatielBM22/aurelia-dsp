@@ -8,7 +8,7 @@
 use std::time::Instant;
 
 use aurelia_core::{
-    AureliaCore, Bs2bPreset, CoreParams, DEFAULT_HEAD_LEN, EqBand, EqMode, FilterFamily, FilterOrder,
+    AureliaCore, Bs2bPreset, Compressor3, CoreParams, DEFAULT_HEAD_LEN, EqBand, EqMode, FilterFamily, FilterOrder,
     HybridNupcConvolver, ParametricEqBank, Stage, StageSet, TruePeakLimiter, core_workspace_len, db_to_lin,
 };
 use aurelia_host::{
@@ -271,6 +271,8 @@ fn main() {
     let mut tmp_l = vec![0.0f32; block];
     let mut tmp_r = vec![0.0f32; block];
 
+    let spectral_fft = TimeLessFftBackend::for_sizes(Compressor3::spectral_fft_sizes(fs));
+
     for _ in 0..8 {
         core.params = atomic_params.load();
         core.process_f32_planar(
@@ -278,6 +280,7 @@ fn main() {
             &mut r,
             Some((&mut conv_l, &mut conv_r, &mut tmp_l, &mut tmp_r)),
             Some(&mut faust_node),
+            &spectral_fft,
         );
     }
 
@@ -289,6 +292,7 @@ fn main() {
             &mut r,
             Some((&mut conv_l, &mut conv_r, &mut tmp_l, &mut tmp_r)),
             Some(&mut faust_node),
+            &spectral_fft,
         );
     }
     let ms = t0.elapsed().as_secs_f64() * 1000.0;

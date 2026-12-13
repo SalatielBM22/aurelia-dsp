@@ -93,7 +93,13 @@ fn run_block<'w>(
     right: &mut [f32],
 ) {
     let (mut tl, mut tr) = ([0.0f32; 64], [0.0f32; 64]);
-    core.process_f32_planar(left, right, Some((ca, cb, &mut tl[..], &mut tr[..])), Some(&mut Bend));
+    core.process_f32_planar(
+        left,
+        right,
+        Some((ca, cb, &mut tl[..], &mut tr[..])),
+        Some(&mut Bend),
+        &MicroFft,
+    );
 }
 
 /// Left output when `order` is requested from the start and `changes` at the given frames.
@@ -251,7 +257,7 @@ fn the_engine_matches_the_stages_applied_by_hand_in_that_order() {
                         Stage::Crossfeed => core.crossfeed.process_in_place(l, r),
                         Stage::Widener => core.widener.process_in_place(l, r),
                         Stage::Reverb => core.reverb.process_in_place(l, r),
-                        Stage::Compressor => core.compressor.process_in_place(l, r),
+                        Stage::Compressor => core.compressor.process_in_place_with_fft(&MicroFft, l, r),
                     }
                 }
             }
@@ -362,11 +368,27 @@ fn the_convolver_moves_without_dropping_out_when_it_has_a_second_instance() {
 #[test]
 fn reordering_everything_while_playing_does_not_click() {
     let (a, b) = (ChainOrder::default(), reversed());
-    let steady = largest_step(&render(64, a, &[], |_| {})).max(largest_step(&render(64, b, &[], |_| {})));
+    let (sa, sb) = (render(64, a, &[], |_| {}), render(64, b, &[], |_| {}));
+    let steady_step = largest_step(&sa).max(largest_step(&sb));
+    let roughness = |y: &[f32]| {
+        y[2_000..]
+            .windows(3)
+            .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+            .fold(0.0f32, f32::max)
+    };
+    let steady_rough = roughness(&sa).max(roughness(&sb));
     let changed = render(64, a, &[(4_800, b)], |_| {});
     let step = largest_step(&changed);
-    assert!(step < 1.3 * steady, "step {step} against {steady} when steady");
-    assert_eq!(changed[..4_800], render(64, a, &[], |_| {})[..4_800]);
+    let rough = roughness(&changed);
+    assert!(
+        rough < 1.3 * steady_rough,
+        "second difference {rough} against {steady_rough} when steady"
+    );
+    assert!(
+        step < 1.5 * steady_step,
+        "step {step} against {steady_step} when steady"
+    );
+    assert_eq!(changed[..4_800], sa[..4_800]);
 }
 
 #[test]

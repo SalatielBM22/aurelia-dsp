@@ -19,8 +19,8 @@ use std::hint::black_box;
 
 use aurelia_core::{
     AnalogSaturator, AureliaCore, Bs2bCrossfeed, Bs2bPreset, Compressor3, CoreParams, DitherProfile, EqBand, EqMode,
-    FdnReverb, HostSlots, ParametricEqBank, SplitDomain, Stage, StageSet, StereoDither, StereoWidener, TruePeakLimiter,
-    VirtualBass, compressor_workspace_len, core_workspace_len, fdn_workspace_len,
+    FdnReverb, HostSlots, ParametricEqBank, Stage, StageSet, StereoDither, StereoWidener, TransformMode,
+    TruePeakLimiter, VirtualBass, compressor_workspace_len, core_workspace_len, fdn_workspace_len,
 };
 use aurelia_host::TimeLessFftBackend;
 use rtconv_simd::fft::FftEngine;
@@ -44,12 +44,27 @@ pub fn aurelia_hotloop_reverb(reverb: &mut FdnReverb<'_>, left: &mut [f32], righ
 }
 
 #[inline(never)]
-pub fn aurelia_hotloop_compressor_time(compressor: &mut Compressor3<'_>, left: &mut [f32], right: &mut [f32]) {
-    compressor.process_in_place(left, right);
+pub fn aurelia_hotloop_compressor_lr4(
+    compressor: &mut Compressor3<'_>,
+    fft: &dyn FftEngine,
+    left: &mut [f32],
+    right: &mut [f32],
+) {
+    compressor.process_in_place_with_fft(fft, left, right);
 }
 
 #[inline(never)]
-pub fn aurelia_hotloop_compressor_spectral(
+pub fn aurelia_hotloop_compressor_wola(
+    compressor: &mut Compressor3<'_>,
+    fft: &dyn FftEngine,
+    left: &mut [f32],
+    right: &mut [f32],
+) {
+    compressor.process_in_place_with_fft(fft, left, right);
+}
+
+#[inline(never)]
+pub fn aurelia_hotloop_compressor_dual_res(
     compressor: &mut Compressor3<'_>,
     fft: &dyn FftEngine,
     left: &mut [f32],
@@ -109,12 +124,20 @@ fn main() {
     let mut limiter = TruePeakLimiter::new(FS);
     let mut reverb_memory = vec![0.0; fdn_workspace_len(FS)];
     let mut reverb = FdnReverb::prepare(FS, &mut reverb_memory).expect("reverb");
-    let mut time_memory = vec![0.0; compressor_workspace_len(FS)];
-    let mut time = Compressor3::prepare(FS, &mut time_memory).expect("compressor");
-    let mut spectral_memory = vec![0.0; compressor_workspace_len(FS)];
-    let mut spectral = Compressor3::prepare(FS, &mut spectral_memory).expect("compressor");
-    spectral.set_domain(SplitDomain::Frequency);
-    let fft = TimeLessFftBackend::for_sizes(Compressor3::spectral_fft_size(FS).as_slice());
+
+    let mut lr4_memory = vec![0.0; compressor_workspace_len(FS)];
+    let mut comp_lr4 = Compressor3::prepare(FS, &mut lr4_memory).expect("compressor lr4");
+    comp_lr4.set_transform(TransformMode::TimeLr4);
+
+    let mut wola_memory = vec![0.0; compressor_workspace_len(FS)];
+    let mut comp_wola = Compressor3::prepare(FS, &mut wola_memory).expect("compressor wola");
+    comp_wola.set_transform(TransformMode::SpectralTightWola);
+
+    let mut dual_memory = vec![0.0; compressor_workspace_len(FS)];
+    let mut comp_dual = Compressor3::prepare(FS, &mut dual_memory).expect("compressor dual");
+    comp_dual.set_transform(TransformMode::SpectralDualRes);
+
+    let fft = TimeLessFftBackend::for_sizes(Compressor3::spectral_fft_sizes(FS));
     let mut saturator = AnalogSaturator::new(FS);
     saturator.set_params(6.0, 0.4);
     let mut bass = VirtualBass::new(FS);
@@ -146,8 +169,9 @@ fn main() {
         aurelia_hotloop_crossfeed(black_box(&mut crossfeed), l, r);
         aurelia_hotloop_widener(black_box(&mut widener), l, r);
         aurelia_hotloop_reverb(black_box(&mut reverb), l, r);
-        aurelia_hotloop_compressor_time(black_box(&mut time), l, r);
-        aurelia_hotloop_compressor_spectral(black_box(&mut spectral), black_box(&fft), l, r);
+        aurelia_hotloop_compressor_lr4(black_box(&mut comp_lr4), black_box(&fft), l, r);
+        aurelia_hotloop_compressor_wola(black_box(&mut comp_wola), black_box(&fft), l, r);
+        aurelia_hotloop_compressor_dual_res(black_box(&mut comp_dual), black_box(&fft), l, r);
         aurelia_hotloop_limiter(black_box(&mut limiter), l, r);
         aurelia_hotloop_dither(black_box(&mut dither), l, r);
         aurelia_hotloop_kernel(black_box(&mut core), black_box(&fft), l, r);
