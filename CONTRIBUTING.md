@@ -4,13 +4,13 @@ Thank you for considering contributing to **AureliaDSP**! Before opening a Pull 
 
 ## 1. Contributor License Agreement (CLA)
 
-All external Pull Requests require accepting the [AureliaDSP Contributor License Agreement (`CLA.md`)](./CLA.md). When you open a PR, the automated CLA check will prompt you to comment:
+All external Pull Requests require accepting the [AureliaDSP Contributor License Agreement (`CLA.md`)](./CLA.md): check this box of the Pull Request template in your PR description,
 
 ```text
-I have read the CLA Document and I hereby sign the CLA
+- [x] I have read CLA.md and I accept it for this contribution.
 ```
 
-You only need to sign once across all future Pull Requests to this repository.
+The `CLA` check (`.github/workflows/cla.yml`, read-only) fails until the box is checked, and runs again when you edit the description. The maintainer and bots are exempt.
 
 ## 2. License Hygiene
 

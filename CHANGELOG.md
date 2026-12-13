@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `timeless-fft` pinned to `c469b48` (formal audit fixes).
 - The assembly audit counts only real cycles of the control-flow graph as loops.
+- The CLA check is a read-only `pull_request` workflow: the maintainer and bots pass, anyone else checks the CLA box of the pull request template. It replaces a `pull_request_target` workflow built on an archived action, which GitHub no longer starts on public repositories by default.
 - `aurelia-host` builds and tests without the `faust` feature, and CI checks it.
 - `dsp/eq.rs`, `runtime/engine.rs` and `fir/eq_fir.rs` split into submodules; public paths are unchanged.
 - The minimum-phase FIR design names its transform: the discrete Hilbert transform (DHilbT) of the log magnitude, not the Hartley transform.

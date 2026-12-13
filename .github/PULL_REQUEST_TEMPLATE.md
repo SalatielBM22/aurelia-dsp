@@ -4,7 +4,7 @@
 
 ## Legal and licensing
 
-- [ ] I have read [`CLA.md`](../CLA.md) and will sign it in a comment when the CLA check asks.
+- [ ] I have read CLA.md and I accept it for this contribution.
 - [ ] The contribution is licensed `AGPL-3.0-or-later`. Nothing is copied, translated or adapted from code under an incompatible license; third-party work under a compatible license keeps its `SPDX-FileCopyrightText` line and has a row in [`THIRD_PARTY.md`](../THIRD_PARTY.md).
 - [ ] Every new or edited `.rs` and `.py` file keeps its SPDX header (`python3 scripts/check_headers.py`).
 - [ ] No secrets, local paths, host names, private repository names or third-party trademarks (`python3 scripts/check_hygiene.py`).

@@ -25,6 +25,7 @@ Conventions: every function returns an `i32` status (below) unless it says other
 | -102 | A Rust panic was caught at the boundary; the handle must be destroyed | bridge |
 | -103 | Bad argument at the boundary: null array, length mismatch, unknown stage name | bridge |
 | -104 | The audio half is taken: return it first | bridge |
+| -105 | Faust: the program did not compile, or the library was built without the `faust` feature | `FaustError`, bridge |
 
 No panic crosses the boundary: every exported function runs inside `catch_unwind` and returns `-102` instead.
 
@@ -58,6 +59,7 @@ One handle owns one `Engine` and its `Controller` (`Engine::try_new`). The `Cont
 | `aurelia_process(audio, left, right, frames)` | audio callback | `Engine::process`; no lock, no allocation, no JNI |
 | `aurelia_return_audio(handle, audio)` | control, after the stream has stopped | gives the `Engine` back; the audio pointer is then invalid |
 | `aurelia_try_destroy(handle)` | control | frees everything; `-104` while the audio half is out, and nothing is freed |
+| `aurelia_capture_stats(handle, out: u32[4])` | control | the jitter buffer's counters (section 4); separate from `aurelia_meters` |
 
 Order at teardown: stop the Oboe stream and wait for it to close, `return_audio`, then `try_destroy`. `try_destroy` refuses rather than free an `Engine` a callback may still be running. Replaced responses and programs come back to the control thread and are freed in `send`/`collect`, never in `aurelia_process`.
 
@@ -74,6 +76,15 @@ Audio from other apps comes from `AudioPlaybackCaptureConfiguration` (Android 10
 - Drift: if the fill stays above three bursts for a second, the callback drops one burst; if it reaches zero, playback restarts from the two-burst prefill. Both are counted.
 - Both streams run at the engine's sample rate. If the output rate changes, build a new engine at the new rate and restore it with `ChainState::apply_to`.
 - Size the Oboe buffer from `getXRunCount()` and `setBufferSizeInFrames()`; measured block times are in the README.
+
+`aurelia_capture_stats(handle, out: u32[4])` reads the counters, written with relaxed atomics by the capture thread and the callback and read on the control thread. They start at 0 when the audio half is taken and saturate at `u32::MAX` rather than wrap.
+
+| Index | Value |
+| ---: | :--- |
+| 0 | `underruns`: callbacks that found fewer frames than they needed, including restarts from the prefill |
+| 1 | `overruns`: capture pushes that found the ring full and dropped frames |
+| 2 | `drift_drops`: bursts the callback dropped because the fill stayed above three bursts for a second |
+| 3 | `ring_fill_frames`: stereo frames in the ring when the call reads it |
 
 ## 5. Impulse responses from files
 
