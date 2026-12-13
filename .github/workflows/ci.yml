@@ -22,7 +22,7 @@ env:
 
 jobs:
   hygiene-and-provenance:
-    name: Format, SPDX headers, docs, #![forbid(unsafe_code)] and trademark hygiene
+    name: "Format, SPDX headers, docs, #![forbid(unsafe_code)] and trademark hygiene"
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
