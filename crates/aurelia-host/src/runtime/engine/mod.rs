@@ -363,32 +363,34 @@ impl Engine {
         let incoming_ir = self.core.with(|core| core.replacing() == Some(Stage::Convolver));
         let spectral = &self.spectral_fft;
         self.core.with_mut(|core| {
-            type Slots<'a, 'w> = HostSlots<'a, 'w, TimeLessFftBackend, dyn LiveDspNode + Send>;
+            type Slots<'a> = HostSlots<'a, dyn LiveDspNode + Send>;
             match (ir, old_ir) {
-                (Some(ir), None) => ir.pairs.with_mut(|p| {
+                (Some(ir), None) => {
+                    let p = &mut ir.pairs;
                     let spare: SpareConvolvers = (&mut p.spare_left, &mut p.spare_right);
                     let slots = Slots {
-                        convolver: Some((&mut p.left, &mut p.right, &mut *p.scratch_l, &mut *p.scratch_r)),
+                        convolver: Some((&mut p.left, &mut p.right, &mut p.scratch_l, &mut p.scratch_r)),
                         spare_convolver: (!incoming_ir).then_some(spare),
                         live,
                         spare_live: shorten(spare_live),
                         spectral_fft: spectral,
                     };
                     core.process_with_spares(left, right, slots);
-                }),
-                (Some(ir), Some(old)) => ir.pairs.with_mut(|p| {
-                    old.pairs.with_mut(|o| {
-                        let slots = Slots {
-                            convolver: Some((&mut p.left, &mut p.right, &mut *p.scratch_l, &mut *p.scratch_r)),
-                            spare_convolver: Some(spare_pair(o, !old_ir_spare)),
-                            live,
-                            spare_live: shorten(spare_live),
-                            spectral_fft: spectral,
-                        };
-                        core.process_with_spares(left, right, slots);
-                    });
-                }),
-                (None, Some(old)) => old.pairs.with_mut(|o| {
+                }
+                (Some(ir), Some(old)) => {
+                    let p = &mut ir.pairs;
+                    let o = &mut old.pairs;
+                    let slots = Slots {
+                        convolver: Some((&mut p.left, &mut p.right, &mut p.scratch_l, &mut p.scratch_r)),
+                        spare_convolver: Some(spare_pair(o, !old_ir_spare)),
+                        live,
+                        spare_live: shorten(spare_live),
+                        spectral_fft: spectral,
+                    };
+                    core.process_with_spares(left, right, slots);
+                }
+                (None, Some(old)) => {
+                    let o = &mut old.pairs;
                     let slots = Slots {
                         spare_convolver: Some(spare_pair(o, !old_ir_spare)),
                         live,
@@ -396,7 +398,7 @@ impl Engine {
                         ..Slots::with_fft(spectral)
                     };
                     core.process_with_spares(left, right, slots);
-                }),
+                }
                 (None, None) => core.process_with_spares(
                     left,
                     right,

@@ -46,7 +46,7 @@ DIRECT_CALL_RE = re.compile(r"^(?:bl|b|callq?|jmpq?)\s+(?:0x)?[0-9a-fA-F]+\s+<(.
 OFFSET_RE = re.compile(r"\+0x[0-9a-fA-F]+$")
 
 ROOT_RE = re.compile(r"(?:^|::)aurelia_hotloop_[a-z0-9_]+$")
-FOLLOW_RE = re.compile(r"\baurelia_core::")
+FOLLOW_RE = re.compile(r"\b(?:aurelia_core|aurelia_host::convolver)::")
 # Wrappers of a dependency's engine: their loops are the dependency's (`rtconv-simd`).
 DEPENDENCY_RE = re.compile(r"HybridNupcConvolver")
 HASH_RE = re.compile(r"::h[0-9a-f]{16}$")

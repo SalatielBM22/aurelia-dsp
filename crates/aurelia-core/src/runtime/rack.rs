@@ -5,8 +5,6 @@
 //! the processors the host lends for a block, each with the second instance a move needs. This is
 //! the only place where the kernel meets the DSP.
 
-use rtconv_simd::fft::FftEngine;
-
 use crate::runtime::fade::CHUNK;
 use crate::runtime::kernel::Rack;
 use crate::{
@@ -102,12 +100,12 @@ fn run_pair(
 }
 
 /// Everything the kernel runs during one call.
-pub(crate) struct Block<'x, 'c, 'a, 'h, 'w, F: FftEngine, L: LiveDspNode + ?Sized> {
+pub(crate) struct Block<'x, 'c, 'a, 'h, L: LiveDspNode + ?Sized> {
     pub(crate) nodes: Nodes<'c, 'a>,
-    pub(crate) slots: &'x mut HostSlots<'h, 'w, F, L>,
+    pub(crate) slots: &'x mut HostSlots<'h, L>,
 }
 
-impl<F: FftEngine, L: LiveDspNode + ?Sized> Block<'_, '_, '_, '_, '_, F, L> {
+impl<L: LiveDspNode + ?Sized> Block<'_, '_, '_, '_, L> {
     /// Whether the second instance of a host processor is the one that plays (or, with `old`, the
     /// one that played before a move).
     fn second(&self, stage: Stage, old: bool) -> bool {
@@ -177,7 +175,7 @@ impl<F: FftEngine, L: LiveDspNode + ?Sized> Block<'_, '_, '_, '_, '_, F, L> {
     }
 }
 
-impl<F: FftEngine, L: LiveDspNode + ?Sized> Rack for Block<'_, '_, '_, '_, '_, F, L> {
+impl<L: LiveDspNode + ?Sized> Rack for Block<'_, '_, '_, '_, L> {
     fn process(&mut self, node: usize, old: bool, left: &mut [f32], right: &mut [f32]) {
         match stage_of(node) {
             Stage::Convolver => self.convolve(old, left, right),

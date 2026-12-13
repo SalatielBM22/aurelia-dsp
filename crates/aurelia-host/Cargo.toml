@@ -16,6 +16,7 @@ faust = ["dep:faust"]
 [dependencies]
 aurelia-core = { path = "../aurelia-core", features = ["std"] }
 aurelia-owned = { path = "../aurelia-owned" }
+fearless_simd.workspace = true
 timeless-fft.workspace = true
 rtconv-simd = { workspace = true, features = ["std"] }
 libm.workspace = true

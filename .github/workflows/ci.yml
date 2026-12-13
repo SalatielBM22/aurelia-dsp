@@ -52,6 +52,7 @@ jobs:
               | grep -v \
                   -e '^crates/aurelia-owned/' \
                   -e '^crates/aurelia-host/tests/realtime.rs:' \
+                  -e '^crates/aurelia-host/tests/convolver_timeless.rs:' \
                   -e '^crates/aurelia-jni/src/ffi/' \
                   -e '^crates/aurelia-jni/tests/jitter_and_rt.rs:' \
                   -e '^crates/aurelia-jni/tests/session_lifecycle.rs:'; then

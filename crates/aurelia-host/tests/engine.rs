@@ -9,11 +9,10 @@ use std::sync::mpsc;
 use std::thread::{self, ThreadId};
 
 use aurelia_core::{
-    AureliaCore, Bs2bPreset, CompressorBand, CoreParams, DitherProfile, EqBand, FilterFamily, HybridNupcConvolver,
-    LiveDspNode, ParametricEqBank, Stage, StageSet, StereoDither, core_workspace_len,
+    AureliaCore, Bs2bPreset, CompressorBand, CoreParams, DitherProfile, EqBand, FilterFamily, HostSlots, LiveDspNode,
+    ParametricEqBank, Stage, StageSet, StereoDither, core_workspace_len,
 };
-use aurelia_host::{AureliaError, Command, Controller, Engine, StereoIr, TimeLessFftBackend};
-use rtconv_simd::fft::Backend as SimdBackend;
+use aurelia_host::{AureliaError, Command, Controller, Engine, StereoIr, TimeLessFftBackend, TimeLessNupcConvolver};
 
 const FS: f64 = 48_000.0;
 
@@ -123,11 +122,8 @@ fn commands_have_exactly_the_effect_of_the_direct_calls() {
         send(&mut ctl, command);
     }
 
-    let simd = SimdBackend::detect_or_baseline();
-    let req = HybridNupcConvolver::memory_requirements(ir.len(), 64, 256, &TimeLessFftBackend::new()).unwrap();
-    let (mut wa, mut wb) = (vec![0.0; req.total_f32], vec![0.0; req.total_f32]);
-    let mut ca = HybridNupcConvolver::prepare(&ir, 64, 256, &mut wa, simd, TimeLessFftBackend::new()).unwrap();
-    let mut cb = HybridNupcConvolver::prepare(&ir, 64, 256, &mut wb, simd, TimeLessFftBackend::new()).unwrap();
+    let mut ca = TimeLessNupcConvolver::new(&ir).unwrap();
+    let mut cb = TimeLessNupcConvolver::new(&ir).unwrap();
     let mut ws = vec![0.0; core_workspace_len(FS)];
     let mut core = AureliaCore::prepare(FS, &mut ws).unwrap();
     core.params = all_on();
@@ -149,13 +145,11 @@ fn commands_have_exactly_the_effect_of_the_direct_calls() {
     let spectral_fft = TimeLessFftBackend::for_sizes(aurelia_core::Compressor3::spectral_fft_sizes(FS));
     let (mut tl, mut tr) = (vec![0.0f32; 256], vec![0.0f32; 256]);
     for (a, b) in l.chunks_mut(192).zip(r.chunks_mut(192)) {
-        core.process_f32_planar::<TimeLessFftBackend, aurelia_core::BypassLiveNode>(
-            a,
-            b,
-            Some((&mut ca, &mut cb, &mut tl, &mut tr)),
-            None,
-            &spectral_fft,
-        );
+        let slots: HostSlots<'_> = HostSlots {
+            convolver: Some((&mut ca, &mut cb, &mut tl, &mut tr)),
+            ..HostSlots::with_fft(&spectral_fft)
+        };
+        core.process_with_spares(a, b, slots);
     }
     assert!(el == l && er == r, "engine and core disagree");
 

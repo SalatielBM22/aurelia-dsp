@@ -13,11 +13,10 @@
 use std::time::Instant;
 
 use aurelia_core::{
-    AureliaCore, Compressor3, CoreParams, DEFAULT_HEAD_LEN, EqBand, HostSlots, HybridNupcConvolver, Stage, StageSet,
-    TransformMode, compressor_workspace_len, core_workspace_len, fdn_workspace_len,
+    AureliaCore, Compressor3, CoreParams, EqBand, HostSlots, Stage, StageSet, TransformMode, compressor_workspace_len,
+    core_workspace_len, fdn_workspace_len,
 };
-use aurelia_host::TimeLessFftBackend;
-use rtconv_simd::fft::Backend as SimdBackend;
+use aurelia_host::{PreparedIr, StereoIr, TimeLessFftBackend, TimeLessNupcConvolver};
 
 const FS: f64 = 48_000.0;
 const SECONDS: usize = 8;
@@ -32,15 +31,9 @@ fn run(params: CoreParams, mode: TransformMode, ir_len: usize, block: usize) -> 
             if i == 0 { 0.8 } else { 0.01 * decay * (i as f32).sin() }
         })
         .collect();
-    let (fft_l, fft_r) = (TimeLessFftBackend::new(), TimeLessFftBackend::new());
-    let req =
-        HybridNupcConvolver::memory_requirements(ir.len(), DEFAULT_HEAD_LEN, block, &fft_l).expect("convolver size");
-    let (mut wa, mut wb) = (vec![0.0; req.total_f32], vec![0.0; req.total_f32]);
-    let simd = SimdBackend::detect_or_baseline();
-    let mut ca =
-        HybridNupcConvolver::prepare(&ir, DEFAULT_HEAD_LEN, block, &mut wa, simd, fft_l).expect("left convolver");
-    let mut cb =
-        HybridNupcConvolver::prepare(&ir, DEFAULT_HEAD_LEN, block, &mut wb, simd, fft_r).expect("right convolver");
+    let prep = PreparedIr::new(&ir).expect("prepared ir");
+    let mut ca = TimeLessNupcConvolver::from_prepared(prep.clone()).expect("left convolver");
+    let mut cb = TimeLessNupcConvolver::from_prepared(prep).expect("right convolver");
 
     // The engine's transform for the compressor's spectral modes.
     let spectral = TimeLessFftBackend::for_sizes(Compressor3::spectral_fft_sizes(FS));
@@ -74,7 +67,7 @@ fn run(params: CoreParams, mode: TransformMode, ir_len: usize, block: usize) -> 
             *x = (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
         }
         let start = Instant::now();
-        let slots: HostSlots<_> = HostSlots {
+        let slots: HostSlots<'_> = HostSlots {
             convolver: Some((&mut ca, &mut cb, &mut tl, &mut tr)),
             ..HostSlots::with_fft(&spectral)
         };
@@ -122,13 +115,17 @@ fn main() {
     }
 
     println!("\nMemory");
-    let fft = TimeLessFftBackend::new();
     for ir_len in [4096, 65_536] {
-        let req =
-            HybridNupcConvolver::memory_requirements(ir_len, DEFAULT_HEAD_LEN, 2048, &fft).expect("convolver size");
+        let ir = vec![0.0f32; ir_len];
+        let stereo_ir = StereoIr::new(&ir, &ir).expect("stereo ir");
+        let prep = PreparedIr::new(&ir).expect("prepared ir");
+        let conv = TimeLessNupcConvolver::from_prepared(prep.clone()).expect("convolver");
         println!(
-            "convolver {ir_len:6} taps: {:6} KiB per channel",
-            req.total_f32 * 4 / 1024
+            "convolver {ir_len:6} taps: {:6} KiB/ch (shared {:4} KiB + runtime {:4} KiB), StereoIr {:6} KiB total",
+            (prep.memory_bytes() + conv.runtime_memory_bytes()) / 1024,
+            prep.memory_bytes() / 1024,
+            conv.runtime_memory_bytes() / 1024,
+            stereo_ir.memory_bytes() / 1024,
         );
     }
     println!("reverb workspace      : {:6} KiB", fdn_workspace_len(FS) * 4 / 1024);
