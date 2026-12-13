@@ -32,7 +32,7 @@ AureliaDSP is licensed under **`AGPL-3.0-or-later`** (`Copyright 2026 Salatiel M
 See [`docs/ARCHITECTURE_AND_LIMITATIONS.md`](docs/ARCHITECTURE_AND_LIMITATIONS.md) for the reasons behind each one.
 
 1. **`aurelia-core` is `#![no_std]` without `alloc`**, depends only on `fearless_simd`, `rtconv-simd` and `libm`, and builds for `aarch64-unknown-none` and `thumbv7em-none-eabihf`.
-2. **`#![forbid(unsafe_code)]`** in every crate but `aurelia-owned`, the only `unsafe` code of the project (checked under Miri). The counting allocator of `aurelia-host/tests/realtime.rs` is the one other exception.
+2. **`#![forbid(unsafe_code)]`** in `aurelia-core`, `aurelia-host` and `aurelia-cli`. The only permitted `unsafe` code in the repository lives in `aurelia-owned` (checked under Miri), `crates/aurelia-jni/src/ffi/` (guarded by `#![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]`, `// SAFETY:` comments and `catch_unwind`), and the counting allocators of the real-time tests (`aurelia-host/tests/realtime.rs`, `aurelia-jni/tests/jitter_and_rt.rs`).
 3. **The audio thread never allocates, locks or blocks**: `AureliaCore::process_*`, `Engine::process` and every `DspModule::process`. `tests/realtime.rs` counts heap calls; `scripts/check_asm.py` audits the hot loops for allocator calls, panic edges and stack size.
 4. **Errors are values:** fallible functions of the core and the engine return `Result<_, AureliaError>` (`try_*`); the few that panic instead say so under `# Panics`.
 5. **Modularity:** no `.rs` file under `src/` over 550 lines, and none anywhere over 600 (CI checks it). New stages follow [`docs/ADDING_A_MODULE.md`](docs/ADDING_A_MODULE.md).
@@ -45,9 +45,14 @@ cargo fmt --all -- --check
 python3 scripts/check_headers.py
 python3 scripts/check_hygiene.py
 cargo clippy -p aurelia-core --no-default-features -- -D warnings
+cargo clippy -p aurelia-host --no-default-features --all-targets -- -D warnings
+cargo clippy -p aurelia-jni --all-targets -- -D warnings
+cargo clippy -p aurelia-jni --features faust --all-targets -- -D warnings
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo test --workspace
+cargo test -p aurelia-jni && cargo test -p aurelia-jni --features faust
+cargo test --release -p aurelia-jni -- --nocapture
 cargo test --release -p aurelia-host --test realtime -- --nocapture
 cargo run --release -p aurelia-cli
 python3 scripts/verify_oracle_mpmath.py          # needs `pip install mpmath`

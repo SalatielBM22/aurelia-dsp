@@ -1,8 +1,8 @@
 **[WIP]** # AureliaDSP
 
-**AureliaDSP** is an open-source (`AGPL-3.0-or-later`) real-time stereo audio DSP engine written in Rust, designed as a ground-up successor to JamesDSP. The DSP is safe Rust; the project's only `unsafe` code is isolated in one small crate (see [Unsafe code](#unsafe-code)).
+**AureliaDSP** is an open-source (`AGPL-3.0-or-later`) real-time stereo audio DSP engine written in Rust, designed as a ground-up successor to JamesDSP. The DSP is safe Rust; `unsafe` code is isolated in `aurelia-owned` and the thin FFI boundary `crates/aurelia-jni/src/ffi/` (see [Unsafe code](#unsafe-code)).
 
-**Status:** engine, control-plane library and a verification CLI. There is no Android app, audio I/O layer or user interface yet.
+**Status:** engine, control-plane library, verification CLI, C ABI / Android JNI bridge (`aurelia-jni`), and a minimal diagnostic Android app (`android/`) using Google Oboe and `AudioPlaybackCapture`.
 
 ## Signal Chain
 
@@ -61,7 +61,9 @@ For the app layer see [`docs/UI_HANDOFF.md`](./docs/UI_HANDOFF.md). The literatu
 - **`aurelia-core`**: `#![no_std]`, **zero `alloc`**, `#![forbid(unsafe_code)]`, zero mutexes or blocking calls on the audio thread. Supports both `f32` (with `DENORMAL_GUARD = 2^-63`) and saturating `i32` (Q1.31).
 - **`aurelia-host`**: Control plane (`#![forbid(unsafe_code)]`) with `Engine`/`Controller` (wait-free [`rtrb`](https://github.com/mgeier/rtrb) SPSC rings; replaced objects return to the control thread to be freed), `AtomicCoreParams`, [`timeless-fft`](https://github.com/SalatielBM22/TimeLessFFT) real FFT backend (runtime SIMD detection, for the convolver and the compressor's frequency domain), **AureliaEq** FIR synthesis (Type-I WLS QR, `f64` discrete Hilbert transform, Arbitrary Phase, Power-Kaiser, Wilson/Orchard-Willson Spectral Factorization), impulse responses from WAV files resampled to the engine's rate (Kaiser-windowed sinc in `f64`: within 0.02 dB to 20 kHz, images and aliases below -120 dB), and live **`faust-rs`** compilation (`Cranelift` JIT + `Interp` VM).
 - **`aurelia-owned`**: `no_std`, no dependencies. A block of samples together with the value that borrows it, so that an impulse response or the core can be built on one thread and moved to another.
+- **`aurelia-jni`**: C ABI + Android JNI bridge (`rlib`/`staticlib`/`cdylib`) implementing [`docs/FFI_CONTRACT.md`](./docs/FFI_CONTRACT.md), with a wait-free SPSC jitter buffer (`rtrb`), built-in 440 Hz diagnostic tone, `StereoIr::from_wav_bytes` WAV resampling, `ChainState` preset round-trip, and 14-float / 4-u32 telemetry. All logic is safe Rust; `unsafe` is strictly confined to `src/ffi/`.
 - **`aurelia-cli`**: Verification suite & ARM64 NEON / x86_64 real-time benchmark.
+- **`android/`**: Minimal Android app (API 29+, `arm64-v8a`) integrating Google Oboe (`libaurelia_oboe.so`), `AudioPlaybackCapture`, a foreground service with strict teardown, ~100 ms debounced heavy control coordination, and a diagnostic UI. See [`android/README.md`](./android/README.md).
 
 ## Layout
 
@@ -74,6 +76,10 @@ crates/aurelia-host/src/
   runtime/                 engine (Engine, Controller, Command, Meters), state (ChainState), swap, faust_node
   fft/                     timeless (TimeLessFftBackend)
   fir/                     eq_fir (FIR design), parsers (AutoEq)
+crates/aurelia-jni/
+  include/aurelia_audio.h  C ABI header (1:1 with docs/FFI_CONTRACT.md)
+  src/                     status, jitter (rtrb SPSC), metadata, codes, session (safe Rust), ffi/ (c_api, jni_api, jni_controls)
+android/                   minimal API 29+ app (Kotlin + C++ Oboe + AudioPlaybackCapture)
 ```
 
 Every public path of the flat layout (`aurelia_core::eq::EqBand`, `aurelia_host::fft_backend::TimeLessFftBackend`, ...) is still there. Why it is split this way, the real-time contracts and the measured limits are in [`docs/ARCHITECTURE_AND_LIMITATIONS.md`](./docs/ARCHITECTURE_AND_LIMITATIONS.md).
@@ -83,7 +89,8 @@ Every public path of the flat layout (`aurelia_core::eq::EqBand`, `aurelia_host:
 The DSP engines work in memory lent to them, which keeps the core `no_std` and allocation-free. Storing such a lender and borrower together, as the host must, cannot be written in safe Rust. That one thing is done in [`aurelia-owned`](./crates/aurelia-owned/src/lib.rs) (about a hundred lines of code and documentation of why each `unsafe` block is sound):
 
 - `aurelia-core`, `aurelia-host` and `aurelia-cli` are `#![forbid(unsafe_code)]`.
-- CI fails if `unsafe` appears anywhere else (the one exception is the counting allocator of the real-time test), and runs the tests of `aurelia-owned` under [Miri](https://github.com/rust-lang/miri), which reports use after free, aliasing violations and leaks.
+- `aurelia-jni` enforces `#![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]`, keeps all session, jitter buffer, metadata, and status code logic in safe Rust, and confines `unsafe` strictly to `crates/aurelia-jni/src/ffi/` with `// SAFETY:` comments and `catch_unwind` at every exported boundary.
+- CI fails if `unsafe` appears anywhere outside `aurelia-owned`, `aurelia-jni/src/ffi/`, and the counting allocators of the real-time zero-alloc tests (`aurelia-host/tests/realtime.rs`, `aurelia-jni/tests/jitter_and_rt.rs`), and runs the tests of `aurelia-owned` under [Miri](https://github.com/rust-lang/miri).
 - Dependencies have their own `unsafe` code, SIMD and the Faust JIT among them; this is a statement about this repository's code.
 
 ## DSP Modules & Provenance
