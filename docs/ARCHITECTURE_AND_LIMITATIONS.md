@@ -88,7 +88,7 @@ Measured at 48 kHz (`examples/block_sizing.rs`, README):
 
 | What | Size |
 | :--- | ---: |
-| `AureliaCore` state | 43 KiB before the kernel kept the copies a move takes (`N` stereo chunks of 64 samples, 4.5 KiB) in its state rather than on the stack |
+| `AureliaCore` state, with the copies a move takes (`N` stereo chunks of 64 samples, 4.5 KiB) kept there rather than on the stack | 47.5 KiB |
 | Core workspace (`core_workspace_len`): reverb 60 KiB and compressor 90 KiB, each twice, and the delay lines | 302 KiB |
 | Convolver workspace per channel, 4096 taps / 65536 taps | 131 KiB / 1.28 MiB |
 | `StereoIr` | four convolvers (a second pair for moves), so twice the above per channel |
