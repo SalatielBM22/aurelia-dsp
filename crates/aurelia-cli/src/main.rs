@@ -191,7 +191,7 @@ fn main() {
     let head_pct = 100.0 * head_e / total_e.max(1e-18);
     assert!(head_pct > 99.0);
     println!(
-        "[PASS] AureliaEq MinimumPhaseFir (f64 DHT N_fft={}, {} taps): first 512 taps energy={:.2}%",
+        "[PASS] AureliaEq MinimumPhaseFir (f64 DHilbT N_fft={}, {} taps): first 512 taps energy={:.2}%",
         analytical_dht_fft_len(2048),
         mp_ir.len(),
         head_pct

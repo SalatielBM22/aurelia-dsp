@@ -18,6 +18,8 @@ Conventions: every function returns an `i32` status (below) unless it says other
 | -5 | The queue to the audio thread is full: the audio is not running; keep the value and send it again | `AureliaError::QueueFull` |
 | -6 | The engine is gone | `AureliaError::EngineDisconnected` |
 | -7 | A chain order names a stage twice | `AureliaError::InvalidChainOrder` |
+| -8 | The impulse response is empty, has a NaN or infinite sample, or the convolver refused it | `AureliaError::InvalidIr` |
+| -9 | The WAV file cannot be read (malformed, truncated, unsupported format, more than two channels) | `AureliaError::InvalidWav` |
 | -100 | An `AureliaError` the bridge does not know | any newer variant |
 | -101 | Null or stale handle | bridge |
 | -102 | A Rust panic was caught at the boundary; the handle must be destroyed | bridge |
@@ -75,10 +77,10 @@ Audio from other apps comes from `AudioPlaybackCaptureConfiguration` (Android 10
 
 ## 5. Impulse responses from files
 
-Kotlin reads the file (`ContentResolver`) into a `byte[]` and hands it to a worker thread, which calls `StereoIr::from_wav_bytes(bytes, engine_fs)`: the WAV is parsed (PCM 16/24/32-bit or IEEE float 32-bit, mono or stereo), resampled to the engine's rate when it differs, and transformed. The result is sent with `Command::ImpulseResponse`. All of this allocates and must stay off the audio thread. A malformed file is refused with a status code; nothing reaches the engine.
+Kotlin reads the file (`ContentResolver`) into a `byte[]` and hands it to a worker thread, which calls `StereoIr::from_wav_bytes(bytes, engine_fs)`: the WAV is parsed (PCM 16/24/32-bit or IEEE float 32-bit, mono or stereo), resampled to the engine's rate when it differs (`resample_ir`: Kaiser-windowed sinc in `f64`, flat within 0.02 dB to 20 kHz, images and aliases below -120 dB; the response gains `resample_lead` samples, about 2 ms, which the engine counts in its latency), and transformed. The result is sent with `Command::ImpulseResponse`. All of this allocates and must stay off the audio thread. A malformed file is refused with a status code; nothing reaches the engine.
 
 ## 6. Faust on Android
 
 The bridge builds `FaustLiveNode` with `FaustBackend::Interp` only. The Cranelift backend compiles to machine code at run time; it is not used inside the app. Programs are compiled on a worker thread and sent with `Command::LiveNode`; sliders go through `Command::LiveParamByIndex`, which allocates nothing.
 
-The interpreter is slow: in `tests/realtime.rs` (release, this repository's ARM64 phone) the full chain with an interpreted program had a slowest block of 11 ms against a 5.33 ms deadline at 256 frames, where Cranelift took 0.5 ms. Offer Faust programs as an advanced option, and measure on the device.
+The interpreter is slow: in `tests/realtime.rs` (release, this repository's ARM64 phone) the full chain with an interpreted program had a slowest block of 11 ms in one run and 18 ms in another against a 5.33 ms deadline at 256 frames, where Cranelift took 0.5 ms. Offer Faust programs as an advanced option, and measure on the device.

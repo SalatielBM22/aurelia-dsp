@@ -19,6 +19,12 @@ inputs (the LCG noise is regenerated bit for bit; other inputs are printed by th
    the Audio EQ Cookbook curve, exact symmetry of the linear-phase taps, and Schur-Cohn
    certification that every zero of the minimum-phase taps lies inside the unit circle.
 5. The 4x true-peak detector of the limiter (BS.1770-5 Annex 2 bank).
+6. The minimum phase of `design_eq_minimum_phase_fir` by Kolmogorov's relation evaluated without
+   any FFT: the cosine series of the log magnitude by composite Simpson 1/3 quadrature, its sine
+   series as the phase. Against the phase of the taps themselves (they are minimum phase, so the
+   two agree to the quadrature error) and against the Audio EQ Cookbook curve (the design error).
+7. `resample_ir` at 44.1 -> 48 kHz and 96 -> 48 kHz: its kernel against the same formula in
+   mpmath, the gain from DC through the passband, and images and aliases of Kaiser-windowed tones.
 
 Usage:
   python3 scripts/verify_oracle_mpmath.py                    # build, run, verify
@@ -54,6 +60,15 @@ TOL_FIR_TAPS_REL = MPF("1e-6")  # f32 taps of an f64 design
 TOL_FIR_LINEAR_DB = MPF("0.25")
 TOL_FIR_MINIMUM_DB = MPF("0.05")  # 512 taps, from 300 Hz
 TOL_TRUE_PEAK_DB = MPF("1e-4")  # f32 accumulation of 12 taps
+# The cepstrum of the 512 minimum-phase taps falls below 1e-15 past n = 600 (zeros within radius
+# 0.95): 600 harmonics, and S = 1536 so that Simpson's coarse half aliases only c_{S - n}, n >= 936.
+KOLMOGOROV_S = 1536  # Simpson subintervals on [0, pi]
+KOLMOGOROV_HARMONICS = 600
+TOL_KOLMOGOROV_SELF_RAD = MPF("1e-8")  # quadrature and truncation of the series
+TOL_KOLMOGOROV_DESIGN_RAD = MPF("1e-6")  # f32 taps; the 512-tap cut and taper add about 4e-8
+TOL_RESAMPLE_KERNEL_REL = MPF("1e-6")  # f32 output of an f64 kernel
+TOL_RESAMPLE_PASS_DB = MPF("0.02")  # the specification of the resampler
+TOL_RESAMPLE_STOP_DB = MPF("-120")
 
 BS1770_TABLE_48K = [
     [MPF("1.53512485958697"), MPF("-2.69169618940638"), MPF("1.19839281085285"),
@@ -355,7 +370,7 @@ def linear_phase_reference(fs, sections, ir_len: int, beta, gamma) -> list:
 
 
 def verify_fir(dump: dict, report: Report) -> None:
-    print("4. FIR design (frequency sampling; f64 DHT minimum phase) against the Audio EQ Cookbook curve")
+    print("4. FIR design (frequency sampling; f64 DHilbT minimum phase) against the Audio EQ Cookbook curve")
     fir = dump["fir"]
     fs = MPF(fir["fs"])
     sections = [rbj(b["mode"], fs, MPF(b["freq_hz"]), MPF(b["q"]), MPF(b["gain_db"])) for b in fir["bands"]]
@@ -403,6 +418,99 @@ def verify_true_peak(dump: dict, report: Report) -> None:
         report.check(f"{case['name']}, {mp.nstr(reference, 8)} dBTP", error, TOL_TRUE_PEAK_DB, "dB")
 
 
+# ------------------------------------------------------------- 6. Kolmogorov, zero FFT
+
+
+def kolmogorov_phase(log_mag: list, omegas: list) -> list:
+    """Minimum phase at `omegas` from `log_mag` = ln|H| on theta_i = i pi / S, i = 0..S: cosine
+    coefficients c_n = (2/pi) int_0^pi ln|H| cos(n theta) by composite Simpson 1/3, then
+    phi(w) = -sum c_n sin(n w). Every angle comes from a table of exact multiples of pi / S."""
+    s = len(log_mag) - 1
+    weights = [1 if i in (0, s) else (4 if i % 2 else 2) for i in range(s + 1)]
+    weighted = [w * v for w, v in zip(weights, log_mag)]
+    cosines = [mp.cos(mp.pi * k / s) for k in range(2 * s)]
+    scale = 2 / mp.pi * (mp.pi / s) / 3
+    coeffs = [scale * mp.fsum(weighted[i] * cosines[n * i % (2 * s)] for i in range(s + 1))
+              for n in range(1, KOLMOGOROV_HARMONICS + 1)]
+    return [-mp.fsum(c * mp.sin((n + 1) * w) for n, c in enumerate(coeffs)) for w in omegas]
+
+
+def horner(taps: list, z):
+    acc = mp.mpc(0)
+    for h in reversed(taps):
+        acc = acc * z + h
+    return acc
+
+
+def verify_kolmogorov(dump: dict, report: Report) -> None:
+    print(f"6. Minimum phase by Kolmogorov quadrature, zero FFT (Simpson 1/3, S = {KOLMOGOROV_S}, "
+          f"{KOLMOGOROV_HARMONICS} harmonics)")
+    fir = dump["fir"]
+    fs = MPF(fir["fs"])
+    taps = [MPF(v) for v in fir["minimum"]]
+    sections = [rbj(b["mode"], fs, MPF(b["freq_hz"]), MPF(b["q"]), MPF(b["gain_db"])) for b in fir["bands"]]
+    thetas = [mp.pi * i / KOLMOGOROV_S for i in range(KOLMOGOROV_S + 1)]
+    own = [mp.log(abs(horner(taps, mp.expj(-t)))) for t in thetas]
+    target = [mp.fsum(mp.log(abs(response(s, t))) for s in sections) for t in thetas]
+    freqs = [300 * (MPF(20000) / 300) ** (MPF(k) / 47) for k in range(48)]
+    omegas = [2 * mp.pi * f / fs for f in freqs]
+    sign = 1 if taps[0] > 0 else -1
+    actual = [mp.arg(sign * horner(taps, mp.expj(-w))) for w in omegas]
+
+    def worst(phases):
+        return max(abs(mp.arg(mp.expj(a - p))) for a, p in zip(actual, phases))
+
+    report.check("phase of the taps against their own magnitude, 300 Hz to 20 kHz",
+                 worst(kolmogorov_phase(own, omegas)), TOL_KOLMOGOROV_SELF_RAD, "rad")
+    report.check("phase of the taps against the minimum phase of the EQ curve, 300 Hz to 20 kHz",
+                 worst(kolmogorov_phase(target, omegas)), TOL_KOLMOGOROV_DESIGN_RAD, "rad")
+
+
+# ------------------------------------------------------------------- 7. IR resampler
+
+
+def resample_kernel(src, dst, m: int, lead: int):
+    """Tap `m` of `resample_ir([1.0], src, dst)`, the kernel of `resample/mod.rs` in mpmath."""
+    slow = min(src, dst)
+    nu = (MPF(20000) / 44100 + MPF("0.5")) / 2 * slow / src
+    half = 96 * src / slow
+    beta = MPF("0.1102") * (130 - MPF("8.7"))
+    u = MPF(m - lead) * src / dst
+    x = u / half
+    if abs(x) >= 1:
+        return MPF(0)
+    sinc = 1 if u == 0 else mp.sin(2 * mp.pi * nu * u) / (2 * mp.pi * nu * u)
+    return 2 * nu * src / dst * sinc * mp.besseli(0, beta * mp.sqrt(1 - x * x)) / mp.besseli(0, beta)
+
+
+def fold(f, fs):
+    f = f % fs
+    return fs - f if f > fs / 2 else f
+
+
+def verify_resampler(dump: dict, report: Report) -> None:
+    print("7. Impulse-response resampler (Kaiser-windowed sinc, f64)")
+    for case in dump["resample"]:
+        src, dst, lead = MPF(case["src"]), MPF(case["dst"]), case["lead"]
+        name = f"{mp.nstr(src / 1000, 4)} -> {mp.nstr(dst / 1000, 4)} kHz"
+        taps = [MPF(v) for v in case["impulse"]]
+        reference = [resample_kernel(src, dst, m, lead) for m in range(len(taps))]
+        error = max(abs(a - b) for a, b in zip(taps, reference)) / max(abs(v) for v in reference)
+        report.check(f"{name}: kernel against the same formula in mpmath", error, TOL_RESAMPLE_KERNEL_REL,
+                     "of the largest")
+        gains = [abs(db(dtft(taps, 2 * mp.pi * MPF(f) / dst))) for f in range(0, 20001, 500)]
+        report.check(f"{name}: gain from DC to 20 kHz", max(gains), TOL_RESAMPLE_PASS_DB, "dB")
+        levels = []
+        for tone in case["tones"]:
+            f = MPF(tone["f"])
+            ghost = fold(src - f, dst) if dst > src else fold(f, dst)
+            level = abs(dtft([MPF(v) for v in tone["x"]], 2 * mp.pi * f / src))
+            levels.append(db(abs(dtft([MPF(v) for v in tone["y"]], 2 * mp.pi * ghost / dst)) / level))
+        kind = "images" if dst > src else "aliases"
+        tones = ", ".join(mp.nstr(MPF(t["f"]) / 1000, 4) for t in case["tones"])
+        report.check(f"{name}: {kind} of tones at {tones} kHz, largest", max(levels), TOL_RESAMPLE_STOP_DB, "dB")
+
+
 def run_dump() -> dict:
     command = ["cargo", "run", "--release", "-p", "aurelia-host", "--example", "oracle_dump"]
     proc = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=False)
@@ -422,7 +530,9 @@ def main() -> int:
         args.save_json.write_text(json.dumps(dump))
     print(f"mpmath {mp.__version__}, {mp.mp.prec}-bit significand ({mp.mp.dps} digits), backend {mp.libmp.BACKEND}")
     report = Report()
-    for verify in (verify_k_weighting, verify_matched, verify_compressor, verify_fir, verify_true_peak):
+    checks = (verify_k_weighting, verify_matched, verify_compressor, verify_fir, verify_true_peak,
+              verify_kolmogorov, verify_resampler)
+    for verify in checks:
         verify(dump, report)
     if report.failures:
         print(f"oracle: {report.failures} check(s) FAILED")

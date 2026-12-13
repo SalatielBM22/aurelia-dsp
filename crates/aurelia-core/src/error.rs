@@ -25,6 +25,12 @@ pub enum AureliaError {
     EngineDisconnected,
     /// An order of the chain names a stage twice.
     InvalidChainOrder,
+    /// An impulse response that cannot be used: empty, with a NaN or infinite sample, or refused by
+    /// the convolver.
+    InvalidIr { reason: &'static str },
+    /// A WAV file that cannot be read: malformed or truncated, or not PCM 16/24/32-bit or IEEE float
+    /// 32-bit with one or two channels.
+    InvalidWav { reason: &'static str },
 }
 
 impl fmt::Display for AureliaError {
@@ -41,6 +47,8 @@ impl fmt::Display for AureliaError {
             Self::QueueFull => f.write_str("the queue to the audio thread is full"),
             Self::EngineDisconnected => f.write_str("the engine is gone"),
             Self::InvalidChainOrder => f.write_str("the chain order names a stage twice"),
+            Self::InvalidIr { reason } => write!(f, "invalid impulse response: {reason}"),
+            Self::InvalidWav { reason } => write!(f, "invalid WAV file: {reason}"),
         }
     }
 }

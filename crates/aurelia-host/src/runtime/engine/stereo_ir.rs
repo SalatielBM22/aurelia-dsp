@@ -3,13 +3,13 @@
 
 //! A stereo impulse response, transformed and ready to play, with its own memory.
 
-use aurelia_core::{DEFAULT_HEAD_LEN, HybridNupcConvolver, SpareConvolvers, build_nupc_plan};
+use aurelia_core::{AureliaError, DEFAULT_HEAD_LEN, HybridNupcConvolver, SpareConvolvers, build_nupc_plan};
 use aurelia_owned::{Borrower, Owned};
 use rtconv_simd::ConvError;
 use rtconv_simd::fft::{Backend as SimdBackend, FftSize};
 
 use super::CONVOLVER_BLOCK;
-use crate::TimeLessFftBackend;
+use crate::{TimeLessFftBackend, decode_wav_stereo, resample_ir};
 
 pub(super) struct Pair<'a> {
     pub(super) left: HybridNupcConvolver<'a, TimeLessFftBackend>,
@@ -107,6 +107,23 @@ impl StereoIr {
         .map(|pairs| Self {
             pairs,
             warm_up: main_delay(left, right),
+        })
+    }
+
+    /// A response from the bytes of a WAV file ([`decode_wav_stereo`]), resampled to `target_fs`,
+    /// the engine's rate, when the file has another ([`resample_ir`]). Allocates and runs FFTs:
+    /// call it off the audio thread.
+    ///
+    /// # Errors
+    /// [`AureliaError::InvalidWav`] for a file that cannot be read,
+    /// [`AureliaError::InvalidSampleRate`] for a rate outside 8–384 kHz in the file or in
+    /// `target_fs`, [`AureliaError::InvalidIr`] for a response the convolver cannot take.
+    pub fn from_wav_bytes(bytes: &[u8], target_fs: f64) -> Result<Self, AureliaError> {
+        let (rate, left, right) = decode_wav_stereo(bytes)?;
+        let left = resample_ir(&left, f64::from(rate), target_fs)?;
+        let right = resample_ir(&right, f64::from(rate), target_fs)?;
+        Self::new(&left, &right).map_err(|_| AureliaError::InvalidIr {
+            reason: "the convolver refused it",
         })
     }
 }

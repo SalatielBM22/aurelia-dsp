@@ -40,7 +40,7 @@ loop {
 ```
 
 - `send` returns the command when the queue (256) is full, which means the audio thread is not running. Keep the last value and send it again. `try_send` says why as well, an `AureliaError`.
-- Build `StereoIr::new(&left_ir, &right_ir)` and `FaustLiveNode` off the audio thread; both allocate. A Faust program compiles in milliseconds, so use a worker if the UI must not stall.
+- Build `StereoIr::new(&left_ir, &right_ir)` (or `StereoIr::from_wav_bytes(&bytes, control.sample_rate())`, which reads the file and resamples it to the engine's rate) and `FaustLiveNode` off the audio thread; both allocate. A Faust program compiles in milliseconds, so use a worker if the UI must not stall.
 - Replaced responses and programs are freed inside `send` (or `collect()`), never on the audio thread.
 - Replacing an impulse response or a program while its stage plays crossfades from the old one to the new, without a hole. The new one starts empty, so its tail builds up again.
 - `AtomicCoreParams` still exists for code that drives `AureliaCore` directly; with `Engine` you do not need it.

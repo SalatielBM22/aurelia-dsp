@@ -13,7 +13,7 @@
 use std::fmt::Write as _;
 
 use aurelia_core::{CompressorBand, EqBand, EqMode, FilterFamily, LoudnessMeter, ParametricEqBank, TruePeakLimiter};
-use aurelia_host::{FirWindow, design_eq_linear_phase_fir, design_eq_minimum_phase_fir};
+use aurelia_host::{FirWindow, design_eq_linear_phase_fir, design_eq_minimum_phase_fir, resample_ir, resample_lead};
 
 const SEED: u32 = 0x2545_f491;
 const NOISE_AMP: f32 = 0.25;
@@ -269,6 +269,44 @@ fn true_peak(out: &mut String) {
     let _ = write!(out, r#""true_peak":[{}]"#, items.join(","));
 }
 
+/// `resample_ir` on an impulse and on Kaiser-windowed tones (beta 20, sidelobes far below the
+/// -120 dB being measured): in the passband for 44.1 -> 48 kHz, where images can appear, and
+/// between the two Nyquist frequencies for 96 -> 48 kHz, where aliases can.
+fn resampler(out: &mut String) {
+    const CASES: [(f64, f64, [f64; 5]); 2] = [
+        (44_100.0, 48_000.0, [1_000.0, 10_000.0, 15_000.0, 20_000.0, 21_500.0]),
+        (96_000.0, 48_000.0, [24_500.0, 26_000.0, 30_000.0, 36_000.0, 44_000.0]),
+    ];
+    const LEN: usize = 2048;
+    let window = FirWindow::power_kaiser(20.0, 1.0);
+    let cases: Vec<String> = CASES
+        .iter()
+        .map(|&(src, dst, tones)| {
+            let impulse = resample_ir(&[1.0], src, dst).expect("valid rates");
+            let tones: Vec<String> = tones
+                .iter()
+                .map(|&f| {
+                    let x: Vec<f32> = (0..LEN)
+                        .map(|n| {
+                            let u = (2.0 * n as f64 / (LEN - 1) as f64 - 1.0).abs();
+                            (0.5 * window.eval(u) * libm::sin(core::f64::consts::TAU * f / src * n as f64)) as f32
+                        })
+                        .collect();
+                    let y = resample_ir(&x, src, dst).expect("valid rates");
+                    format!(r#"{{"f":{f:?},"x":{},"y":{}}}"#, list32(&x), list32(&y))
+                })
+                .collect();
+            format!(
+                r#"{{"src":{src:?},"dst":{dst:?},"lead":{},"impulse":{},"tones":[{}]}}"#,
+                resample_lead(src, dst),
+                list32(&impulse),
+                tones.join(",")
+            )
+        })
+        .collect();
+    let _ = write!(out, r#""resample":[{}]"#, cases.join(","));
+}
+
 fn main() {
     let mut out = String::from("{");
     let _ = write!(out, r#""seed":{SEED},"noise_amp":{:?},"#, f64::from(NOISE_AMP));
@@ -281,6 +319,8 @@ fn main() {
     fir(&mut out);
     out.push(',');
     true_peak(&mut out);
+    out.push(',');
+    resampler(&mut out);
     out.push('}');
     println!("{out}");
 }

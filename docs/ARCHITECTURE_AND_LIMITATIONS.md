@@ -54,7 +54,8 @@ crates/aurelia-host/src/
 │   ├── swap.rs            AtomicCoreParams, for hosts driving AureliaCore directly
 │   └── faust_node.rs      FaustLiveNode
 ├── fft/timeless.rs        TimeLessFftBackend
-└── fir/                   eq_fir/ (mod.rs: linear, minimum, arbitrary phase; wls.rs; factor.rs), parsers.rs (AutoEq)
+├── fir/                   eq_fir/ (mod.rs: linear, minimum, arbitrary phase; wls.rs; factor.rs), parsers.rs (AutoEq)
+└── resample/              mod.rs (impulse responses at another rate), wav.rs (RIFF/WAVE reader)
 ```
 
 The modules of the flat layout are re-exported at the crate roots (`pub use dsp::{eq, ...}`, `pub use fft::timeless as fft_backend`), so every path that worked before the split still does.
@@ -139,6 +140,11 @@ The first run found 142 panic edges in the loops of 11 functions and a 7600 B fr
 | Minimum-phase FIR, 512 taps, the same | 4.5e-7 dB | 0.05 dB |
 | Minimum-phase FIR: largest Schur–Cohn reflection coefficient | 0.173 | below 1: every zero inside the unit circle |
 | 4× true-peak detector on six signals | 1.1e-6 dB | 1e-4 dB: `f32` accumulation |
+| Minimum-phase FIR: its phase against Kolmogorov's phase of its own magnitude, by Simpson 1/3 quadrature without any FFT (S = 1536, 600 harmonics), 300 Hz to 20 kHz | 2.7e-14 rad | 1e-8 rad: quadrature and truncation of the series |
+| The same against the minimum phase of the Audio EQ Cookbook curve | 3.5e-8 rad | 1e-6 rad: `f32` taps |
+| IR resampler, 44.1 → 48 kHz and 96 → 48 kHz: kernel against the same formula in `mpmath` | 1.8e-8 of the largest tap | 1e-6: `f32` output |
+| Resampler gain from DC to 20 kHz | 2.0e-6 dB | 0.02 dB |
+| Resampler images (44.1 → 48 kHz, tones 1 to 21.5 kHz) and aliases (96 → 48 kHz, tones 24.5 to 44 kHz) | -135 dB | -120 dB |
 
 ## 8. Known limitations
 
@@ -151,19 +157,23 @@ The first run found 142 panic edges in the loops of 11 functions and a 7600 B fr
 - Virtual bass makes sum and difference tones of two bass notes in the same band.
 - On a slow phone core the 99.9th percentile of block time can pass the deadline at small blocks (README, Block size); keep the audio thread on a fast core or use 512 frames or more.
 - A Faust program with a delay of its own adds it to the latency unreported.
+- An impulse response resampled to the engine's rate starts `resample_lead` samples (about 2 ms) before its first tap, where the band-limited continuation rings; the latency counts it. The WAV reader takes PCM 16/24/32-bit and float 32-bit, mono or stereo, only; 8-bit, 64-bit float, compressed and multichannel files are refused.
 - Nothing was measured on Cortex-M hardware, and nothing was listened to.
 
 ## References
 
-Standards: ITU-R BS.1770-5 (2023), *Algorithms to measure audio programme loudness and true-peak audio level*; EBU Tech 3341 and Tech 3342, *Loudness metering* and *Loudness range*.
+Standards: ITU-R BS.1770-5 (2023), *Algorithms to measure audio programme loudness and true-peak audio level*; EBU Tech 3341 and Tech 3342, *Loudness metering* and *Loudness range*; IBM and Microsoft (1991), *Multimedia Programming Interface and Data Specifications 1.0* (RIFF/WAVE), and Microsoft's `WAVEFORMATEXTENSIBLE`.
 
 - Bauer, B. B. (1965). Improving headphone listening comfort. *J. Acoust. Soc. Am.* doi:10.1121/1.1939582
 - Bilbao, S., Esqueda, F., Parker, J. D., Välimäki, V. (2017). Antiderivative antialiasing for memoryless nonlinearities. *IEEE Signal Processing Letters* 24(7). doi:10.1109/LSP.2017.2675541
+- Cizek, V. (1970). Discrete Hilbert transform. *IEEE Trans. Audio and Electroacoustics* 18(4). doi:10.1109/TAU.1970.1162139
 - Dal Santo, G., et al. (2024). Feedback delay network optimization. Preprint.
+- Damera-Venkata, N., Evans, B. L., McCaslin, S. R. (2000). Design of optimal minimum-phase digital FIR filters using discrete Hilbert transforms. *IEEE Trans. Signal Processing* 48(5). doi:10.1109/78.840000
 - Dattorro, J. (1997). Effect design, Part 1: Reverberator and other filters. *J. Audio Eng. Soc.* 45(9).
 - García, G. (2002). Optimal filter partition for efficient convolution with short input/output delay. AES 113th Convention.
 - Giannoulis, D., Massberg, M., Reiss, J. D. (2012). Digital dynamic range compressor design: A tutorial and analysis. *J. Audio Eng. Soc.* 60(6).
 - Hill, A. J., Hawksford, M. O. J. (2010). A hybrid virtual bass system for optimized steady-state and transient performance. 2nd Computer Science and Electronic Engineering Conference. doi:10.1109/CEEC.2010.5606489
+- Kaiser, J. F. (1974). Nonrecursive digital filter design using the I0-sinh window function. IEEE International Symposium on Circuits and Systems.
 - Kalinichenko (2006). Smooth and safe parameter interpolation of biquadratic filters in audio applications.
 - Lee, T., Lee, S., Park, Y.-C., Youn, D. H. (2013). Virtual bass system based on a multiband harmonic generation. IEEE ICCE. doi:10.1109/ICCE.2013.6486947
 - Lipshitz, S. P., Wannamaker, R. A., Vanderkooy, J. (2004). Dithered noise shapers and recursive digital filters. *J. Audio Eng. Soc.* 52(11).
@@ -171,6 +181,8 @@ Standards: ITU-R BS.1770-5 (2023), *Algorithms to measure audio programme loudne
 - Mu, H., Gan, W.-S., Tan, E.-L. (2012). A psychoacoustic bass enhancement system with improved transient and steady-state performance. IEEE ICASSP. doi:10.1109/ICASSP.2012.6287837
 - Oo, N., Gan, W.-S. (2008). Harmonic analysis of nonlinear devices for virtual bass system. ICALIP. doi:10.1109/ICALIP.2008.4590264
 - Orfanidis, S. J. (1997). Digital parametric equalizer design with prescribed Nyquist-frequency gain. *J. Audio Eng. Soc.* 45(6).
+- Pei, S.-C., Lin, H.-S. (2006). Minimum-phase FIR filter design using real cepstrum. *IEEE Trans. Circuits and Systems II* 53(10). doi:10.1109/TCSII.2006.882193
+- Smith, J. O., Gossett, P. (1984). A flexible sampling-rate conversion method. IEEE ICASSP. doi:10.1109/ICASSP.1984.1172555
 - Smith, J. O. *Physical Audio Signal Processing*. CCRMA, Stanford University (online book).
 - Välimäki, V., Laakso, T. I. (1998). Suppression of transients in variable recursive digital filters with a novel and efficient cancellation method. *IEEE Trans. Signal Processing* 46(12). doi:10.1109/78.735314
 - Välimäki, V., Prawda, K., Schlecht, S. J. (2024). Two-stage attenuation filter for artificial reverberation. *IEEE Signal Processing Letters*. doi:10.1109/LSP.2024.3352510

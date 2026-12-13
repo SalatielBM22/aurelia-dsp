@@ -3,9 +3,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! **AureliaEq** FIR Synthesis Engine (`#![forbid(unsafe_code)]`):
-//! Type-I WLS Householder QR, Power/Fractional Kaiser window, analytically-sized `f64` DHT,
-//! Arbitrary Phase synthesis (group-delay blend), and Orchard-Willson / Cholesky Spectral
-//! Factorization.
+//! Type-I WLS Householder QR, Power/Fractional Kaiser window, minimum phase by an analytically
+//! sized `f64` discrete Hilbert transform (DHilbT), Arbitrary Phase synthesis (group-delay blend),
+//! and Orchard-Willson / Cholesky Spectral Factorization.
+//!
+//! "DHT" in names here is the discrete **Hilbert** transform of the log magnitude, which gives the
+//! minimum phase (Kolmogorov; Damera-Venkata, Evans and McCaslin 2000), never Bracewell's discrete
+//! Hartley transform.
 
 use core::f64::consts::PI;
 
@@ -65,7 +69,8 @@ impl FirWindow {
     }
 }
 
-fn bessel_i0(x: f64) -> f64 {
+/// Modified Bessel function of the first kind, order zero, by its power series.
+pub(crate) fn bessel_i0(x: f64) -> f64 {
     let half_x = 0.5 * x;
     let half_x2 = half_x * half_x;
     let mut sum = 1.0f64;
@@ -105,6 +110,8 @@ fn rfft_f64(x: &[f64]) -> (Vec<f64>, Vec<f64>) {
     (re, im)
 }
 
+/// FFT length of the discrete Hilbert transform (DHilbT, not Hartley) behind
+/// [`design_eq_minimum_phase_fir`]: `8 ir_len` rounded up to a power of two, within 512..=32768.
 #[inline]
 pub fn analytical_dht_fft_len(ir_len: usize) -> usize {
     (ir_len.saturating_mul(8)).next_power_of_two().clamp(512, 32768)
@@ -140,7 +147,10 @@ pub fn design_eq_linear_phase_fir(fs: f64, bands: &[EqBand], ir_len: usize, wind
     ir
 }
 
-fn compute_f64_dht_spectrum(fs: f64, bands: &[EqBand], fft_len: usize) -> (Vec<f64>, Vec<f64>) {
+/// Magnitude of the EQ on the `fft_len / 2 + 1` bins and its minimum phase: the periodic discrete
+/// Hilbert transform (DHilbT) of the log magnitude, computed as Kolmogorov's real cepstrum folded
+/// onto its causal half. Magnitudes are floored at -140 dB so the logarithm stays finite.
+fn kolmogorov_minimum_phase(fs: f64, bands: &[EqBand], fft_len: usize) -> (Vec<f64>, Vec<f64>) {
     let mut bank = ParametricEqBank::new();
     bank.configure_bands(fs, bands);
 
@@ -164,11 +174,14 @@ fn compute_f64_dht_spectrum(fs: f64, bands: &[EqBand], fft_len: usize) -> (Vec<f
     (mags, phi_min)
 }
 
+/// Minimum-phase FIR of the EQ curve: its magnitude with Kolmogorov's minimum phase (the discrete
+/// Hilbert transform of the log magnitude), back to time on [`analytical_dht_fft_len`] points, cut
+/// to `ir_len` (64..=4096) taps under an edge taper.
 pub fn design_eq_minimum_phase_fir(fs: f64, bands: &[EqBand], ir_len: usize, window: FirWindow) -> Vec<f32> {
     let ir_len = ir_len.clamp(64, 4096);
     let fft_len = analytical_dht_fft_len(ir_len);
     let half_fft = fft_len / 2;
-    let (mags, phi_min) = compute_f64_dht_spectrum(fs, bands, fft_len);
+    let (mags, phi_min) = kolmogorov_minimum_phase(fs, bands, fft_len);
 
     let mut re = vec![0.0_f64; half_fft + 1];
     let mut im = vec![0.0_f64; half_fft + 1];
@@ -217,7 +230,7 @@ pub fn design_eq_arbitrary_phase_fir(
     let ir_len = ir_len.clamp(65, 4096) | 1;
     let fft_len = analytical_dht_fft_len(ir_len);
     let half_fft = fft_len / 2;
-    let (mags, phi_min) = compute_f64_dht_spectrum(fs, bands, fft_len);
+    let (mags, phi_min) = kolmogorov_minimum_phase(fs, bands, fft_len);
 
     let log_split = spec.split_hz.max(1.0).log2();
     let half_bw = (spec.transition_octaves.max(0.1)) * 0.5;
