@@ -18,7 +18,7 @@ pub use runtime::{chain, module};
 
 pub use analog::{AnalogSaturator, StereoWidener};
 pub use chain::ChainOrder;
-pub use compressor::{Compressor3, CompressorBand, SplitDomain, compressor_workspace_len};
+pub use compressor::{Compressor3, CompressorBand, Granularity, TransformMode, compressor_workspace_len};
 pub use convolver::{ConvolverNode, DEFAULT_HEAD_LEN, HybridNupcConvolver, HybridNupcMemoryReq, build_nupc_plan};
 pub use crossfeed::{Bs2bCrossfeed, Bs2bPreset};
 pub use dither::{DitherProfile, StereoDither};
@@ -32,7 +32,6 @@ pub use live::{BypassLiveNode, LiveDspNode};
 pub use loudness::{Leveler, LoudnessMeter};
 pub use module::{DspModule, Param};
 pub use reverb::{FDN_CHANNELS, FdnReverb, fdn_workspace_len, hadamard8_in_place, householder_in_place};
-use rtconv_simd::fft::MicroFft;
 use runtime::kernel::Kernel;
 pub use runtime::rack::SpareConvolvers;
 use runtime::rack::{Block, Nodes, Spares};
@@ -122,13 +121,14 @@ fn scrub(left: &mut [f32], right: &mut [f32]) {
 }
 
 /// The processors the host lends the core for one block, and the transform for the compressor's
-/// frequency domain. Start from [`Self::with_fft`] and fill in what the block has:
+/// spectral modes. Start from [`Self::with_fft`] and fill in what the block has:
 ///
 /// ```
 /// # use aurelia_core::{HostSlots, LiveDspNode};
-/// # use rtconv_simd::fft::MicroFft;
-/// # fn block(live: &mut dyn LiveDspNode) {
-/// let slots = HostSlots::<MicroFft, dyn LiveDspNode> { live: Some(live), ..HostSlots::with_fft(&MicroFft) };
+/// # use rtconv_simd::fft::FftEngine;
+/// # fn block<F: FftEngine>(fft: &F, live: &mut dyn LiveDspNode) {
+/// let slots = HostSlots::<F, dyn LiveDspNode> { live: Some(live), ..HostSlots::with_fft(fft) };
+/// # let _ = slots;
 /// # }
 /// ```
 pub struct HostSlots<'a, 'w, F: rtconv_simd::fft::FftEngine, L: LiveDspNode + ?Sized = BypassLiveNode> {
@@ -142,8 +142,8 @@ pub struct HostSlots<'a, 'w, F: rtconv_simd::fft::FftEngine, L: LiveDspNode + ?S
     /// The outgoing node during a replacement. A node that keeps a second instance of itself
     /// ([`LiveDspNode::twin`]) needs no spare to be moved.
     pub spare_live: Option<&'a mut dyn LiveDspNode>,
-    /// For the compressor's frequency domain: an engine planned for
-    /// [`Compressor3::spectral_fft_size`] that needs at most `N` words of scratch.
+    /// For the compressor's spectral modes: an engine planned for
+    /// [`Compressor3::spectral_fft_sizes`] that needs at most `N` words of scratch.
     pub spectral_fft: &'a dyn rtconv_simd::fft::FftEngine,
 }
 
@@ -307,6 +307,7 @@ impl<'a> AureliaCore<'a> {
         right: &mut [f32],
         convolver_lr: Option<StereoConvolverPair<'_, '_, F>>,
         live_node: Option<&mut L>,
+        spectral_fft: &dyn rtconv_simd::fft::FftEngine,
     ) where
         F: rtconv_simd::fft::FftEngine,
         L: LiveDspNode + ?Sized,
@@ -314,7 +315,7 @@ impl<'a> AureliaCore<'a> {
         let slots = HostSlots {
             convolver: convolver_lr,
             live: live_node,
-            ..HostSlots::with_fft(&MicroFft)
+            ..HostSlots::with_fft(spectral_fft)
         };
         self.process_with_spares(left, right, slots);
     }
@@ -370,6 +371,7 @@ impl<'a> AureliaCore<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn process_q31_planar<F, L>(
         &mut self,
         left_q31: &mut [i32],
@@ -378,6 +380,7 @@ impl<'a> AureliaCore<'a> {
         scratch_r: &mut [f32],
         mut convolver_lr: Option<StereoConvolverPair<'_, '_, F>>,
         mut live_node: Option<&mut L>,
+        spectral_fft: &dyn rtconv_simd::fft::FftEngine,
     ) where
         F: rtconv_simd::fft::FftEngine,
         L: LiveDspNode + ?Sized,
@@ -396,7 +399,13 @@ impl<'a> AureliaCore<'a> {
             let conv = convolver_lr
                 .as_mut()
                 .map(|(a, b, c, d)| (&mut **a, &mut **b, &mut **c, &mut **d));
-            self.process_f32_planar(&mut scratch_l[..m], &mut scratch_r[..m], conv, live_node.as_deref_mut());
+            self.process_f32_planar(
+                &mut scratch_l[..m],
+                &mut scratch_r[..m],
+                conv,
+                live_node.as_deref_mut(),
+                spectral_fft,
+            );
             for i in 0..m {
                 cl[i] = f32_to_q31(scratch_l[i]);
                 cr[i] = f32_to_q31(scratch_r[i]);

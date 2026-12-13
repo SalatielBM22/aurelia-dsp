@@ -308,7 +308,7 @@ pub fn run_stage(stage: &str, l: &mut [f32], r: &mut [f32], chunk: usize) {
         "compressor" => {
             let mut ws = vec![0.0; compressor_workspace_len(FS)];
             let mut c = Compressor3::prepare(FS, &mut ws).unwrap();
-            chunked(l, r, chunk, |a, b| c.process_in_place(a, b));
+            chunked(l, r, chunk, |a, b| c.process_in_place_with_fft(&MicroFft, a, b));
         }
         "limiter" => {
             let mut lim = TruePeakLimiter::new(FS);
@@ -338,7 +338,7 @@ pub fn run_stage(stage: &str, l: &mut [f32], r: &mut [f32], chunk: usize) {
             let mut core = AureliaCore::prepare(FS, &mut ws).unwrap();
             if stage == "core-bypass" {
                 core.params.limiter_enabled = false;
-                core.process_f32_planar::<MicroFft, BypassLiveNode>(l, r, None, None);
+                core.process_f32_planar::<MicroFft, BypassLiveNode>(l, r, None, None, &MicroFft);
                 return;
             }
             core.eq.configure_bands(FS, &demo_bands());
@@ -362,6 +362,7 @@ pub fn run_stage(stage: &str, l: &mut [f32], r: &mut [f32], chunk: usize) {
                         b,
                         Some((&mut ca, &mut cb, &mut tl, &mut tr)),
                         None,
+                        &MicroFft,
                     )
                 });
             } else {
@@ -376,6 +377,7 @@ pub fn run_stage(stage: &str, l: &mut [f32], r: &mut [f32], chunk: usize) {
                         &mut sr,
                         Some((&mut ca, &mut cb, &mut tl, &mut tr)),
                         None,
+                        &MicroFft,
                     );
                 }
                 for (x, &v) in l.iter_mut().zip(&ql) {

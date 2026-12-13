@@ -539,6 +539,7 @@ fn core_processes_whole_block_when_scratch_is_shorter() {
         &mut sr,
         Some((&mut ca, &mut cb, &mut tl, &mut tr)),
         None,
+        &MicroFft,
     );
     // convolver (x2) then post gain (x0.5) = unity, on every sample
     assert!(l[late..].iter().chain(&r[late..]).all(|&v| v == 1 << 28));
@@ -546,7 +547,7 @@ fn core_processes_whole_block_when_scratch_is_shorter() {
     (l, r) = (vec![1 << 28; late + 300], vec![1 << 28; late + 300]);
     // A switch fades while audio runs; after a reset it applies from the first sample.
     core.reset();
-    core.process_q31_planar::<MicroFft, BypassLiveNode>(&mut l, &mut r, &mut sl, &mut sr, None, None);
+    core.process_q31_planar::<MicroFft, BypassLiveNode>(&mut l, &mut r, &mut sl, &mut sr, None, None, &MicroFft);
     assert!(
         l[late..].iter().chain(&r[late..]).all(|&v| v == 1 << 27),
         "tail of the block bypassed the chain"
@@ -561,7 +562,7 @@ fn core_uses_flat_tpdf_when_no_shaper_matches_the_sample_rate() {
     core.params.limiter_enabled = false;
     core.params.dither_enabled = true;
     let (mut l, mut r) = (vec![0.0f32; 32_768], vec![0.0f32; 32_768]);
-    core.process_f32_planar::<MicroFft, BypassLiveNode>(&mut l, &mut r, None, None);
+    core.process_f32_planar::<MicroFft, BypassLiveNode>(&mut l, &mut r, None, None, &MicroFft);
     let rms = (l.iter().map(|&v| (f64::from(v) * 8_388_608.0).powi(2)).sum::<f64>() / 32_768.0).sqrt();
     assert!((rms - 0.5).abs() < 0.03, "96 kHz dither rms {rms:.3} LSB");
 }

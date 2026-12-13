@@ -16,7 +16,7 @@ const LATENCY: usize = 40 + 240;
 
 fn run(core: &mut AureliaCore<'_>, left: &mut [f32], right: &mut [f32], block: usize) {
     for (l, r) in left.chunks_mut(block).zip(right.chunks_mut(block)) {
-        core.process_f32_planar::<MicroFft, BypassLiveNode>(l, r, None, None);
+        core.process_f32_planar::<MicroFft, BypassLiveNode>(l, r, None, None, &MicroFft);
     }
 }
 
