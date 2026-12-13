@@ -23,8 +23,9 @@ crates/aurelia-core/src/
 ├── simd.rs                fearless_simd helpers, denormal guard, dB and Q31 conversions
 ├── dsp/                   the stages and their processors; know nothing of order or switching
 │   ├── analog.rs          saturator (4x oversampled) and widener
-│   ├── compressor.rs      three-band compressor, static curve (Giannoulis et al. 2012)
-│   ├── compressor/        controls.rs (DspModule), spectral.rs (frequency-domain split)
+│   ├── compressor/        mod.rs (Compressor3), ballistics.rs (Giannoulis 2012), controls.rs (TransformMode,
+│   │                      Granularity, DspModule), time_lr4.rs (LR4 24 dB/oct + AP2 in f64), spectral.rs
+│   │                      (tight WOLA + Pseudo-MR), spectral_simd.rs (fearless_simd), dual_res.rs (Dual-Res)
 │   ├── convolver.rs       hybrid direct + non-uniform partitioned convolver, ConvolverNode
 │   ├── crossfeed.rs       bs2b
 │   ├── dither.rs          TPDF and noise shaping
@@ -81,12 +82,12 @@ input → scrub NaN/Inf → leveler → [kernel: movable stages in ChainOrder] �
 - **Kernel** (`runtime/kernel.rs`). Knows its nodes by number only. A stage that is off is replaced by a delay line of its latency, so switching never moves the audio in time. A switch crossfades that stage over 10 ms. A new order is run beside the old one on second instances that carry on from the same state, then crossfaded: about 20 ms, 47 ms when the stretch includes the compressor. A change asked for during another waits for it.
 - **Rack** (`runtime/rack.rs`). Maps node numbers to the core's modules, their spares, and the host's processors in `HostSlots`.
 - **Host slots.** The convolver pair and the live node belong to the host and are lent for each block. To be moved without dropping out each needs a second instance (a second convolver pair; `LiveDspNode::twin`). During a replacement the spare is the outgoing processor. `HostSlots` has two lifetimes: `'a` for the borrows and `'w` for the convolver's memory. The spare convolver is `&mut dyn ConvolverNode`, like the spare live node: during a replacement it belongs to another response, whose memory has a lifetime of its own, and `&mut HybridNupcConvolver<'w, F>` is invariant in `'w`. One virtual call per convolved chunk is the price.
-- **Latency.** Fixed by the sample rate: the saturator's 40 samples and the limiter's lookahead (240 at 48 kHz) are spent whether they run or not. It grows only while the compressor is in the frequency domain (its frame: 1280 samples at 44.1 and 48 kHz, 2560 at 96, 5120 at 192) and by the delay built into an impulse response (its loudest tap). `Controller::latency_samples` reports it one block later.
+- **Latency.** Fixed by the sample rate: the saturator's 40 samples and the limiter's lookahead (240 at 48 kHz) are spent whether they run or not. It grows only while the compressor runs in a spectral transform (`Tight WOLA`, `Pseudo-MR`, or `Dual-Res` — frame length `512`/`1024`/`2048` default/`4096` at 44.1/48 kHz, scaled at 96/192 kHz up to `16384`) and by the delay built into an impulse response (its loudest tap). `Controller::latency_samples` reports it one block later.
 
 | fs | 44.1 kHz | 48 kHz | 96 kHz | 192 kHz |
 | :--- | ---: | ---: | ---: | ---: |
-| Samples, compressor off or in the time domain | 261 | 280 | 296 | 296 |
-| Samples, compressor in the frequency domain | 1541 | 1560 | 2856 | 5416 |
+| Samples, compressor off or `TimeLr4` | 261 | 280 | 296 | 296 |
+| Samples, spectral compressor (`Granularity::G2048` default) | 2309 | 2328 | 4392 | 8488 |
 
 ## 4. Real-time contracts
 
@@ -103,8 +104,8 @@ Measured at 48 kHz (`examples/block_sizing.rs`, README):
 
 | What | Size |
 | :--- | ---: |
-| `AureliaCore` state, with the copies a move takes (`N` stereo chunks of 64 samples, 4.5 KiB) kept there rather than on the stack | 47.5 KiB |
-| Core workspace (`core_workspace_len`): reverb 60 KiB and compressor 90 KiB, each twice, and the delay lines | 302 KiB |
+| `AureliaCore` state, with the copies a move takes (`N` stereo chunks of 64 samples, 4.5 KiB) kept there rather than on the stack | 49.5 KiB |
+| Core workspace (`core_workspace_len`): reverb 60 KiB and worst-case compressor (`G4096 + DualRes`) 276 KiB, each twice, and the delay lines | 674 KiB |
 | Convolver workspace per channel, 4096 taps / 65536 taps | 131 KiB / 1.28 MiB |
 | `StereoIr` | four convolvers (a second pair for moves), so twice the above per channel |
 | Command queue | 256 places |
@@ -132,7 +133,7 @@ Memory that depends on the sample rate is lent by the caller, sized by `*_worksp
 
 `crates/aurelia-host/examples/asm_hotloops.rs` has one outlined `aurelia_hotloop_*` function per stage the audio thread runs (EQ, limiter, reverb, compressor in either domain, saturator, virtual bass, crossfeed, widener, dither, and the whole chain in a steady block). `scripts/check_asm.py` reads `llvm-objdump -d --demangle` of its release build, follows direct calls from those roots into `aurelia_core`, and fails on any allocator call, any panic edge inside a loop (a branch from inside a backward-branch range to a panic call or its cold block) and any stack frame over 2048 B. Calls through a vtable cannot be followed; every module reached that way has a root of its own. `HybridNupcConvolver` is not followed: its loops are those of `rtconv-simd`, inlined into it, which this repository does not change; the auditor lists it as not followed.
 
-The first run found 142 panic edges in the loops of 11 functions and a 7600 B frame. Indices the compiler could not see in range (node numbers from orders read at run time, ring positions, slices at offsets) are now taken `% N`, saturated with `min`, or asked with `get`, `get_mut` and `split_at_*_checked`; the copies a reorder takes live in the kernel's state, and its move path is out of line. None of it changes a sample for a valid state: the suites and the oracle give the same numbers. Measured on an ARM64 Android phone, release build as in CI: 37 functions reached, 0 allocator calls, 0 panic edges in loops, largest frame 1744 B.
+The first run found 142 panic edges in the loops of 11 functions and a 7600 B frame. Indices the compiler could not see in range (node numbers from orders read at run time, ring positions, slices at offsets) are now taken `% N`, saturated with `min`, or asked with `get`, `get_mut` and `split_at_*_checked`; the copies a reorder takes live in the kernel's state, and its move path is out of line. None of it changes a sample for a valid state: the suites and the oracle give the same numbers. Measured on an ARM64 Android phone, release build as in CI (including `aurelia_hotloop_compressor_lr4`, `_wola`, and `_dual_res`): 44 functions reached, 0 allocator calls, 0 panic edges in loops, largest frame 1744 B.
 
 ### 7.2 Metrological oracle (`oracle-mpmath`)
 
@@ -158,6 +159,10 @@ The first run found 142 panic edges in the loops of 11 functions and a 7600 B fr
 | IR resampler, 44.1 → 48 kHz and 96 → 48 kHz: kernel against the same formula in `mpmath` | 1.8e-8 of the largest tap | 1e-6: `f32` output |
 | Resampler gain from DC to 20 kHz | 2.0e-6 dB | 0.02 dB |
 | Resampler images (44.1 → 48 kHz, tones 1 to 21.5 kHz) and aliases (96 → 48 kHz, tones 24.5 to 44 kHz) | -135 dB | -120 dB |
+| Compressor LR4+AP2 unity sum flatness (20 Hz–20 kHz, 44.1–192 kHz) | 8.7e-11 dB | 1e-4 dB |
+| Compressor LR4+AP2 24 dB/oct low stopband slope (600 → 1200 Hz) | 0.114 dB/oct | 1.0 dB/oct |
+| Compressor Tight WOLA & Dual-Res unity reconstruction error (`f32`) | -139.0 dB (SNR 139 dB) | -120.0 dB (SNR >= 120 dB) |
+| Compressor fast 0.5 ms attack (`time constant = 0 ms`) vs 186-bit Giannoulis recurrence | 9.5e-7 dB | 1e-3 dB |
 
 ## 8. Known limitations
 
@@ -166,7 +171,7 @@ The first run found 142 panic edges in the loops of 11 functions and a 7600 B fr
 - The saturator is 4× oversampled without antiderivative antialiasing: with 15–20 kHz tones it aliases at −139 dBFS (no drive, −20 dBFS), −94 dBFS (no drive, −1 dBFS) and −64 dBFS (6 dB drive, −1 dBFS).
 - The limiter guarantees its ceiling on the BS.1770 4× meter, which under-reads: at −1 dBTP a 32× reference shows −0.76 dBTP on EBU signal 20 at +6 dB and +0.4 dBTP on full-band white noise.
 - Matched bells stay within 0.9 dB of the analog curve up to 20 kHz and shelves within 0.75 dB (RBJ: up to 6.5 dB), over centres to 20 kHz, Q 0.7 to 2 and ±12 dB.
-- The compressor's frequency domain smears up to 3.3 dB backwards onto the milliseconds before a jump (bass); switching domains crossfades between signals 26.7 ms apart (48 kHz), so a sustained tone can comb-filter for 10 ms.
+- Switching compressor transforms or granularities crossfades over 10 ms between two signals with different latencies (up to 42.7 ms at 48 kHz / `G2048`), so a sustained tone can comb-filter briefly during the transition. `TimeLr4` is an all-pass sum (`AP2(f2) * AP2(f1)`) with flat magnitude (`< 1e-10 dB`) and minimum-delay phase dispersion around its crossover frequencies.
 - Virtual bass makes sum and difference tones of two bass notes in the same band.
 - On a slow phone core the 99.9th percentile of block time can pass the deadline at small blocks (README, Block size); keep the audio thread on a fast core or use 512 frames or more.
 - A Faust program with a delay of its own adds it to the latency unreported.
@@ -186,6 +191,8 @@ Standards: ITU-R BS.1770-5 (2023), *Algorithms to measure audio programme loudne
 - García, G. (2002). Optimal filter partition for efficient convolution with short input/output delay. AES 113th Convention.
 - Giannoulis, D., Massberg, M., Reiss, J. D. (2012). Digital dynamic range compressor design: A tutorial and analysis. *J. Audio Eng. Soc.* 60(6).
 - Hill, A. J., Hawksford, M. O. J. (2010). A hybrid virtual bass system for optimized steady-state and transient performance. 2nd Computer Science and Electronic Engineering Conference. doi:10.1109/CEEC.2010.5606489
+- Holighaus, N., Dörfler, M., Velasco, G. A., Grill, T. (2013). A framework for invertible, real-time constant-Q transforms. *IEEE Trans. Audio, Speech, and Language Processing* 21(4), 775–785. arXiv:1210.0084
+- Linkwitz, S. H. (1976). Active crossover networks for noncoincident drivers. *J. Audio Eng. Soc.* 24(1), 2–8.
 - Kaiser, J. F. (1974). Nonrecursive digital filter design using the I0-sinh window function. IEEE International Symposium on Circuits and Systems.
 - Kalinichenko (2006). Smooth and safe parameter interpolation of biquadratic filters in audio applications.
 - Lee, T., Lee, S., Park, Y.-C., Youn, D. H. (2013). Virtual bass system based on a multiband harmonic generation. IEEE ICCE. doi:10.1109/ICCE.2013.6486947

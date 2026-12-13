@@ -74,16 +74,16 @@ It does not change with switches, the order or the limiter. It grows while the c
 
 | fs | 44.1 kHz | 48 kHz | 96 kHz | 192 kHz |
 | :--- | ---: | ---: | ---: | ---: |
-| Samples, compressor off or in the time domain | 261 | 280 | 296 | 296 |
-| Samples, compressor in the frequency domain | 1541 | 1560 | 2856 | 5416 |
+| Samples, compressor off or `TimeLr4` | 261 | 280 | 296 | 296 |
+| Samples, spectral compressor (`Granularity::G2048` default) | 2309 | 2328 | 4392 | 8488 |
 
-Turning the frequency domain on or off crossfades over 10 ms between two signals 26.7 ms apart (at 48 kHz): no click, but a sustained tone can comb-filter for that moment. A Faust program with a delay of its own adds that on top, unreported.
+Switching between `TimeLr4` and a spectral transform (or changing `granularity`) crossfades click-free over 10 ms and updates `Controller::latency_samples()` automatically. A Faust program with a delay of its own adds that on top, unreported.
 
 ## Parameters
 
 `stage.params()` describes every scalar control of a stage: `name`, `unit`, `min`, `max`, `default` and `smooth`. Build the sliders from it. Send `Command::Param { stage, index, value }`; out of range is clamped and non-finite is ignored.
 
-While the stage plays, a `smooth` control travels to the new value over 20 ms, the post gain does so sample by sample and an EQ bank glides, so sliders can be sent as they are dragged. The others (compressor attack and release, and its domain, a switch from 0 to 1) are not ramped.
+While the stage plays, a `smooth` control travels to the new value over 20 ms, the post gain does so sample by sample and an EQ bank glides, so sliders can be sent as they are dragged. The others (compressor `attack`, `release`, `time constant`, `transform`, and `granularity`) are stepped.
 
 | Stage | Controls (`name`: range, default) | Notes |
 | :--- | :--- | :--- |
@@ -92,20 +92,20 @@ While the stage plays, a `smooth` control travels to the new value over 20 ms, t
 | Crossfeed | `cutoff`: 300..2000 Hz, 700 · `feed`: 1..15 dB, 4.5 | Presets are pairs: default 700 / 4.5, Cmoy 700 / 6, Jan Meier 650 / 9.5 |
 | Widener | `width`: 0..2, 1 · `mono below`: 40..400 Hz, 120 | |
 | Reverb | `decay`: 0.1..20 s, 1.8 · `damping`: 200..20000 Hz, 6500 · `wet`: 0..1, 0.25 | Offer at most 2 s: above that the network has too few modes (Schroeder's mode-density criterion; see References in `ARCHITECTURE_AND_LIMITATIONS.md`) |
-| Compressor | `low`, `mid`, `high` × (`threshold` −60..0 dB, `ratio` 1..20, `lift below` −70..0 dB, `lift ratio` 1..10, `makeup` ±12 dB) · `attack` 0.5..500 ms · `release` 5..5000 ms · `low crossover` 40..1000 Hz, 150 · `high crossover` 1000..16000 Hz, 4000 · `frequency domain` 0..1, 0 | Named `"mid ratio"` and so on. Levels are dBFS with a full-scale sine at 0. See below |
+| Compressor | `low`, `mid`, `high` × (`threshold` −60..0 dB, `ratio` 1..20, `lift below` −70..0 dB, `lift ratio` 1..10, `makeup` ±12 dB) · `attack` 0.5..500 ms · `release` 5..5000 ms · `low crossover` 40..1000 Hz, 150 · `high crossover` 1000..16000 Hz, 4000 · `time constant` 0..100 ms, 10 · `transform` 0..3, 0 · `granularity` 0..3, 2 | Named `"mid ratio"` and so on. Levels are AES17 dBFS (0 dBFS stereo sine reads 0). Legacy `Compressor.frequency domain` presets map onto `transform`. See below |
 
-### Compressor: time or frequency domain
+### Compressor: transforms, granularity and detector time constant
 
-`frequency domain` at 0 splits the bands in time, at 1 in frequency. Both follow the two crossover controls, which can be dragged while it plays.
+`transform` chooses the splitting engine (`0`..`3`), `granularity` sets the base spectral frame size at 48 kHz (`0`: 512, `1`: 1024, `2`: 2048 default, `3`: 4096; scaled at 96/192 kHz up to 16384), and `time constant` (`0..100 ms`, default `10 ms`) controls detector RMS averaging (`<= 0.05 ms` bypasses pre-smoothing for instantaneous peak detection preserving `0.5 ms` attacks).
 
-| | Time (0, default) | Frequency (1) |
-| :--- | :--- | :--- |
-| Crossovers | First order: soft, bands overlap widely | Two thirds of an octave wide (wider below about 180 Hz) |
-| Delay | 0 | 1280 samples at 44.1 and 48 kHz, 2560 at 96 kHz, 5120 at 192 kHz |
-| Attack | From 0.5 ms | Not faster than one frame hop, about 5 ms |
+| Mode (`transform`) | Crossover / Frame | Latency (48 kHz, `G2048`) | Notes |
+| :--- | :--- | ---: | :--- |
+| `0`: `TimeLr4` (default) | 24 dB/oct LR4 + AP2 in `f64` | 0 | Flat unity sum (`< 1e-10 dB`); attack down to `0.5 ms` |
+| `1`: `SpectralTightWola` | Tight Gabor frame (sqrt-Hann, 75% overlap, FI) | 2048 | Exact NOLA, `> 139 dB` reconstruction SNR in `f32` |
+| `2`: `SpectralPseudoMr` | Bidirectional spectral sidechain over Tight WOLA | 2048 | Effective window calibrated by `granularity` and `time constant` |
+| `3`: `SpectralDualRes` | Parallel `N` (low/mid) + `N/4` (high) WOLA | 2048 | 4× finer temporal resolution on HF transients, `> 139 dB` SNR |
 
-- The same settings sound different: the sharper split keeps a tone in one band, so it is compressed more fully.
-- Switching has no hole: the new split fills up unheard (for its frame, 26.7 ms at 48 kHz, into the frequency domain; at once into the time domain), then takes over in a 10 ms crossfade. The two splits are 26.7 ms apart, so a sustained tone can comb-filter for that moment. The latency changes with it: read it again afterwards (see [Latency](#latency)).
+- Switching `transform` or `granularity` warms up the new split unheard and crossfades click-free over 10 ms with zero real-time allocations. Read `Controller::latency_samples()` afterwards.
 
 Everything else:
 
