@@ -62,7 +62,10 @@ class MainActivity : AppCompatActivity() {
     private var latestState: ServiceUiState = ServiceUiState()
     private var renderedOrder: List<Int> = emptyList()
     private var renderedEnabled: List<Boolean> = emptyList()
+    private var renderedRunning: Boolean = false
     private var renderedSelectedStage: Int = -1
+    private var renderedStageValues: List<Float> = emptyList()
+    private val activeParamSeekBars = mutableListOf<SeekBar>()
     private var suppressToneToggle = false
     private var suppressPostGainSeek = false
 
@@ -344,14 +347,25 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        if (order != renderedOrder || enabled != renderedEnabled || selectedStageIndex != renderedSelectedStage) {
+        if (order != renderedOrder ||
+            enabled != renderedEnabled ||
+            selectedStageIndex != renderedSelectedStage ||
+            state.running != renderedRunning
+        ) {
             renderedOrder = order
             renderedEnabled = enabled
+            renderedRunning = state.running
             rebuildStageStrip(order, enabled)
-            if (selectedStageIndex != renderedSelectedStage) {
-                renderedSelectedStage = selectedStageIndex
-                rebuildParamPanel(chain)
-            }
+        }
+
+        val stageValues = chain?.values?.getOrNull(selectedStageIndex) ?: emptyList()
+        val stageChanged = selectedStageIndex != renderedSelectedStage
+        val valuesChanged = stageValues != renderedStageValues
+        val anySeekPressed = activeParamSeekBars.any { it.isPressed }
+        if (stageChanged || (valuesChanged && !anySeekPressed)) {
+            renderedSelectedStage = selectedStageIndex
+            renderedStageValues = stageValues
+            rebuildParamPanel(chain)
         }
     }
 
@@ -412,6 +426,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun rebuildParamPanel(chain: ChainSnapshot?) {
         paramContainer.removeAllViews()
+        activeParamSeekBars.clear()
         val stage = stages.firstOrNull { it.index == selectedStageIndex } ?: return
         selectedStageTitle.text = "${stage.name} Controls"
         if (stage.params.isEmpty()) {
@@ -465,6 +480,7 @@ class MainActivity : AppCompatActivity() {
             }
             paramContainer.addView(label)
             paramContainer.addView(seek)
+            activeParamSeekBars.add(seek)
         }
     }
 

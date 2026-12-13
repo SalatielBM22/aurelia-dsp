@@ -103,7 +103,18 @@ class AudioCaptureThread(
                     }
                 } else if (bytesRead < 0) {
                     Log.w(TAG, "AudioRecord.read returned $bytesRead")
-                    if (!running.get()) break
+                    if (!running.get() ||
+                        bytesRead == AudioRecord.ERROR_DEAD_OBJECT ||
+                        bytesRead == AudioRecord.ERROR_INVALID_OPERATION
+                    ) {
+                        break
+                    }
+                    try {
+                        Thread.sleep(10L)
+                    } catch (_: InterruptedException) {
+                        currentThread().interrupt()
+                        break
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -115,8 +126,13 @@ class AudioCaptureThread(
         }
     }
 
-    /** Stops recording and blocks until the capture thread has completely exited. */
-    fun stopAndJoin() {
+    /**
+     * Stops recording and blocks until the capture thread exits.
+     *
+     * @return `true` when the thread has terminated and `captureHandle` is safe to return;
+     * `false` if the thread is still alive after the timeout.
+     */
+    fun stopAndJoin(): Boolean {
         running.set(false)
         runCatching { audioRecord?.stop() }
         if (isAlive) {
@@ -126,6 +142,7 @@ class AudioCaptureThread(
                 currentThread().interrupt()
             }
         }
+        return !isAlive
     }
 
     companion object {

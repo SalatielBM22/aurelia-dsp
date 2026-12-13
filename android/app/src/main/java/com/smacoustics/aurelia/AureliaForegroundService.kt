@@ -15,7 +15,9 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Binder
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
@@ -79,6 +81,7 @@ class AureliaForegroundService : Service() {
     private var oboeHandle: Long = 0L
     private var captureThread: AudioCaptureThread? = null
     private var mediaProjection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
     private var telemetryJob: Job? = null
     private var lastIrWavName: String = "None"
     private var lastIrWavBytes: ByteArray? = null
@@ -288,6 +291,14 @@ class AureliaForegroundService : Service() {
             _uiState.update { it.copy(statusText = "MediaProjection returned null") }
             return
         }
+        val callback = object : MediaProjection.Callback() {
+            override fun onStop() {
+                Log.i(TAG, "MediaProjection stopped by system or user; tearing down engine")
+                stopEngine()
+            }
+        }
+        projection.registerCallback(callback, Handler(Looper.getMainLooper()))
+        projectionCallback = callback
         mediaProjection = projection
         openAndStartPipeline(withCapture = true)
     }
@@ -444,14 +455,21 @@ class AureliaForegroundService : Service() {
         }
 
         // 1. Stop capture thread and join BEFORE returning capture half.
-        captureThread?.stopAndJoin()
-        captureThread = null
-        if (sessionHandle != 0L && captureHandle != 0L) {
-            val retCap = AureliaNative.nativeReturnCapture(sessionHandle, captureHandle)
-            if (retCap != 0) {
-                Log.e(TAG, "nativeReturnCapture returned $retCap")
+        val captureStopped = captureThread?.stopAndJoin() ?: true
+        if (captureStopped) {
+            captureThread = null
+            if (sessionHandle != 0L && captureHandle != 0L) {
+                val retCap = AureliaNative.nativeReturnCapture(sessionHandle, captureHandle)
+                if (retCap != 0) {
+                    Log.e(TAG, "nativeReturnCapture returned $retCap")
+                }
+                captureHandle = 0L
             }
-            captureHandle = 0L
+        } else {
+            Log.e(
+                TAG,
+                "AudioCaptureThread still alive after join timeout; keeping captureHandle lent so tryDestroy refuses (-104)",
+            )
         }
 
         // 2. Stop & close Oboe BEFORE returning audio half.
@@ -478,10 +496,16 @@ class AureliaForegroundService : Service() {
             }
         }
 
-        // 4. Stop MediaProjection when fully stopping.
+        // 4. Unregister callback and stop MediaProjection when fully stopping.
         if (stopProjection) {
-            runCatching { mediaProjection?.stop() }
+            val projection = mediaProjection
+            val callback = projectionCallback
+            projectionCallback = null
             mediaProjection = null
+            if (projection != null && callback != null) {
+                runCatching { projection.unregisterCallback(callback) }
+            }
+            runCatching { projection?.stop() }
             testToneDesired = false
         }
 
