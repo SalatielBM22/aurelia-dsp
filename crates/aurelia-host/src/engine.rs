@@ -3,23 +3,28 @@
 
 //! The audio thread's [`Engine`] and the control thread's [`Controller`].
 //!
-//! Changes travel one way and replaced objects travel back to be freed, both on bounded `std`
-//! channels. The audio side only ever calls `try_recv` and `try_send`, which neither block nor
-//! allocate (`tests/realtime.rs` counts the heap calls).
+//! Changes travel one way and replaced objects travel back to be freed, both on wait-free
+//! single-producer single-consumer rings (`rtrb`): the audio side only pops and pushes, with
+//! atomic loads and stores, no lock and no heap (`tests/realtime.rs` counts the heap calls).
+//!
+//! Teardown: stop the audio thread (the Oboe stream) before dropping the [`Controller`]. While it
+//! runs, the way back always has room (see [`Controller::send`]); once the controller is gone,
+//! whatever the engine retires is freed on the audio thread.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+
+use rtrb::{Consumer, Producer, RingBuffer};
 
 use aurelia_core::{
-    AureliaCore, CoreParams, DEFAULT_HEAD_LEN, DitherProfile, HybridNupcConvolver, LiveDspNode,
-    ParametricEqBank, Stage, StereoDither, fdn_workspace_len,
+    AureliaCore, Compressor3, CoreParams, DEFAULT_HEAD_LEN, DitherProfile, HybridNupcConvolver, LiveDspNode,
+    ParametricEqBank, Replacement, Stage, StereoDither, build_nupc_plan, core_workspace_len,
 };
 use aurelia_owned::{Borrower, Owned};
 use rtconv_simd::ConvError;
-use rtconv_simd::fft::Backend as SimdBackend;
+use rtconv_simd::fft::{Backend as SimdBackend, FftSize};
 
-use crate::RtFftBackend;
+use crate::TimeLessFftBackend;
 
 /// Changes that can wait for the audio thread.
 const QUEUE: usize = 256;
@@ -27,8 +32,11 @@ const QUEUE: usize = 256;
 const CONVOLVER_BLOCK: usize = 256;
 
 struct Pair<'a> {
-    left: HybridNupcConvolver<'a, RtFftBackend>,
-    right: HybridNupcConvolver<'a, RtFftBackend>,
+    left: HybridNupcConvolver<'a, TimeLessFftBackend>,
+    right: HybridNupcConvolver<'a, TimeLessFftBackend>,
+    /// The same responses again, for the convolver to be moved in the chain without dropping out.
+    spare_left: HybridNupcConvolver<'a, TimeLessFftBackend>,
+    spare_right: HybridNupcConvolver<'a, TimeLessFftBackend>,
     scratch_l: &'a mut [f32],
     scratch_r: &'a mut [f32],
 }
@@ -44,33 +52,63 @@ impl Borrower for Core {
     type At<'a> = AureliaCore<'a>;
 }
 
+/// Where the loudest tap of either response sits: what a linear-phase filter delays by.
+fn main_delay(left: &[f32], right: &[f32]) -> usize {
+    let peak = |ir: &[f32]| ir.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).map_or((0, 0.0), |(i, v)| (i, v.abs()));
+    let (a, b) = (peak(left), peak(right));
+    if a.1 >= b.1 { a.0 } else { b.0 }
+}
+
 /// A stereo impulse response, transformed and ready to play, with its own memory. Build it on any
-/// thread but the audio one (it allocates and runs FFTs) and send it to the engine.
-pub struct StereoIr(Owned<Convolvers>);
+/// thread but the audio one (it allocates and runs FFTs) and send it to the engine. It holds two
+/// convolvers per channel, one of them in use only while the order of the chain changes.
+pub struct StereoIr {
+    pairs: Owned<Convolvers>,
+    warm_up: usize,
+}
 
 impl StereoIr {
     /// Fails on an empty or non-finite response.
     pub fn new(left: &[f32], right: &[f32]) -> Result<Self, ConvError> {
-        let fft = RtFftBackend::new();
-        let size = |ir: &[f32]| {
+        // Each convolver gets its own plans, for the transform sizes its partitions use; the
+        // sizing asks them which sizes they support.
+        let plans = |ir: &[f32]| -> Result<[TimeLessFftBackend; 2], ConvError> {
             if let Some(index) = ir.iter().position(|c| !c.is_finite()) {
                 return Err(ConvError::NonFiniteCoefficient { index });
             }
-            HybridNupcConvolver::memory_requirements(ir.len(), DEFAULT_HEAD_LEN, CONVOLVER_BLOCK, &fft)
+            let mut sizes = Vec::new();
+            if ir.len() > DEFAULT_HEAD_LEN {
+                let plan = build_nupc_plan(ir.len(), DEFAULT_HEAD_LEN, CONVOLVER_BLOCK)?;
+                sizes.extend(plan.stages().iter().filter_map(|stage| FftSize::from_len(stage.fft_size).ok()));
+            }
+            Ok([TimeLessFftBackend::for_sizes(&sizes), TimeLessFftBackend::for_sizes(&sizes)])
+        };
+        let ([fft_left, spare_fft_left], [fft_right, spare_fft_right]) = (plans(left)?, plans(right)?);
+        let size = |ir: &[f32], fft| {
+            HybridNupcConvolver::memory_requirements(ir.len(), DEFAULT_HEAD_LEN, CONVOLVER_BLOCK, fft)
                 .map(|req| req.total_f32)
         };
-        let (a, b) = (size(left)?, size(right)?);
+        let (a, b) = (size(left, &fft_left)?, size(right, &fft_right)?);
         let simd = SimdBackend::detect_or_baseline();
-        Owned::try_new(a + b + 2 * CONVOLVER_BLOCK, |memory| {
+        Owned::try_new(2 * (a + b + CONVOLVER_BLOCK), |memory| {
             let (wa, rest) = memory.split_at_mut(a);
             let (wb, rest) = rest.split_at_mut(b);
+            let (spare_a, rest) = rest.split_at_mut(a);
+            let (spare_b, rest) = rest.split_at_mut(b);
             let (scratch_l, scratch_r) = rest.split_at_mut(CONVOLVER_BLOCK);
-            let build = |ir, workspace| {
+            let build = |ir, workspace, fft| {
                 HybridNupcConvolver::prepare(ir, DEFAULT_HEAD_LEN, CONVOLVER_BLOCK, workspace, simd, fft)
             };
-            Ok(Pair { left: build(left, wa)?, right: build(right, wb)?, scratch_l, scratch_r })
+            Ok(Pair {
+                left: build(left, wa, fft_left)?,
+                right: build(right, wb, fft_right)?,
+                spare_left: build(left, spare_a, spare_fft_left)?,
+                spare_right: build(right, spare_b, spare_fft_right)?,
+                scratch_l,
+                scratch_r,
+            })
         })
-        .map(Self)
+        .map(|pairs| Self { pairs, warm_up: main_delay(left, right) })
     }
 }
 
@@ -86,12 +124,14 @@ pub enum Command {
     Leveler { target_lufs: f32, max_boost_db: f32 },
     /// Starts the loudness measurement over (a new track).
     ResetLoudness,
-    /// Ceiling and release can be dragged; a new lookahead empties the limiter's delay line.
+    /// Ceiling, release and lookahead can all be dragged without emptying the delay line: the
+    /// limiter's delay is fixed by the sample rate, and the lookahead only sets how fast the gain
+    /// comes down.
     Limiter { ceiling_db: f32, release_ms: f32, lookahead_ms: f32 },
     Dither { bits: u32, profile: DitherProfile },
-    /// Replaces (or removes) the convolver's response, behind a 5 ms fade each way.
+    /// Replaces (or removes) the convolver's response, crossfading from the old one to the new.
     ImpulseResponse(Option<Box<StereoIr>>),
-    /// Replaces (or removes) the live node, behind the same fade.
+    /// Replaces (or removes) the live node, the same way.
     LiveNode(Option<Box<dyn LiveDspNode + Send>>),
     /// A control of the live node, such as a Faust slider.
     LiveParam { name: Box<str>, value: f64 },
@@ -117,13 +157,17 @@ pub struct Meters {
     pub momentary_lufs: f32,
     pub short_term_lufs: f32,
     pub integrated_lufs: f32,
+    /// Peak of the left and right output over the last block, in dBFS after the limiter and the
+    /// dither; minus infinity for silence.
+    pub peak_db: [f32; 2],
 }
 
-type SharedMeters = [AtomicU32; 8];
+type SharedMeters = [AtomicU32; 10];
 
 impl Meters {
-    fn to_array(self) -> [f32; 8] {
+    fn to_array(self) -> [f32; 10] {
         let [a, b, c] = self.compressor_gain_db;
+        let [peak_left, peak_right] = self.peak_db;
         [
             self.limiter_gain_reduction_db,
             a,
@@ -133,10 +177,14 @@ impl Meters {
             self.momentary_lufs,
             self.short_term_lufs,
             self.integrated_lufs,
+            peak_left,
+            peak_right,
         ]
     }
 
-    fn from_array([gr, a, b, c, leveler, momentary, short_term, integrated]: [f32; 8]) -> Self {
+    fn from_array(
+        [gr, a, b, c, leveler, momentary, short_term, integrated, peak_left, peak_right]: [f32; 10],
+    ) -> Self {
         Self {
             limiter_gain_reduction_db: gr,
             compressor_gain_db: [a, b, c],
@@ -144,6 +192,7 @@ impl Meters {
             momentary_lufs: momentary,
             short_term_lufs: short_term,
             integrated_lufs: integrated,
+            peak_db: [peak_left, peak_right],
         }
     }
 }
@@ -155,19 +204,28 @@ pub struct Engine {
     fs: f64,
     ir: Option<Box<StereoIr>>,
     live: Option<Box<dyn LiveDspNode + Send>>,
-    /// Replacements waiting for the output to reach silence.
+    /// The processors being crossfaded out, until the chain is done with them.
+    old_ir: Option<Box<StereoIr>>,
+    old_ir_spare: bool,
+    old_live: Option<Box<dyn LiveDspNode + Send>>,
+    old_live_spare: bool,
+    /// Replacements waiting for the chain to be free.
     next_ir: Option<Option<Box<StereoIr>>>,
     next_live: Option<Option<Box<dyn LiveDspNode + Send>>>,
-    commands: Receiver<Command>,
-    retired: SyncSender<Retired>,
+    commands: Consumer<Command>,
+    retired: Producer<Retired>,
     meters: Arc<SharedMeters>,
+    latency: Arc<AtomicU32>,
+    /// For the compressor's frequency domain.
+    spectral_fft: TimeLessFftBackend,
 }
 
 /// The control side of an [`Engine`]. Keep it on one thread; nothing here waits for the audio.
 pub struct Controller {
     fs: f64,
-    commands: SyncSender<Command>,
-    retired: Receiver<Retired>,
+    latency: Arc<AtomicU32>,
+    commands: Producer<Command>,
+    retired: Consumer<Retired>,
     meters: Arc<SharedMeters>,
 }
 
@@ -176,19 +234,27 @@ impl Controller {
         self.fs
     }
 
+    /// Samples from input to output as of the last block, for a player to keep picture and sound
+    /// together. It moves only with the compressor in the frequency domain, see
+    /// [`AureliaCore::latency_samples`]: read it again after changing that.
+    pub fn latency_samples(&self) -> usize {
+        self.latency.load(Ordering::Relaxed) as usize
+    }
+
     /// Queues a change. Gives it back if the queue is full (the audio thread is not running; try
     /// again later) or the engine is gone.
     pub fn send(&mut self, command: Command) -> Result<(), Command> {
         // Emptying the way back first guarantees the engine room to return what this replaces.
         self.collect();
-        self.commands.try_send(command).map_err(|e| match e {
-            TrySendError::Full(command) | TrySendError::Disconnected(command) => command,
-        })
+        if self.commands.is_abandoned() {
+            return Err(command);
+        }
+        self.commands.push(command).map_err(|rtrb::PushError::Full(command)| command)
     }
 
     /// Frees what the engine has handed back. [`Self::send`] does it too.
     pub fn collect(&mut self) {
-        while self.retired.try_recv().is_ok() {}
+        while self.retired.pop().is_ok() {}
     }
 
     pub fn meters(&self) -> Meters {
@@ -197,52 +263,116 @@ impl Controller {
 }
 
 impl Engine {
-    /// All stages off but the limiter, as [`CoreParams::default`]. Allocates: call it off the
-    /// audio thread.
+    /// [`Self::try_new`] for a rate known to be usable.
+    ///
+    /// # Panics
+    /// If `fs` is outside `8_000.0..=384_000.0` (NaN and infinity included).
     #[allow(clippy::new_ret_no_self)]
     pub fn new(fs: f64) -> (Self, Controller) {
-        let core = Owned::new(fdn_workspace_len(fs), |workspace| {
-            AureliaCore::prepare(fs, workspace).expect("sized by fdn_workspace_len")
-        });
-        let (commands, command_rx) = sync_channel(QUEUE);
+        Self::try_new(fs).expect("sample rate outside 8 to 384 kHz")
+    }
+
+    /// All stages off but the limiter, as [`CoreParams::default`]. `None` if `fs` is outside
+    /// `8_000.0..=384_000.0`. Allocates: call it off the audio thread.
+    pub fn try_new(fs: f64) -> Option<(Self, Controller)> {
+        // Checked before sizing anything by it.
+        if !(8_000.0..=384_000.0).contains(&fs) {
+            return None;
+        }
+        let core = Owned::try_new(core_workspace_len(fs), |workspace| {
+            AureliaCore::prepare(fs, workspace).ok_or(())
+        })
+        .ok()?;
+        let (commands, command_rx) = RingBuffer::new(QUEUE);
         // Room for one return per queued change, plus what the engine holds.
-        let (retired, retired_rx) = sync_channel(QUEUE + 4);
+        let (retired, retired_rx) = RingBuffer::new(QUEUE + 8);
         let meters: Arc<SharedMeters> = Arc::default();
+        let latency: Arc<AtomicU32> = Arc::default();
         let engine = Self {
             core,
             fs,
             ir: None,
             live: None,
+            old_ir: None,
+            old_ir_spare: false,
+            old_live: None,
+            old_live_spare: false,
             next_ir: None,
             next_live: None,
             commands: command_rx,
             retired,
             meters: Arc::clone(&meters),
+            latency: Arc::clone(&latency),
+            spectral_fft: TimeLessFftBackend::for_sizes(Compressor3::spectral_fft_size(fs).as_slice()),
         };
-        engine.publish();
-        (engine, Controller { fs, commands, retired: retired_rx, meters })
+        engine.publish(&[], &[]);
+        Some((engine, Controller { fs, latency, commands, retired: retired_rx, meters }))
     }
 
     /// Processes one block of any length in place. No locks, no heap.
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
-        self.swap_if_silent();
         for _ in 0..QUEUE {
-            let Ok(command) = self.commands.try_recv() else { break };
+            let Ok(command) = self.commands.pop() else { break };
             self.apply(command);
         }
         let n = left.len().min(right.len());
         let mut done = 0;
         while done < n {
-            self.swap_if_silent();
-            // A pending replacement happens exactly at the silent point of the fade.
-            let wait = (self.next_ir.is_some() || self.next_live.is_some())
-                .then(|| self.core.with(|core| core.dip_remaining()))
-                .flatten();
-            let len = wait.map_or(n - done, |wait| wait.min(n - done));
+            // A replacement starts, and its outgoing processor is let go, on an exact sample.
+            let len = self.exchange().map_or(n - done, |wait| wait.clamp(1, n - done));
             self.run(&mut left[done..done + len], &mut right[done..done + len]);
             done += len;
         }
-        self.publish();
+        self.publish(&left[..n], &right[..n]);
+    }
+
+    /// Lets go of what has been crossfaded out and starts the replacements waiting. Returns how
+    /// many samples to run, at most, before calling again.
+    fn exchange(&mut self) -> Option<usize> {
+        if self.core.with(|core| core.replacing().is_none()) {
+            if let Some(old) = self.old_ir.take() {
+                self.retire(Retired::Ir(old));
+            }
+            if let Some(old) = self.old_live.take() {
+                self.retire(Retired::Live(old));
+            }
+        }
+        if let Some(next) = self.next_ir.take() {
+            let spare = self.core.with(|core| core.uses_spare(Stage::Convolver));
+            let warm_up = next.as_ref().map_or(0, |ir| ir.warm_up);
+            match self.core.with_mut(|core| core.replace(Stage::Convolver, warm_up)) {
+                Replacement::After(wait) => {
+                    self.next_ir = Some(next);
+                    return Some(wait);
+                }
+                Replacement::Now => {
+                    if let Some(old) = std::mem::replace(&mut self.ir, next) {
+                        self.retire(Retired::Ir(old));
+                    }
+                }
+                Replacement::Crossfade => {
+                    (self.old_ir, self.old_ir_spare) = (std::mem::replace(&mut self.ir, next), spare);
+                }
+            }
+        }
+        if let Some(next) = self.next_live.take() {
+            let spare = self.core.with(|core| core.uses_spare(Stage::Live));
+            match self.core.with_mut(|core| core.replace(Stage::Live, 0)) {
+                Replacement::After(wait) => {
+                    self.next_live = Some(next);
+                    return Some(wait);
+                }
+                Replacement::Now => {
+                    if let Some(old) = std::mem::replace(&mut self.live, next) {
+                        self.retire(Retired::Live(old));
+                    }
+                }
+                Replacement::Crossfade => {
+                    (self.old_live, self.old_live_spare) = (std::mem::replace(&mut self.live, next), spare);
+                }
+            }
+        }
+        self.core.with(|core| core.replacing().and(core.change_remaining()))
     }
 
     fn apply(&mut self, command: Command) {
@@ -252,13 +382,11 @@ impl Engine {
                 if let Some(Some(superseded)) = self.next_ir.replace(next) {
                     self.retire(Retired::Ir(superseded));
                 }
-                self.core.with_mut(|core| core.dip(Stage::Convolver));
             }
             Command::LiveNode(next) => {
                 if let Some(Some(superseded)) = self.next_live.replace(next) {
                     self.retire(Retired::Live(superseded));
                 }
-                self.core.with_mut(|core| core.dip(Stage::Live));
             }
             Command::LiveParam { name, value } => {
                 // Meant for the node that was sent last, even if it is not playing yet.
@@ -303,43 +431,60 @@ impl Engine {
         }
     }
 
-    fn swap_if_silent(&mut self) {
-        if self.core.with(|core| core.dip_remaining()).is_some() {
-            return;
-        }
-        if let Some(next) = self.next_ir.take()
-            && let Some(old) = std::mem::replace(&mut self.ir, next)
-        {
-            self.retire(Retired::Ir(old));
-        }
-        if let Some(next) = self.next_live.take()
-            && let Some(old) = std::mem::replace(&mut self.live, next)
-        {
-            self.retire(Retired::Live(old));
-        }
-    }
-
-    fn retire(&self, item: Retired) {
-        // Cannot be full (see `Controller::send`); it fails only once the controller is gone, and
-        // then freeing here does no harm.
-        let _ = self.retired.try_send(item);
+    fn retire(&mut self, item: Retired) {
+        // Cannot be full while the controller lives (see `Controller::send`); after it is gone the
+        // item is freed here, which the teardown contract above allows.
+        let _ = self.retired.push(item);
     }
 
     fn run(&mut self, left: &mut [f32], right: &mut [f32]) {
-        let (ir, live) = (&mut self.ir, &mut self.live);
+        let (ir, old_ir, old_ir_spare) = (&mut self.ir, &mut self.old_ir, self.old_ir_spare);
+        let live = self.live.as_deref_mut();
+        // The outgoing node's instance that was playing.
+        let spare_live: Option<&mut dyn LiveDspNode> = match &mut self.old_live {
+            Some(old) => {
+                if self.old_live_spare && old.twin().is_some() { old.twin() } else { Some(&mut **old) }
+            }
+            None => None,
+        };
+        // A first response has nothing to be crossfaded from, not even its own spare.
+        let incoming_ir = self.core.with(|core| core.replacing() == Some(Stage::Convolver));
+        let spectral = &self.spectral_fft;
         self.core.with_mut(|core| {
-            let live = live.as_deref_mut();
-            match ir {
-                Some(ir) => ir.0.with_mut(|p| {
+            type Fft = TimeLessFftBackend;
+            match (ir, old_ir) {
+                (Some(ir), None) => ir.pairs.with_mut(|p| {
                     let convolver = (&mut p.left, &mut p.right, &mut *p.scratch_l, &mut *p.scratch_r);
-                    core.process_f32_planar(left, right, Some(convolver), live);
+                    let spare = (!incoming_ir).then_some((&mut p.spare_left, &mut p.spare_right));
+                    core.process_with_spares(left, right, Some(convolver), spare, live, spare_live, spectral);
                 }),
-                None => core.process_f32_planar::<RtFftBackend, _>(left, right, None, live),
+                (Some(ir), Some(old)) => ir.pairs.with_mut(|p| {
+                    old.pairs.with_mut(|o| {
+                        let convolver = (&mut p.left, &mut p.right, &mut *p.scratch_l, &mut *p.scratch_r);
+                        let spare = if old_ir_spare {
+                            (&mut o.spare_left, &mut o.spare_right)
+                        } else {
+                            (&mut o.left, &mut o.right)
+                        };
+                        core.process_with_spares(left, right, Some(convolver), Some(spare), live, spare_live, spectral);
+                    });
+                }),
+                (None, Some(old)) => old.pairs.with_mut(|o| {
+                    let spare = if old_ir_spare {
+                        (&mut o.spare_left, &mut o.spare_right)
+                    } else {
+                        (&mut o.left, &mut o.right)
+                    };
+                    core.process_with_spares::<Fft, _>(left, right, None, Some(spare), live, spare_live, spectral);
+                }),
+                (None, None) => core.process_with_spares::<Fft, _>(left, right, None, None, live, spare_live, spectral),
             }
         });
     }
 
-    fn publish(&self) {
+    /// `left` and `right`: the block just processed, for the peak meters.
+    fn publish(&self, left: &[f32], right: &[f32]) {
+        let peak = |x: &[f32]| 20.0 * x.iter().fold(0.0f32, |m, v| m.max(v.abs())).log10();
         let meters = self.core.with(|core| Meters {
             limiter_gain_reduction_db: core.limiter.gain_reduction_db(),
             compressor_gain_db: std::array::from_fn(|i| core.compressor.gain_db(i)),
@@ -347,7 +492,10 @@ impl Engine {
             momentary_lufs: core.leveler.meter().momentary_lufs(),
             short_term_lufs: core.leveler.meter().short_term_lufs(),
             integrated_lufs: core.leveler.meter().integrated_lufs(),
+            peak_db: [peak(left), peak(right)],
         });
+        let latency = self.core.with(|core| core.latency_samples());
+        self.latency.store(latency as u32, Ordering::Relaxed);
         for (slot, value) in self.meters.iter().zip(meters.to_array()) {
             slot.store(value.to_bits(), Ordering::Relaxed);
         }

@@ -10,10 +10,10 @@ use std::time::Instant;
 use aurelia_core::{
     AureliaCore, Bs2bPreset, CoreParams, DEFAULT_HEAD_LEN, EqBand, EqMode, FilterFamily,
     FilterOrder, HybridNupcConvolver, ParametricEqBank, TruePeakLimiter, db_to_lin,
-    fdn_workspace_len, Stage, StageSet,
+    core_workspace_len, Stage, StageSet,
 };
 use aurelia_host::{
-    ArbitraryPhaseSpec, AtomicCoreParams, FaustBackend, FaustLiveNode, FirWindow, RtFftBackend,
+    ArbitraryPhaseSpec, AtomicCoreParams, FaustBackend, FaustLiveNode, FirWindow, TimeLessFftBackend,
     analytical_dht_fft_len, design_eq_arbitrary_phase_fir, design_eq_linear_phase_fir,
     design_eq_minimum_phase_fir, design_eq_wls_fir,
 };
@@ -172,8 +172,8 @@ fn main() {
         arb_ir.len()
     );
 
-    let fft_l = RtFftBackend::new();
-    let fft_r = RtFftBackend::new();
+    let fft_l = TimeLessFftBackend::new();
+    let fft_r = TimeLessFftBackend::new();
 
     let req = HybridNupcConvolver::memory_requirements(arb_ir.len(), DEFAULT_HEAD_LEN, 256, &fft_l)
         .unwrap();
@@ -214,7 +214,7 @@ fn main() {
         faust_backend_name, faust_compile_ms, faust_node.num_inputs(), faust_node.num_outputs(),
     );
 
-    let mut rv_ws = vec![0.0f32; fdn_workspace_len(fs)];
+    let mut rv_ws = vec![0.0f32; core_workspace_len(fs)];
     let mut core = AureliaCore::prepare(fs, &mut rv_ws).unwrap();
     core.analog.set_params(3.0, 0.35);
     core.eq.configure_bands(fs, &eq_bands);

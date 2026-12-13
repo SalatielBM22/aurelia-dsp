@@ -19,7 +19,7 @@ input  (NaN/Inf replaced by 0)
   6  binaural crossfeed        │
   7  stereo widener            │
   8  FDN reverb                │
-  9  three-band compressor     ┘
+  9  three-band compressor     ┘ time or frequency domain
  10  post gain + true-peak limiter
  11  dither
 output
@@ -37,7 +37,11 @@ control.send(Command::Param { stage: Stage::VirtualBass, index: cutoff, value: 9
 control.send(Command::ImpulseResponse(Some(Box::new(StereoIr::new(&left, &right)?)))).ok();
 ```
 
-A change of order or of a stage switch while audio runs fades to silence over 5 ms, applies, and fades back over 5 ms; a stage switched back on starts empty. A new impulse response or Faust program is swapped at the silent point of the same fade. Moving a stage that is switched off changes nothing.
+The chain is run by a small real-time kernel (`aurelia-core/src/kernel.rs`) that knows its stages only by number, the way a console strip knows its inserts. It does not allocate, and its worst case is bounded.
+
+- **Latency only where it is needed.** The saturator and the limiter cost their delay whether they run or not (a delay line stands in), so switching and reordering never move the audio in time: 280 samples at 48 kHz (5.8 ms; limiter 240, saturator 40). The compressor in the frequency domain adds its frame (1280 samples at 48 kHz) only while it is on in that domain, and an impulse response or Faust program adds the delay built into it; `Controller::latency_samples()` follows, one block later. Changing the domain crossfades over 10 ms; during that crossfade the two domains are 26.7 ms apart, so a sustained tone can comb-filter briefly.
+- **No holes, no clicks.** A switch crossfades its stage with that delay line. A new order is run beside the old one on second instances carrying on from the same state; the old one is heard until the new one has filled up, then they are crossfaded. A new impulse response or Faust program is crossfaded from the old one the same way.
+- **Cost.** The stretch of the chain that changes runs twice for 20 to 47 ms, so allow twice the load of the chain for that long. An impulse response with a delay of its own (the position of its loudest tap, as in a long linear-phase filter) lengthens by that much the changes that involve it.
 
 While a stage plays, a change to one of its controls travels there over 20 ms (in steps of 16 samples, whatever the block size), the post gain moves every sample and an EQ change glides its coefficients.
 
@@ -50,7 +54,7 @@ For the app layer see [`docs/UI_HANDOFF.md`](./docs/UI_HANDOFF.md). The stages a
 ## Architecture & Real-Time Guarantees
 
 - **`aurelia-core`**: `#![no_std]`, **zero `alloc`**, `#![forbid(unsafe_code)]`, zero mutexes or blocking calls on the audio thread. Supports both `f32` (with `DENORMAL_GUARD = 2^-63`) and saturating `i32` (Q1.31).
-- **`aurelia-host`**: Control plane (`#![forbid(unsafe_code)]`) with `Engine`/`Controller` (bounded channels; replaced objects return to the control thread to be freed), `AtomicCoreParams`, [`rtfft`](https://github.com/SM-Acoustics/rtfft-rs) real FFT backend (runtime SIMD detection), **AureliaEq** FIR synthesis (Type-I WLS QR, `f64` DHT, Arbitrary Phase, Power-Kaiser, Wilson/Orchard-Willson Spectral Factorization), and live **`faust-rs`** compilation (`Cranelift` JIT + `Interp` VM).
+- **`aurelia-host`**: Control plane (`#![forbid(unsafe_code)]`) with `Engine`/`Controller` (wait-free [`rtrb`](https://github.com/mgeier/rtrb) SPSC rings; replaced objects return to the control thread to be freed), `AtomicCoreParams`, [`timeless-fft`](https://github.com/SalatielBM22/TimeLessFFT) real FFT backend (runtime SIMD detection, for the convolver and the compressor's frequency domain), **AureliaEq** FIR synthesis (Type-I WLS QR, `f64` DHT, Arbitrary Phase, Power-Kaiser, Wilson/Orchard-Willson Spectral Factorization), and live **`faust-rs`** compilation (`Cranelift` JIT + `Interp` VM).
 - **`aurelia-owned`**: `no_std`, no dependencies. A block of samples together with the value that borrows it, so that an impulse response or the core can be built on one thread and moved to another.
 - **`aurelia-cli`**: Verification suite & ARM64 NEON / x86_64 real-time benchmark.
 
@@ -72,10 +76,10 @@ Every source file carries explicit SPDX headers and full license attributions ar
   - **Linear-Phase FIR**: Type-I **WLS Householder QR** (from `sm-fir-compiler`) & **Power / Fractional Kaiser** windowing via Hybrid Direct+NUPC convolution.
   - **Minimum-Phase FIR**: Analytically-sized `f64` **Discrete Hilbert Transform (DHT)** (`N_fft >= 8L`) + Power-Kaiser tail taper.
   - **Arbitrary-Phase FIR**: Frequency-dependent **group-delay** blend of minimum-phase lows and linear-phase highs (plus optional excess phase), with zero extra runtime CPU cost. This is the Linear/Minimum subset of `sm-fir-compiler` Arbitrary Phase; the Natural reference and region profiles are not implemented. FIR modes design from magnitude only: all-pass EQ bands have no effect there.
-- **Hybrid Direct + NUPC Convolver** (`aurelia-core/src/convolver.rs`, powered by [`SM-Acoustics/rtconv-simd`](https://github.com/SM-Acoustics/rtconv-simd) + `rtfft`).
+- **Hybrid Direct + NUPC Convolver** (`aurelia-core/src/convolver.rs`, powered by [`SM-Acoustics/rtconv-simd`](https://github.com/SM-Acoustics/rtconv-simd) + `timeless-fft`). A response up to 64 taps runs in the time domain alone; a longer one is one non-uniform partitioned convolver whose first stage is those 64 taps in the time domain.
 - **True-Peak Lookahead Limiter** (`aurelia-core/src/limiter.rs`, ITU-R BS.1770-5 Annex 2 4× polyphase detector; the held gain requirement is released exponentially and averaged over the lookahead, 24 samples minimum; concepts from `bogware/damp` & `Signalsmith DSP`).
 - **8-Channel FDN Reverb** (`aurelia-core/src/reverb.rs`, `Signalsmith DSP` Hadamard/Householder orthogonal diffusion; damping proportional to each delay length, after Jot & Chaigne).
-- **Loudness meter and leveler** (`aurelia-core/src/loudness.rs`, ITU-R BS.1770-5 gating) and **three-band compressor** (`aurelia-core/src/compressor.rs`, after Giannoulis, Massberg & Reiss 2012).
+- **Loudness meter and leveler** (`aurelia-core/src/loudness.rs`, ITU-R BS.1770-5 gating) and **three-band compressor** (`aurelia-core/src/compressor.rs`, after Giannoulis, Massberg & Reiss 2012) with movable crossovers and a choice of split: first-order filters without delay, or pseudo multiresolution on an undersampled STFT frame (`compressor/spectral.rs`, an independent implementation of the technique JamesDSP's compander offers under that name). The time split adds no delay; the frequency split delays by its frame, 1280 samples at 44.1 and 48 kHz (2560 at 96 kHz, 5120 at 192 kHz), only while it is the one in use.
 - **4× oversampled saturator** (`aurelia-core/src/analog.rs`, `oversample.rs`).
 - **Virtual bass** (`aurelia-core/src/vbass.rs`): harmonics 2 to 5 of the missing fundamental by Chebyshev polynomials on three peak-normalized bands (after Oo & Gan 2008, Lee, Lee & Park 2013, Moon, Park & Whang 2016); no added latency.
 - **TPDF + Psychoacoustic Noise-Shaped Dither** (`aurelia-core/src/dither.rs`, coefficients from `CamillaDSP`).
@@ -83,7 +87,7 @@ Every source file carries explicit SPDX headers and full license attributions ar
 
 ## Building
 
-Needs current stable Rust (edition 2024). Git dependencies (`rtfft`, `rtconv-simd`, `faust-rs`) are pinned to exact revisions.
+Needs current stable Rust (edition 2024). Git dependencies (`timeless-fft`, `rtconv-simd`, `faust-rs`) are pinned to exact revisions.
 
 ```bash
 cargo check -p aurelia-core --no-default-features          # the #![no_std], allocation-free core
@@ -93,23 +97,25 @@ cargo run --release -p aurelia-host --example block_sizing # cost per stage and 
 
 ## Block Size
 
-Measured with `block_sizing` on one ARM64 Android phone (2.5 GHz performance core and 2.0 GHz efficiency core, pinned with `taskset`, other processes running), 48 kHz, every native stage enabled, 10-band EQ, no Faust node, 8 s per row. Each cell is *mean load of one core / 99.9th-percentile block as a share of its deadline*, the median of three runs.
+Measured with `block_sizing` on one ARM64 Android phone (2.5 GHz performance core and 2.0 GHz efficiency core, pinned with `taskset`, other processes running), 48 kHz, every native stage enabled, 10-band EQ, no Faust node, 8 s per row. Each cell is *mean load of one core / 99.9th-percentile block as a share of its deadline*, from one run (2026-12-12, `timeless-fft` backend); peaks vary a lot between runs.
 
 | Frames | ms | Fast core, IR 4096 | Fast core, IR 65536 | Slow core, IR 4096 | Slow core, IR 65536 |
 | ---: | ---: | :--- | :--- | :--- | :--- |
-| 32 | 0.67 | 8.0 % / 20 % | 8.6 % / 20 % | 27 % / 121 % | 32 % / 107 % |
-| 64 | 1.33 | 7.7 % / 12 % | 8.6 % / 15 % | 28 % / 78 % | 31 % / 80 % |
-| 128 | 2.67 | 7.6 % / 10 % | 8.5 % / 12 % | 27 % / 56 % | 34 % / 83 % |
-| 192 | 4.00 | 7.5 % / 9 % | 8.5 % / 11 % | 26 % / 78 % | 32 % / 74 % |
-| 256 | 5.33 | 7.5 % / 9 % | 8.4 % / 11 % | 27 % / 46 % | 32 % / 83 % |
-| 512 | 10.67 | 7.5 % / 8 % | 8.4 % / 10 % | 26 % / 37 % | 34 % / 54 % |
-| 1024 | 21.33 | 7.5 % / 8 % | 8.4 % / 10 % | 26 % / 32 % | 32 % / 44 % |
+| 32 | 0.67 | 6.5 % / 9 % | 7.8 % / 27 % | 24 % / 36 % | 33 % / 117 % |
+| 64 | 1.33 | 6.4 % / 8 % | 7.7 % / 17 % | 24 % / 36 % | 32 % / 66 % |
+| 128 | 2.67 | 6.5 % / 16 % | 7.5 % / 13 % | 23 % / 32 % | 31 % / 50 % |
+| 192 | 4.00 | 6.7 % / 13 % | 7.6 % / 11 % | 23 % / 33 % | 30 % / 41 % |
+| 256 | 5.33 | 6.3 % / 7 % | 7.7 % / 11 % | 23 % / 32 % | 31 % / 44 % |
+| 512 | 10.67 | 6.3 % / 7 % | 7.6 % / 9 % | 23 % / 32 % | 31 % / 40 % |
+| 1024 | 21.33 | 6.3 % / 6 % | 7.5 % / 9 % | 23 % / 28 % | 31 % / 39 % |
 
 - The mean hardly depends on the block size. The peaks do.
-- Use 256 frames or more. At 32 frames the slow core misses its deadline in the 99.9th percentile.
-- Peaks differ widely between runs, and single blocks of many deadlines have appeared even on the fast core. Other processes are the likely cause (not verified); an app needs buffering that absorbs it.
-- Mean load at 192 frames, fast / slow core: convolver 4096 taps 2.1 / 11 %, 65536 taps 3.0 / 15 %, virtual bass 2.2 / 5.0 %, saturator 1.2 / 4.2 %, 10-band EQ 1.0 / 1.8 %, limiter 0.7 / 1.7 %, reverb 0.5 / 1.9 %, compressor 0.4 / 1.0 %, widener 0.4 / 1.0 %, dither 0.4 / 1.2 %, crossfeed 0.3 / 0.6 %, leveler 0.2 / 0.5 %.
-- Memory: convolver workspace 142 KiB per channel for 4096 taps and 1.25 MiB for 65536, reverb 60 KiB, core state 28 KiB.
+- On the fast core the 99.9th percentile stayed under a third of the deadline at every size. On the slow one it passed the deadline at 32 frames with the long response, and earlier runs passed it in scattered cells up to 256 frames: keep the audio thread off the slow cores, or use 512 frames or more.
+- Single blocks of many deadlines have appeared even on the fast core. Other processes are the likely cause (not verified); an app needs buffering that absorbs it.
+- With every movable stage off the chain costs 0.7 / 1.9 % (fast / slow core): the saturator's delay line and the limiter's detector, which runs whether it limits or not. On top of that, mean load at 192 frames: convolver 4096 taps 1.3 / 7.4 %, 65536 taps 2.4 / 13 %, virtual bass 1.8 / 4.7 %, saturator 1.0 / 3.9 %, 10-band EQ 0.7 / 1.3 %, reverb 0.3 / 1.4 %, compressor in the time domain 0.2 / 0.6 %, widener 0.2 / 0.6 %, dither 0.2 / 0.8 %; crossfeed, leveler and limiting under 0.2 %.
+- The compressor in the frequency domain, alone (that floor included), costs 1.5 / 5.6 % on average. Its frame falls due every 256 samples, so at 64 frames one block in four carries it: the 99.9th percentile there is 4 / 19 % of the deadline.
+- Against the `rtfft` backend of the previous commit, measured in the same session (one run each, so differences under about 5 % are noise): the 4096-tap convolver alone costs 17 / 20 % less (fast / slow core), the compressor in the frequency domain 6 / 13 % less, the 65536-tap convolver the same; the full chain with 4096 taps 6 / 10 % less on average.
+- Memory: convolver workspace 131 KiB per channel for 4096 taps and 1.28 MiB for 65536 (an impulse response in the engine holds two per channel, and each convolver its own FFT plans), core workspace 302 KiB (reverb 60 KiB and compressor 90 KiB, each twice, and the delay lines), core state 43 KiB.
 
 ## Verification
 
@@ -135,7 +141,7 @@ cargo test --workspace -- --nocapture                      # prints every measur
 
 Measured limits:
 
-- The saturator is 4× oversampled, without antiderivative antialiasing. With 15-20 kHz tones it aliases at −139 dBFS (no drive, −20 dBFS), −94 dBFS (no drive, −1 dBFS) and −64 dBFS (6 dB drive, −1 dBFS); before oversampling the same cases read −76, −27 and −22. It delays the signal by 39.75 samples.
+- The saturator is 4× oversampled, without antiderivative antialiasing. With 15-20 kHz tones it aliases at −139 dBFS (no drive, −20 dBFS), −94 dBFS (no drive, −1 dBFS) and −64 dBFS (6 dB drive, −1 dBFS); before oversampling the same cases read −76, −27 and −22. It delays the signal by 40 samples.
 - Matched bells stay within 0.9 dB of the analog curve up to 20 kHz and shelves within 0.75 dB (RBJ: up to 6.5 dB), over centres to 20 kHz, Q 0.7 to 2 and ±12 dB.
 - The limiter guarantees its ceiling on the BS.1770 4× meter, which under-reads: at −1 dBTP a 32× reference shows −0.76 dBTP on signal 20 at +6 dB and +0.4 dBTP on full-band white noise.
 - Limiter gain modulation leaves spurious tones up to −62 dBFS with a +6 dBFS tone near 20 kHz.
@@ -143,8 +149,9 @@ Measured limits:
 - Nothing was measured on Cortex-M hardware, and nothing was listened to.
 - There is no gate or expander. Each stage exists once in the chain.
 - Virtual bass makes sum and difference tones of two bass notes. Against the harmonics: −13 dB for 45 + 100 Hz, −7 dB for 40 + 70 Hz, −3 to −5 dB for notes a fifth apart, and about as loud for two notes within one band.
-- Changing the order or a switch fades the output, but a delay line also keeps the splice between the two arrangements and can repeat it after the fade (measured about −34 dB with a single strong echo as the impulse response).
-- Compressor attack and release, the limiter, the dither and their switches take effect at once. A new limiter lookahead empties its delay line; after lowering the ceiling the output may reach the old one for up to the lookahead.
+- Stages switched on, and a convolver or Faust program that is moved or replaced, start with an empty memory: their tails build up again. A change asked for while another is under way waits for it (about 50 ms, plus the delay built into an impulse response).
+- The compressor's frequency domain at unit ratios returns the input delayed, within 2e-6 of full scale (44.1 to 192 kHz), and its detector is within 0.5 dB of the static curve at 50 Hz, 1, 10 and 18 kHz (steady tones). On a tone jumping 28 dB, nothing is ducked ahead of time, the frame smears up to 3.3 dB backwards onto the milliseconds before the jump (bass), and the gain is already 4 to 7 dB down 1 ms after it, where the time domain has hardly moved: it behaves as with a lookahead.
+- Compressor attack and release and the dither (with its switch) take effect at once. After the limiter's ceiling is lowered, the output may reach the old one for up to the lookahead.
 
 ## License
 

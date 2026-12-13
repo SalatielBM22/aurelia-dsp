@@ -21,6 +21,8 @@ pub struct FaustLiveNode {
     out_l: Vec<f32>,
     out_r: Vec<f32>,
     max_block: usize,
+    /// The same program again, for the node to be moved in the chain without dropping out.
+    twin: Option<Box<FaustLiveNode>>,
 }
 
 impl FaustLiveNode {
@@ -37,6 +39,12 @@ impl FaustLiveNode {
         };
         let factory = FaustFactory::from_source(name, source, &options)?;
         let rate = sample_rate.round() as i32;
+        let mut node = Self::instance(&factory, rate, max_block)?;
+        node.twin = Some(Box::new(Self::instance(&factory, rate, max_block)?));
+        Ok(node)
+    }
+
+    fn instance(factory: &FaustFactory, rate: i32, max_block: usize) -> Result<Self, FaustError> {
         let dsp = factory.create_dsp_instance(rate)?;
         let right = if (dsp.get_num_inputs(), dsp.get_num_outputs()) == (1, 1) {
             Some(factory.create_dsp_instance(rate)?)
@@ -52,10 +60,14 @@ impl FaustLiveNode {
             out_l: vec![0.0; cap],
             out_r: vec![0.0; cap],
             max_block: cap,
+            twin: None,
         })
     }
 
     pub fn set_param(&mut self, name: &str, value: f64) -> Result<(), FaustError> {
+        if let Some(twin) = &mut self.twin {
+            twin.set_param(name, value)?;
+        }
         if let Some(right) = &mut self.right {
             right.set_param_value(name, value)?;
         }
@@ -80,7 +92,14 @@ impl FaustLiveNode {
 }
 
 impl LiveDspNode for FaustLiveNode {
+    fn twin(&mut self) -> Option<&mut dyn LiveDspNode> {
+        self.twin.as_deref_mut().map(|twin| twin as &mut dyn LiveDspNode)
+    }
+
     fn set_sample_rate(&mut self, fs: f64) {
+        if let Some(twin) = &mut self.twin {
+            twin.set_sample_rate(fs);
+        }
         for dsp in core::iter::once(&mut self.dsp).chain(&mut self.right) {
             dsp.init(fs.round() as i32);
         }

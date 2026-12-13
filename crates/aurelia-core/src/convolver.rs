@@ -3,9 +3,9 @@
 
 //! Zero-allocation Hybrid Direct + NUPC Convolver (`#![no_std]`, `#![forbid(unsafe_code)]`).
 //!
-//! Composes directly from `rtconv-simd` (`MPL-2.0`):
-//! 1. A time-domain [`rtconv_simd::DirectConvolver`] covering the IR head `h[0..head_len]`.
-//! 2. A frequency-domain [`rtconv_simd::NonUniformConvolver`] covering the IR tail `h[head_len..]`.
+//! Composes directly from `rtconv-simd` (`MPL-2.0`): a response up to `head_len` taps runs in a
+//! time-domain [`rtconv_simd::DirectConvolver`]; a longer one in one
+//! [`rtconv_simd::NonUniformConvolver`] whose first stage is `h[0..head_len]` in the time domain.
 //!
 //! Algorithmic latency is strictly `0` samples; zero heap allocations occur in `prepare` or `process`.
 
@@ -90,22 +90,24 @@ pub fn build_nupc_plan(
     })
 }
 
-/// Checked workspace sizes required for [`HybridNupcConvolver`].
+/// Checked workspace size required for [`HybridNupcConvolver`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HybridNupcMemoryReq {
-    pub head_f32: usize,
-    pub tail_f32: usize,
-    pub delay_f32: usize,
     pub total_f32: usize,
+}
+
+/// A response no longer than the head runs on its own; a longer one is one NUPC whose first stage
+/// is the head in the time domain.
+// Without `alloc` there is no box; the convolver lives in its owner's memory either way.
+#[allow(clippy::large_enum_variant)]
+enum Inner<'a, F: FftEngine> {
+    Direct(DirectConvolver<'a>),
+    Nupc(NonUniformConvolver<'a, F>),
 }
 
 /// Zero-allocation, zero-latency Hybrid Direct + NUPC Convolver (`f32`).
 pub struct HybridNupcConvolver<'a, F: FftEngine> {
-    head: DirectConvolver<'a>,
-    tail: Option<NonUniformConvolver<'a, F>>,
-    head_delay: &'a mut [f32],
-    delay_pos: usize,
-    head_len: usize,
+    inner: Inner<'a, F>,
     ir_len: usize,
 }
 
@@ -120,26 +122,13 @@ impl<'a, F: FftEngine> HybridNupcConvolver<'a, F> {
         if ir_len == 0 {
             return Err(ConvError::EmptyIr);
         }
-        let h_len = ir_len.min(head_len.max(1));
-        let head_req = DirectConvolver::memory_requirements(DirectConfig { max_ir_len: h_len })?;
-        let tail_f32 = if ir_len > h_len {
-            let plan = build_nupc_plan(ir_len - h_len, 32, host_block_max)?;
-            NonUniformConvolver::memory_requirements(&plan, fft)?.total_f32
+        let total_f32 = if ir_len <= head_len.max(1) {
+            DirectConvolver::memory_requirements(DirectConfig { max_ir_len: ir_len })?.total_f32
         } else {
-            0
+            let plan = build_nupc_plan(ir_len, head_len, host_block_max)?;
+            NonUniformConvolver::memory_requirements(&plan, fft)?.total_f32
         };
-        let delay_f32 = h_len;
-        let total_f32 = head_req
-            .total_f32
-            .checked_add(tail_f32)
-            .and_then(|v| v.checked_add(delay_f32))
-            .ok_or(ConvError::ArithmeticOverflow)?;
-        Ok(HybridNupcMemoryReq {
-            head_f32: head_req.total_f32,
-            tail_f32,
-            delay_f32,
-            total_f32,
-        })
+        Ok(HybridNupcMemoryReq { total_f32 })
     }
 
     /// Prepares the hybrid convolver inside a single caller-supplied `workspace` slice.
@@ -158,39 +147,15 @@ impl<'a, F: FftEngine> HybridNupcConvolver<'a, F> {
                 provided: workspace.len(),
             });
         }
-        let h_len = ir.len().min(head_len.max(1));
-        let (head_ws, rest) = workspace.split_at_mut(req.head_f32);
-        let (delay_ws, tail_ws) = rest.split_at_mut(req.delay_f32);
-        delay_ws.fill(0.0);
-
-        let head = DirectConvolver::prepare(
-            &ir[..h_len],
-            DirectConfig { max_ir_len: h_len },
-            head_ws,
-            backend,
-        )?;
-        let tail = if ir.len() > h_len {
-            let tail_ir = &ir[h_len..];
-            let plan = build_nupc_plan(tail_ir.len(), 32, host_block_max)?;
-            Some(NonUniformConvolver::prepare(
-                tail_ir,
-                plan,
-                &mut tail_ws[..req.tail_f32],
-                backend,
-                fft,
-            )?)
+        let workspace = &mut workspace[..req.total_f32];
+        let inner = if ir.len() <= head_len.max(1) {
+            let config = DirectConfig { max_ir_len: ir.len() };
+            Inner::Direct(DirectConvolver::prepare(ir, config, workspace, backend)?)
         } else {
-            None
+            let plan = build_nupc_plan(ir.len(), head_len, host_block_max)?;
+            Inner::Nupc(NonUniformConvolver::prepare(ir, plan, workspace, backend, fft)?)
         };
-
-        Ok(Self {
-            head,
-            tail,
-            head_delay: delay_ws,
-            delay_pos: 0,
-            head_len: h_len,
-            ir_len: ir.len(),
-        })
+        Ok(Self { inner, ir_len: ir.len() })
     }
 
     /// Processes an audio block (`input.len() == output.len()`) with zero algorithmic latency.
@@ -208,28 +173,18 @@ impl<'a, F: FftEngine> HybridNupcConvolver<'a, F> {
             for (c, &x) in clean.iter_mut().zip(src) {
                 *c = flush_denormal(x);
             }
-            self.head.process_block(clean, dst)?;
-            if let Some(tail) = &mut self.tail {
-                for (&x, y) in clean.iter().zip(dst.iter_mut()) {
-                    let delayed = self.head_delay[self.delay_pos];
-                    self.head_delay[self.delay_pos] = x;
-                    self.delay_pos += 1;
-                    if self.delay_pos == self.head_len {
-                        self.delay_pos = 0;
-                    }
-                    *y += tail.process_sample(delayed)?;
-                }
+            match &mut self.inner {
+                Inner::Direct(conv) => conv.process_block(clean, dst)?,
+                Inner::Nupc(conv) => conv.process_block(clean, dst)?,
             }
         }
         Ok(())
     }
 
     pub fn reset(&mut self) {
-        self.head.reset();
-        self.head_delay.fill(0.0);
-        self.delay_pos = 0;
-        if let Some(tail) = &mut self.tail {
-            tail.reset();
+        match &mut self.inner {
+            Inner::Direct(conv) => conv.reset(),
+            Inner::Nupc(conv) => conv.reset(),
         }
     }
 

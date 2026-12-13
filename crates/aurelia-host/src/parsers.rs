@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Off-thread GraphicEQ / AutoEq parser and minimum-phase FIR generator powered by `rtfft`.
+//! Off-thread GraphicEQ / AutoEq parser and minimum-phase FIR generator powered by `timeless-fft`.
 
-use rtfft::{Backend, FftSize, RtFftPlan};
+use timeless_fft::Rfft;
 
 #[derive(Clone, Copy, Debug)]
 pub struct EqNode {
@@ -45,56 +45,47 @@ pub fn parse_graphic_eq(input: &str) -> Vec<EqNode> {
 }
 
 pub fn design_minimum_phase_fir(fs: f32, ir_len: usize, nodes: &[EqNode]) -> Vec<f32> {
-    let fft_len = (ir_len * 2).next_power_of_two().clamp(128, 16384);
-    let size = FftSize::from_len(fft_len).expect("clamped to a supported power of two");
-    let plan = RtFftPlan::with_backend(size, Backend::auto_tuned());
-    let bins = plan.bins();
-    let mut scratch = vec![0.0f32; plan.scratch_len()];
+    // Eight times the response keeps the folded cepstrum from aliasing onto itself.
+    let fft_len = (ir_len.max(1) * 8).next_power_of_two().clamp(512, 32768);
+    let mut fft = Rfft::<f64>::try_new(fft_len.trailing_zeros() as usize).expect("order 9..=15 is supported");
+    let (half, bins) = (fft_len / 2, fft_len / 2 + 1);
+    let log_floor = libm::log(1e-5);
 
-    let threshold = libm::powf(10.0, -5.0);
-    let log_thresh = libm::logf(threshold);
-
-    let mut re = vec![0.0f32; bins];
-    let mut im = vec![0.0f32; bins];
+    let mut re = vec![0.0f64; bins];
+    let mut im = vec![0.0f64; bins];
     for (k, r) in re.iter_mut().enumerate() {
-        let freq = (k as f32) * fs / (fft_len as f32);
-        let db = interp_log_db(nodes, freq);
-        let lin = libm::powf(10.0, db * 0.05);
-        *r = if lin < threshold {
-            log_thresh
-        } else {
-            libm::logf(lin)
-        };
+        let freq = k as f64 * f64::from(fs) / fft_len as f64;
+        let db = f64::from(interp_log_db(nodes, freq as f32));
+        // ln(10^(dB/20)), floored at -100 dB.
+        *r = (db * core::f64::consts::LN_10 / 20.0).max(log_floor);
     }
 
-    let mut cepstrum = vec![0.0f32; fft_len];
-    plan.inverse(&re, &im, &mut cepstrum, &mut scratch)
-        .expect("buffers sized from the plan");
-
-    let half = fft_len / 2;
+    let mut cepstrum = vec![0.0f64; fft_len];
+    fft.try_backward_soa_normalized(&re, &im, &mut cepstrum).expect("buffers sized from the plan");
+    // Fold the anticausal half onto the causal one.
     for v in &mut cepstrum[1..half] {
         *v *= 2.0;
     }
-    for v in &mut cepstrum[half + 1..fft_len] {
-        *v = 0.0;
-    }
+    cepstrum[half + 1..].fill(0.0);
 
-    plan.forward(&cepstrum, &mut re, &mut im, &mut scratch)
-        .expect("buffers sized from the plan");
-    for k in 0..bins {
-        let er = libm::expf(re[k]);
-        let (s, c) = libm::sincosf(im[k]);
-        re[k] = er * c;
-        im[k] = er * s;
+    fft.try_forward_soa(&cepstrum, &mut re, &mut im).expect("buffers sized from the plan");
+    for (r, i) in re.iter_mut().zip(im.iter_mut()) {
+        let magnitude = libm::exp(*r);
+        let (s, c) = libm::sincos(*i);
+        (*r, *i) = (magnitude * c, magnitude * s);
     }
     im[0] = 0.0;
     im[bins - 1] = 0.0;
 
-    let mut ir = vec![0.0f32; fft_len];
-    plan.inverse(&re, &im, &mut ir, &mut scratch)
-        .expect("buffers sized from the plan");
-    ir.truncate(ir_len.min(half));
-    ir
+    let mut ir = vec![0.0f64; fft_len];
+    fft.try_backward_soa_normalized(&re, &im, &mut ir).expect("buffers sized from the plan");
+    let len = ir_len.min(half);
+    // A half-Hann over the last quarter: truncating at full height would ripple the magnitude.
+    let taper = len / 4;
+    for (j, v) in ir[len - taper..len].iter_mut().enumerate() {
+        *v *= 0.5 + 0.5 * libm::cos(core::f64::consts::PI * (j + 1) as f64 / (taper + 1) as f64);
+    }
+    ir[..len].iter().map(|&v| v as f32).collect()
 }
 
 fn interp_log_db(nodes: &[EqNode], freq: f32) -> f32 {

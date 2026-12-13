@@ -10,7 +10,7 @@
 
 use core::f64::consts::PI;
 
-pub(crate) const LATENCY_SAMPLES: f32 = 39.75;
+pub(crate) const LATENCY_SAMPLES: f32 = 40.0;
 
 /// Modified Bessel function of the first kind, order zero.
 fn bessel_i0(x: f64) -> f64 {
@@ -117,16 +117,20 @@ impl<const N: usize> Halfband<N> {
 pub(crate) struct Oversampler4 {
     a: Halfband<36>,
     b: Halfband<12>,
+    /// The filters take 39.75 samples; one more at four times the rate makes the delay whole, so
+    /// that a plain delay line can stand in for the saturator when it is off.
+    late: f32,
 }
 
 impl Oversampler4 {
     pub(crate) fn new() -> Self {
-        Self { a: Halfband::new(), b: Halfband::new() }
+        Self { a: Halfband::new(), b: Halfband::new(), late: 0.0 }
     }
 
     pub(crate) fn reset(&mut self) {
         self.a.reset();
         self.b.reset();
+        self.late = 0.0;
     }
 
     /// Applies `f` at four times the sample rate, to the four samples of one input at once so
@@ -139,6 +143,7 @@ impl Oversampler4 {
             *out = self.b.up(v);
         }
         f(&mut four);
+        let four = [core::mem::replace(&mut self.late, four[3]), four[0], four[1], four[2]];
         let two = [self.b.down(four[0], four[1]), self.b.down(four[2], four[3])];
         self.a.down(two[0], two[1])
     }

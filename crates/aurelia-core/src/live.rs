@@ -22,6 +22,13 @@ pub trait LiveDspNode {
     fn set_control(&mut self, _name: &str, _value: f64) -> bool {
         false
     }
+
+    /// A second instance of the same program, if the node keeps one: with it the chain moves the
+    /// node without dropping it out; without, it steps aside for a moment. Controls set on the
+    /// node must reach both.
+    fn twin(&mut self) -> Option<&mut dyn LiveDspNode> {
+        None
+    }
 }
 
 /// No-op pass-through node used when no Faust/Liveprog script is attached.

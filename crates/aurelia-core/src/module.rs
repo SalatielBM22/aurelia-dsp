@@ -50,8 +50,19 @@ pub trait DspModule {
     /// Sets a control to a finite value inside the range its [`Param`] gives.
     fn set(&mut self, _index: usize, _value: f32) {}
 
-    /// Delay the module adds, in samples.
+    /// Delay the module adds whatever its controls, in whole samples set by the sample rate. The
+    /// core spends it even while the module is off, so that switching it does not move the audio.
     fn latency(&self) -> f32 {
         0.0
     }
+
+    /// For a setting that changes the delay: the delay, on top of [`Self::latency`], of the one
+    /// asked for and not yet taken up. [`Self::set`] only records it, and [`Self::process`] goes on
+    /// as before, until the chain can crossfade and calls [`Self::adopt`].
+    fn pending(&self) -> Option<f32> {
+        None
+    }
+
+    /// Takes up what is [`Self::pending`].
+    fn adopt(&mut self) {}
 }

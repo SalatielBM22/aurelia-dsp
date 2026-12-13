@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! `aurelia-host`: Control plane ([`Engine`] / [`Controller`]), `rtfft` backend, **AureliaEq** FIR synthesis
+//! `aurelia-host`: Control plane ([`Engine`] / [`Controller`]), `timeless-fft` backend, **AureliaEq** FIR synthesis
 //! (WLS QR, `f64` DHT, Arbitrary Phase, Power-Kaiser, Orchard-Willson Spectral Factorization),
 //! wait-free atomic parameter publishing, and `faust-rs` live DSP (`#![forbid(unsafe_code)]`).
 
@@ -24,6 +24,6 @@ pub use eq_fir::{
 };
 #[cfg(feature = "faust")]
 pub use faust_node::{FaustBackend, FaustError, FaustLiveNode, FaustParam};
-pub use fft_backend::RtFftBackend;
+pub use fft_backend::TimeLessFftBackend;
 pub use parsers::{EqNode, design_minimum_phase_fir, parse_graphic_eq};
 pub use swap::AtomicCoreParams;

@@ -18,7 +18,7 @@ use aurelia_core::{
     Compressor3, Leveler,
     DitherProfile, EqBand, EqMode, FdnReverb, FilterFamily, FilterOrder, HybridNupcConvolver,
     ParametricEqBank, RbjBiquadStereo, StereoDither, StereoWidener, TptSvfStereo, TruePeakLimiter,
-    Stage, StageSet, fdn_workspace_len,
+    Stage, StageSet, compressor_workspace_len, core_workspace_len, fdn_workspace_len,
 };
 use rtconv_simd::fft::{Backend as SimdBackend, MicroFft};
 
@@ -267,7 +267,8 @@ fn run_stage(stage: &str, l: &mut [f32], r: &mut [f32], chunk: usize) {
             chunked(l, r, chunk, |a, b| lv.process_in_place(a, b, true));
         }
         "compressor" => {
-            let mut c = Compressor3::new(FS);
+            let mut ws = vec![0.0; compressor_workspace_len(FS)];
+            let mut c = Compressor3::prepare(FS, &mut ws).unwrap();
             chunked(l, r, chunk, |a, b| c.process_in_place(a, b));
         }
         "limiter" => {
@@ -295,7 +296,7 @@ fn run_stage(stage: &str, l: &mut [f32], r: &mut [f32], chunk: usize) {
             }
         }
         "core-f32" | "core-q31" | "core-bypass" => {
-            let mut ws = vec![0.0; fdn_workspace_len(FS)];
+            let mut ws = vec![0.0; core_workspace_len(FS)];
             let mut core = AureliaCore::prepare(FS, &mut ws).unwrap();
             if stage == "core-bypass" {
                 core.params.limiter_enabled = false;
@@ -621,7 +622,8 @@ fn non_finite_parameters_are_ignored() {
         x.process_in_place(l, r);
     }, &mut failed);
     compare("compressor", &|inject, l, r| {
-        let mut x = Compressor3::new(FS);
+        let mut ws = vec![0.0; compressor_workspace_len(FS)];
+        let mut x = Compressor3::prepare(FS, &mut ws).unwrap();
         if inject {
             let bad = aurelia_core::CompressorBand { ratio: NANF, ..Default::default() };
             x.set_band(1, bad);
@@ -652,6 +654,18 @@ fn non_finite_parameters_are_ignored() {
     let (mut l, mut r) = (vec![0.5f32; 512], vec![0.5f32; 512]);
     lim.process_in_place(&mut l, &mut r, 1.0);
     assert_eq!(l[511], 0.5);
+
+    // What sizes memory by the rate refuses a nonsense one, without panicking or asking for a
+    // workspace the size of the address space.
+    for fs in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0, -48_000.0, 1e12] {
+        for len in [core_workspace_len(fs), compressor_workspace_len(fs), fdn_workspace_len(fs)] {
+            assert!(len <= core_workspace_len(384_000.0), "{fs}: {len}");
+        }
+        let mut ws = vec![0.0; core_workspace_len(384_000.0)];
+        assert!(AureliaCore::prepare(fs, &mut ws).is_none(), "{fs}");
+        assert!(Compressor3::prepare(fs, &mut ws).is_none(), "{fs}");
+        assert!(FdnReverb::prepare(fs, &mut ws).is_none(), "{fs}");
+    }
 }
 
 #[test]
@@ -665,7 +679,7 @@ fn core_never_emits_what_a_live_node_poisons() {
             right[1] = f32::INFINITY;
         }
     }
-    let mut ws = vec![0.0; fdn_workspace_len(FS)];
+    let mut ws = vec![0.0; core_workspace_len(FS)];
     let mut core = AureliaCore::prepare(FS, &mut ws).unwrap();
     core.params.limiter_enabled = false;
     core.params.stages.set(Stage::Live, true);

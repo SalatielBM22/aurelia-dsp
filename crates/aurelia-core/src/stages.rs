@@ -95,7 +95,7 @@ stages! {
     Crossfeed(crossfeed: Bs2bCrossfeed),
     Widener(widener: StereoWidener),
     Reverb(reverb: FdnReverb<'_>),
-    Compressor(compressor: Compressor3),
+    Compressor(compressor: Compressor3<'_>),
 }
 
 // Four bits per position in a saved order, and one bit per stage in a [`StageSet`].

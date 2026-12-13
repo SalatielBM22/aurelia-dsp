@@ -5,13 +5,13 @@
 
 #![forbid(unsafe_code)]
 
-use aurelia_core::{AureliaCore, BypassLiveNode, Stage, StageSet, fdn_workspace_len};
+use aurelia_core::{AureliaCore, BypassLiveNode, Stage, StageSet, core_workspace_len};
 use rtconv_simd::fft::MicroFft;
 
 const FS: f64 = 48_000.0;
 
 fn with_core<R>(f: impl FnOnce(&mut AureliaCore<'_>) -> R) -> R {
-    let mut workspace = vec![0.0; fdn_workspace_len(FS)];
+    let mut workspace = vec![0.0; core_workspace_len(FS)];
     f(&mut AureliaCore::prepare(FS, &mut workspace).unwrap())
 }
 
@@ -88,6 +88,7 @@ fn the_output_is_finite_at_both_ends_of_every_control() {
                 for (i, p) in stage.params().iter().enumerate() {
                     core.set_param(stage, i, if end { p.max } else { p.min });
                 }
+                core.module_mut(stage).unwrap().adopt();
                 let (left, right) = process(core, stage, 64);
                 let peak = left.iter().chain(&right).fold(0.0f32, |m, x| m.max(x.abs()));
                 assert!(peak.is_finite() && peak < 16.0, "{} at {}: {peak}", stage.name(), if end { "max" } else { "min" });
