@@ -169,7 +169,7 @@ fn main() {
         .fold(0.0f32, f32::max);
     assert!(wls_asym < 1e-6);
     println!(
-        "[PASS] AureliaEq WLS Householder QR (127 taps, sm-fir-compiler): max_asym={:.2e}",
+        "[PASS] AureliaEq WLS Householder QR (127 taps): max_asym={:.2e}",
         wls_asym
     );
 

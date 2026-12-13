@@ -1,12 +1,6 @@
 # UI handoff: what the app layer gets from the engine
 
-For whoever builds the Android app (Kotlin and/or Slint). State: 2026-12-07, with `Engine`/`Controller`, compressor (time or frequency domain), leveler, virtual bass and smoothed controls.
-
-**If you built against the previous `main`:** the per-stage `*_enabled` booleans of `CoreParams` became `stages: StageSet`; there are nine stages instead of seven, so saved order words are rejected and have to be rebuilt; drive the audio through `Engine`/`Controller` (below) instead of `AureliaCore` and `AtomicCoreParams`.
-
-**Changed in PR #10:** errors are one enum, `AureliaError`. `Engine::try_new` returns `Result<_, AureliaError>` (it was an `Option`); `Controller::try_send` hands a command back with the reason (`QueueFull`, `EngineDisconnected`, or for a `Param` the stage does not have or a non-finite value, `UnknownStageParam` / `NonFiniteParam`), and `send` still works as before. `Command` and `Meters` are `#[non_exhaustive]`: match `Command` with a `_` arm and build `Meters` from `Meters::default()`. New: `Command::LiveParamByIndex` for Faust sliders and `ChainState` for presets and for restoring everything after a change of sample rate (below). Code on `AureliaCore` itself: `process_with_spares` takes one `HostSlots` instead of seven arguments. Module paths are unchanged.
-
-**Changed in PR #9:** no change of order, switch, response or program leaves a hole any more, and the latency moves only with the compressor's domain and with the delay built into a response (below). `Engine::try_new` refuses a sample rate outside 8–384 kHz (`Engine::new` panics on it); `Meters` gained the output peaks; `RtFftBackend` became `TimeLessFftBackend`. Code on `AureliaCore` itself: size the memory with `core_workspace_len`, `dip`/`dip_remaining` gave way to `replace`/`replacing`, and `process_with_spares` takes the FFT engine for the compressor as its last argument.
+For whoever builds the Android app (Kotlin and/or Slint): the engine is driven through `Engine`/`Controller`; errors are values of one enum, `AureliaError`. `Command` and `Meters` are `#[non_exhaustive]`: match `Command` with a `_` arm and build `Meters` from `Meters::default()`.
 
 ## What exists and what does not
 
@@ -95,7 +89,7 @@ While the stage plays, a `smooth` control travels to the new value over 20 ms, t
 | VirtualBass | `cutoff`: 50..250 Hz, 120 · `harmonics`: −24..12 dB, 0 · `slope`: 0..18 dB, 6 · `remove bass`: 0..1, 0 | Set `cutoff` to where the loudspeaker gives up. `remove bass` at 1 spares a small speaker |
 | Crossfeed | `cutoff`: 300..2000 Hz, 700 · `feed`: 1..15 dB, 4.5 | Presets are pairs: default 700 / 4.5, Cmoy 700 / 6, Jan Meier 650 / 9.5 |
 | Widener | `width`: 0..2, 1 · `mono below`: 40..400 Hz, 120 | |
-| Reverb | `decay`: 0.1..20 s, 1.8 · `damping`: 200..20000 Hz, 6500 · `wet`: 0..1, 0.25 | Offer at most 2 s: above that the network has too few modes (see the literature review) |
+| Reverb | `decay`: 0.1..20 s, 1.8 · `damping`: 200..20000 Hz, 6500 · `wet`: 0..1, 0.25 | Offer at most 2 s: above that the network has too few modes (Schroeder's mode-density criterion; see References in `ARCHITECTURE_AND_LIMITATIONS.md`) |
 | Compressor | `low`, `mid`, `high` × (`threshold` −60..0 dB, `ratio` 1..20, `lift below` −70..0 dB, `lift ratio` 1..10, `makeup` ±12 dB) · `attack` 0.5..500 ms · `release` 5..5000 ms · `low crossover` 40..1000 Hz, 150 · `high crossover` 1000..16000 Hz, 4000 · `frequency domain` 0..1, 0 | Named `"mid ratio"` and so on. Levels are dBFS with a full-scale sine at 0. See below |
 
 ### Compressor: time or frequency domain

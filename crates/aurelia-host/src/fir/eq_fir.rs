@@ -1,5 +1,4 @@
 // SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
-// SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa / sm-fir-compiler (Type-I WLS Householder QR & Arbitrary Phase policy, GPL-3.0-or-later)
 // SPDX-FileCopyrightText: 2016-2026 Dan Casarin / KFR (Kaiser Bessel I_0 window foundation, GPL-2.0-or-later)
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -466,7 +465,7 @@ pub fn design_eq_arbitrary_phase_fir(
         })
         .collect();
 
-    // Blend group delay, not phase (the sm-fir-compiler Arbitrary Phase definition):
+    // Blend group delay, not phase (the Arbitrary Phase definition):
     // integrate (1 - alpha) * d(phi_min) down from Nyquist. Blending phase directly adds a
     // spurious phi_min * d(alpha)/dw delay across the transition.
     let mut phi_blend = vec![0.0_f64; half_fft + 1];

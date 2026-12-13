@@ -52,7 +52,7 @@ While a stage plays, a change to one of its controls travels there over 20 ms (i
 
 Every movable stage is a `DspModule` listed once in `runtime/stages.rs`, with its controls described as data. To add an algorithm see [`docs/ADDING_A_MODULE.md`](./docs/ADDING_A_MODULE.md).
 
-For the app layer see [`docs/UI_HANDOFF.md`](./docs/UI_HANDOFF.md). The stages are checked against the literature in [`docs/LITERATURE_REVIEW.md`](./docs/LITERATURE_REVIEW.md); candidate algorithms are in [`docs/FLUIDEQ_ALGORITHMS.md`](./docs/FLUIDEQ_ALGORITHMS.md).
+For the app layer see [`docs/UI_HANDOFF.md`](./docs/UI_HANDOFF.md). The literature the stages are checked against is listed under [References](./docs/ARCHITECTURE_AND_LIMITATIONS.md#references).
 
 `AureliaCore::process_f32_planar` and `process_q31_planar` accept any block length; `process_with_spares` takes what the host lends for the block (convolvers, live node, their spares, the compressor's FFT) as one `HostSlots`.
 
@@ -93,9 +93,9 @@ Every source file carries explicit SPDX headers and full license attributions ar
 - **AureliaEq Parametric & Crossover Engine** (`aurelia-core/src/dsp/eq.rs`, `aurelia-host/src/fir/eq_fir.rs`):
   - **Analog-matched bells and shelves** (`FilterFamily::Matched`, after Vicanek 2016): follow the analog curve up to 20 kHz.
   - **Zero-Latency IIR**: Full RBJ Audio EQ Cookbook (`Lowpass`, `Highpass`, `BandpassSkirt`, `BandpassPeak`, `Notch`, `Allpass`, `Allpass1`, `Peak`, `LowShelf`, `HighShelf`, `TiltShelf`), Zavalishin TPT/SVF, and multi-order **Butterworth** (up to 12th order / `72 dB/oct`), **Linkwitz-Riley** (`LR4`/`LR8`/`LR12`, `0 dB` flat crossover sum), and **Bessel** (`Order2`/`4`/`6`).
-  - **Linear-Phase FIR**: Type-I **WLS Householder QR** (from `sm-fir-compiler`) & **Power / Fractional Kaiser** windowing via Hybrid Direct+NUPC convolution.
+  - **Linear-Phase FIR**: Type-I **WLS Householder QR** & **Power / Fractional Kaiser** windowing via Hybrid Direct+NUPC convolution.
   - **Minimum-Phase FIR**: Analytically-sized `f64` **Discrete Hilbert Transform (DHT)** (`N_fft >= 8L`) + Power-Kaiser tail taper.
-  - **Arbitrary-Phase FIR**: Frequency-dependent **group-delay** blend of minimum-phase lows and linear-phase highs (plus optional excess phase), with zero extra runtime CPU cost. This is the Linear/Minimum subset of `sm-fir-compiler` Arbitrary Phase; the Natural reference and region profiles are not implemented. FIR modes design from magnitude only: all-pass EQ bands have no effect there.
+  - **Arbitrary-Phase FIR**: Frequency-dependent **group-delay** blend of minimum-phase lows and linear-phase highs (plus optional excess phase), with zero extra runtime CPU cost. Only the Linear/Minimum blend is implemented; a Natural reference and region profiles are not. FIR modes design from magnitude only: all-pass EQ bands have no effect there.
 - **Hybrid Direct + NUPC Convolver** (`aurelia-core/src/dsp/convolver.rs`, powered by [`SM-Acoustics/rtconv-simd`](https://github.com/SM-Acoustics/rtconv-simd) + `timeless-fft`). A response up to 64 taps runs in the time domain alone; a longer one is one non-uniform partitioned convolver whose first stage is those 64 taps in the time domain.
 - **True-Peak Lookahead Limiter** (`aurelia-core/src/dsp/limiter.rs`, ITU-R BS.1770-5 Annex 2 4× polyphase detector; the held gain requirement is released exponentially and averaged over the lookahead, 24 samples minimum; concepts from `bogware/damp` & `Signalsmith DSP`).
 - **8-Channel FDN Reverb** (`aurelia-core/src/dsp/reverb.rs`, `Signalsmith DSP` Hadamard/Householder orthogonal diffusion; damping proportional to each delay length, after Jot & Chaigne).
@@ -179,4 +179,4 @@ Measured limits:
 
 ## License
 
-Licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**. See [`THIRD_PARTY.md`](./THIRD_PARTY.md) for third-party license notices.
+Licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**; the text is in [`LICENSE`](./LICENSE). See [`THIRD_PARTY.md`](./THIRD_PARTY.md) for third-party license notices.

@@ -150,3 +150,29 @@ The first run found 142 panic edges in the loops of 11 functions and a 7600 B fr
 - On a slow phone core the 99.9th percentile of block time can pass the deadline at small blocks (README, Block size); keep the audio thread on a fast core or use 512 frames or more.
 - A Faust program with a delay of its own adds it to the latency unreported.
 - Nothing was measured on Cortex-M hardware, and nothing was listened to.
+
+## References
+
+Standards: ITU-R BS.1770-5 (2023), *Algorithms to measure audio programme loudness and true-peak audio level*; EBU Tech 3341 and Tech 3342, *Loudness metering* and *Loudness range*.
+
+- Bauer, B. B. (1965). Improving headphone listening comfort. *J. Acoust. Soc. Am.* doi:10.1121/1.1939582
+- Bilbao, S., Esqueda, F., Parker, J. D., Välimäki, V. (2017). Antiderivative antialiasing for memoryless nonlinearities. *IEEE Signal Processing Letters* 24(7). doi:10.1109/LSP.2017.2675541
+- Dal Santo, G., et al. (2024). Feedback delay network optimization. Preprint.
+- Dattorro, J. (1997). Effect design, Part 1: Reverberator and other filters. *J. Audio Eng. Soc.* 45(9).
+- García, G. (2002). Optimal filter partition for efficient convolution with short input/output delay. AES 113th Convention.
+- Giannoulis, D., Massberg, M., Reiss, J. D. (2012). Digital dynamic range compressor design: A tutorial and analysis. *J. Audio Eng. Soc.* 60(6).
+- Hill, A. J., Hawksford, M. O. J. (2010). A hybrid virtual bass system for optimized steady-state and transient performance. 2nd Computer Science and Electronic Engineering Conference. doi:10.1109/CEEC.2010.5606489
+- Kalinichenko (2006). Smooth and safe parameter interpolation of biquadratic filters in audio applications.
+- Lee, T., Lee, S., Park, Y.-C., Youn, D. H. (2013). Virtual bass system based on a multiband harmonic generation. IEEE ICCE. doi:10.1109/ICCE.2013.6486947
+- Lipshitz, S. P., Wannamaker, R. A., Vanderkooy, J. (2004). Dithered noise shapers and recursive digital filters. *J. Audio Eng. Soc.* 52(11).
+- Moon, Park, Whang (2016). Phase-matched harmonic generation and variable slope exponential weighting for virtual bass system. *Journal of Broadcast Engineering* 21(6). doi:10.5909/JBE.2016.21.6.889
+- Mu, H., Gan, W.-S., Tan, E.-L. (2012). A psychoacoustic bass enhancement system with improved transient and steady-state performance. IEEE ICASSP. doi:10.1109/ICASSP.2012.6287837
+- Oo, N., Gan, W.-S. (2008). Harmonic analysis of nonlinear devices for virtual bass system. ICALIP. doi:10.1109/ICALIP.2008.4590264
+- Orfanidis, S. J. (1997). Digital parametric equalizer design with prescribed Nyquist-frequency gain. *J. Audio Eng. Soc.* 45(6).
+- Smith, J. O. *Physical Audio Signal Processing*. CCRMA, Stanford University (online book).
+- Välimäki, V., Laakso, T. I. (1998). Suppression of transients in variable recursive digital filters with a novel and efficient cancellation method. *IEEE Trans. Signal Processing* 46(12). doi:10.1109/78.735314
+- Välimäki, V., Prawda, K., Schlecht, S. J. (2024). Two-stage attenuation filter for artificial reverberation. *IEEE Signal Processing Letters*. doi:10.1109/LSP.2024.3352510
+- Vicanek, M. (2016). Matched second order digital filters. Technical note.
+- Wefers, F. (2015). *Partitioned convolution algorithms for real-time auralization*. PhD thesis, RWTH Aachen University.
+- Wishnick, A. (2014). Time-varying filters for musical applications. DAFx-14.
+- Wunder, G., Boche, H. (2003). Peak value estimation of bandlimited signals from their samples, noise enhancement, and a local characterization in the neighborhood of an extremum. *IEEE Trans. Signal Processing* 51(3). doi:10.1109/TSP.2002.808086

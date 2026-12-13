@@ -50,12 +50,10 @@ jobs:
             echo "unsafe code outside aurelia-owned"
             exit 1
           fi
-      - name: Verify zero third-party trademark names
+      - name: No secrets, local paths, private names or third-party trademarks
         run: |
-          if git grep -n -i -e fabfilter -e pro-q -e proq -- . ':!.github/workflows/ci.yml'; then
-            echo "Found forbidden third-party trademark reference"
-            exit 1
-          fi
+          python3 scripts/check_hygiene.py --self-test
+          python3 scripts/check_hygiene.py
       - name: Documentation builds without warnings
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 

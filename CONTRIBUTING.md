@@ -17,7 +17,7 @@ You only need to sign once across all future Pull Requests to this repository.
 AureliaDSP is licensed under **`AGPL-3.0-or-later`** (`Copyright 2026 Salatiel Mangabeira Barbosa (SM Acoustics)`).
 
 - **Compatible sources only:** do not copy, translate or adapt code whose license is incompatible with `AGPL-3.0-or-later`. Third-party work under a compatible license keeps its own `SPDX-FileCopyrightText` line and gets a row in [`THIRD_PARTY.md`](./THIRD_PARTY.md). Implementing algorithms from published papers and standards is welcome.
-- **No third-party trademarks** in code, documentation or commit messages (CI greps for them).
+- **No third-party trademarks** in code, documentation or commit messages, and no secrets, local paths, host names or private repository names (CI runs `scripts/check_hygiene.py`).
 - **Mandatory file headers:** every `.rs` and `.py` file begins with
 
 ```rust
@@ -43,6 +43,7 @@ See [`docs/ARCHITECTURE_AND_LIMITATIONS.md`](docs/ARCHITECTURE_AND_LIMITATIONS.m
 ```bash
 cargo fmt --all -- --check
 python3 scripts/check_headers.py
+python3 scripts/check_hygiene.py
 cargo clippy -p aurelia-core --no-default-features -- -D warnings
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
