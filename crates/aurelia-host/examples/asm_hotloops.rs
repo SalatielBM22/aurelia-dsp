@@ -22,7 +22,7 @@ use aurelia_core::{
     FdnReverb, HostSlots, ParametricEqBank, Stage, StageSet, StereoDither, StereoWidener, TransformMode,
     TruePeakLimiter, VirtualBass, compressor_workspace_len, core_workspace_len, fdn_workspace_len,
 };
-use aurelia_host::TimeLessFftBackend;
+use aurelia_host::{TimeLessFftBackend, TimeLessNupcConvolver};
 use rtconv_simd::fft::FftEngine;
 
 const FS: f64 = 48_000.0;
@@ -98,6 +98,11 @@ pub fn aurelia_hotloop_dither(dither: &mut StereoDither, left: &mut [f32], right
     dither.process_in_place(left, right);
 }
 
+#[inline(never)]
+pub fn aurelia_hotloop_convolver_timeless(conv: &mut TimeLessNupcConvolver, input: &[f32], output: &mut [f32]) {
+    let _ = conv.process_block(input, output);
+}
+
 /// The whole chain once it runs steadily: every core stage on, no host slot.
 #[inline(never)]
 pub fn aurelia_hotloop_kernel(core: &mut AureliaCore<'_>, fft: &dyn FftEngine, left: &mut [f32], right: &mut [f32]) {
@@ -144,6 +149,17 @@ fn main() {
     let mut crossfeed = Bs2bCrossfeed::new(FS, Bs2bPreset::Default);
     let mut widener = StereoWidener::new(FS);
     let mut dither = StereoDither::new(16, DitherProfile::Gesemann48);
+    let ir: Vec<f32> = (0..4096)
+        .map(|i| {
+            if i == 0 {
+                0.8
+            } else {
+                0.01 * (-(i as f32) / 500.0).exp()
+            }
+        })
+        .collect();
+    let mut conv_timeless = TimeLessNupcConvolver::new(&ir).expect("timeless convolver");
+    let mut conv_out = [0.0f32; BLOCK];
     let mut core_memory = vec![0.0; core_workspace_len(FS)];
     let mut core = AureliaCore::prepare(FS, &mut core_memory).expect("core");
     let core_stages = Stage::ALL
@@ -174,8 +190,14 @@ fn main() {
         aurelia_hotloop_compressor_dual_res(black_box(&mut comp_dual), black_box(&fft), l, r);
         aurelia_hotloop_limiter(black_box(&mut limiter), l, r);
         aurelia_hotloop_dither(black_box(&mut dither), l, r);
+        aurelia_hotloop_convolver_timeless(black_box(&mut conv_timeless), l, black_box(&mut conv_out[..]));
         aurelia_hotloop_kernel(black_box(&mut core), black_box(&fft), l, r);
-        energy += l.iter().chain(r.iter()).map(|x| x * x).sum::<f32>();
+        energy += l
+            .iter()
+            .chain(r.iter())
+            .chain(conv_out.iter())
+            .map(|x| x * x)
+            .sum::<f32>();
     }
     println!(
         "asm_hotloops: one second through every stage, energy {}",

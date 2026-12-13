@@ -1,34 +1,33 @@
 // SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! A stereo impulse response, transformed and ready to play, with its own memory.
+//! A stereo impulse response, transformed and ready to play, backed by [`TimeLessNupcConvolver`].
+//!
+//! Primary and spare convolvers of each channel share immutable pre-transformed IR spectra via
+//! `Arc<PreparedIr>` — zero `unsafe`, zero `Owned`, and half the IR spectral memory per channel.
 
-use aurelia_core::{AureliaError, DEFAULT_HEAD_LEN, HybridNupcConvolver, SpareConvolvers, build_nupc_plan};
-use aurelia_owned::{Borrower, Owned};
+use std::sync::Arc;
+
+use aurelia_core::{AureliaError, SpareConvolvers};
 use rtconv_simd::ConvError;
-use rtconv_simd::fft::{Backend as SimdBackend, FftSize};
 
 use super::CONVOLVER_BLOCK;
-use crate::{TimeLessFftBackend, decode_wav_stereo, resample_ir};
+use crate::convolver::{PreparedIr, TimeLessNupcConvolver};
+use crate::{decode_wav_stereo, resample_ir};
 
-pub(super) struct Pair<'a> {
-    pub(super) left: HybridNupcConvolver<'a, TimeLessFftBackend>,
-    pub(super) right: HybridNupcConvolver<'a, TimeLessFftBackend>,
+pub(super) struct Pair {
+    pub(super) left: TimeLessNupcConvolver,
+    pub(super) right: TimeLessNupcConvolver,
     /// The same responses again, for the convolver to be moved in the chain without dropping out.
-    pub(super) spare_left: HybridNupcConvolver<'a, TimeLessFftBackend>,
-    pub(super) spare_right: HybridNupcConvolver<'a, TimeLessFftBackend>,
-    pub(super) scratch_l: &'a mut [f32],
-    pub(super) scratch_r: &'a mut [f32],
-}
-
-/// The convolver pairs live in memory they own ([`Owned`]).
-pub(super) struct Convolvers;
-impl Borrower for Convolvers {
-    type At<'a> = Pair<'a>;
+    pub(super) spare_left: TimeLessNupcConvolver,
+    pub(super) spare_right: TimeLessNupcConvolver,
+    pub(super) scratch_l: Vec<f32>,
+    pub(super) scratch_r: Vec<f32>,
+    shared_bytes: usize,
 }
 
 /// The convolvers of a response that play as the spare: its second pair, or with `first` its first.
-pub(super) fn spare_pair<'a>(pair: &'a mut Pair<'_>, first: bool) -> SpareConvolvers<'a> {
+pub(super) fn spare_pair(pair: &mut Pair, first: bool) -> SpareConvolvers<'_> {
     if first {
         (&mut pair.left, &mut pair.right)
     } else {
@@ -50,64 +49,44 @@ fn main_delay(left: &[f32], right: &[f32]) -> usize {
 
 /// A stereo impulse response, transformed and ready to play, with its own memory. Build it on any
 /// thread but the audio one (it allocates and runs FFTs) and send it to the engine. It holds two
-/// convolvers per channel, one of them in use only while the order of the chain changes.
+/// convolvers per channel sharing immutable `Arc<PreparedIr>` spectra, one pair used only while
+/// the order of the chain changes.
 pub struct StereoIr {
-    pub(super) pairs: Owned<Convolvers>,
+    pub(super) pairs: Pair,
     pub(super) warm_up: usize,
 }
 
 impl StereoIr {
     /// Fails on an empty or non-finite response.
     pub fn new(left: &[f32], right: &[f32]) -> Result<Self, ConvError> {
-        // Each convolver gets its own plans, for the transform sizes its partitions use; the
-        // sizing asks them which sizes they support.
-        let plans = |ir: &[f32]| -> Result<[TimeLessFftBackend; 2], ConvError> {
-            if let Some(index) = ir.iter().position(|c| !c.is_finite()) {
-                return Err(ConvError::NonFiniteCoefficient { index });
-            }
-            let mut sizes = Vec::new();
-            if ir.len() > DEFAULT_HEAD_LEN {
-                let plan = build_nupc_plan(ir.len(), DEFAULT_HEAD_LEN, CONVOLVER_BLOCK)?;
-                sizes.extend(
-                    plan.stages()
-                        .iter()
-                        .filter_map(|stage| FftSize::from_len(stage.fft_size).ok()),
-                );
-            }
-            Ok([
-                TimeLessFftBackend::for_sizes(&sizes),
-                TimeLessFftBackend::for_sizes(&sizes),
-            ])
+        let prep_l = PreparedIr::new(left)?;
+        let prep_r = PreparedIr::new(right)?;
+        let shared_bytes = prep_l.memory_bytes() + prep_r.memory_bytes();
+        let pairs = Pair {
+            left: TimeLessNupcConvolver::from_prepared(Arc::clone(&prep_l))?,
+            right: TimeLessNupcConvolver::from_prepared(Arc::clone(&prep_r))?,
+            spare_left: TimeLessNupcConvolver::from_prepared(prep_l)?,
+            spare_right: TimeLessNupcConvolver::from_prepared(prep_r)?,
+            scratch_l: vec![0.0; CONVOLVER_BLOCK],
+            scratch_r: vec![0.0; CONVOLVER_BLOCK],
+            shared_bytes,
         };
-        let ([fft_left, spare_fft_left], [fft_right, spare_fft_right]) = (plans(left)?, plans(right)?);
-        let size = |ir: &[f32], fft| {
-            HybridNupcConvolver::memory_requirements(ir.len(), DEFAULT_HEAD_LEN, CONVOLVER_BLOCK, fft)
-                .map(|req| req.total_f32)
-        };
-        let (a, b) = (size(left, &fft_left)?, size(right, &fft_right)?);
-        let simd = SimdBackend::detect_or_baseline();
-        Owned::try_new(2 * (a + b + CONVOLVER_BLOCK), |memory| {
-            let (wa, rest) = memory.split_at_mut(a);
-            let (wb, rest) = rest.split_at_mut(b);
-            let (spare_a, rest) = rest.split_at_mut(a);
-            let (spare_b, rest) = rest.split_at_mut(b);
-            let (scratch_l, scratch_r) = rest.split_at_mut(CONVOLVER_BLOCK);
-            let build = |ir, workspace, fft| {
-                HybridNupcConvolver::prepare(ir, DEFAULT_HEAD_LEN, CONVOLVER_BLOCK, workspace, simd, fft)
-            };
-            Ok(Pair {
-                left: build(left, wa, fft_left)?,
-                right: build(right, wb, fft_right)?,
-                spare_left: build(left, spare_a, spare_fft_left)?,
-                spare_right: build(right, spare_b, spare_fft_right)?,
-                scratch_l,
-                scratch_r,
-            })
-        })
-        .map(|pairs| Self {
+        Ok(Self {
             pairs,
             warm_up: main_delay(left, right),
         })
+    }
+
+    /// Approximate total heap memory owned by this `StereoIr` (shared spectra + primary & spare
+    /// runtime buffers + scratch, excluding `Rfft` twiddle tables), in bytes.
+    pub fn memory_bytes(&self) -> usize {
+        let p = &self.pairs;
+        p.shared_bytes
+            + p.left.runtime_memory_bytes()
+            + p.right.runtime_memory_bytes()
+            + p.spare_left.runtime_memory_bytes()
+            + p.spare_right.runtime_memory_bytes()
+            + (p.scratch_l.len() + p.scratch_r.len()) * size_of::<f32>()
     }
 
     /// A response from the bytes of a WAV file ([`decode_wav_stereo`]), resampled to `target_fs`,

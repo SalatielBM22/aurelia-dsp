@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod convolver;
 mod fft;
 mod fir;
 mod resample;
@@ -20,6 +21,7 @@ pub use runtime::faust_node;
 pub use runtime::{engine, state, swap};
 
 pub use aurelia_core::AureliaError;
+pub use convolver::{PreparedIr, TimeLessNupcConvolver};
 pub use engine::{Command, Controller, Engine, Meters, StereoIr};
 pub use eq_fir::{
     ArbitraryPhaseSpec, EqPhaseMode, FirWindow, WlsError, WlsResourceEstimate, WlsSolution, analytical_dht_fft_len,
