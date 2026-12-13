@@ -6,13 +6,16 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+#[cfg(feature = "faust")]
 use std::time::Instant;
 
-use aurelia_core::{
-    AureliaCore, CoreParams, DitherProfile, EqBand, HybridNupcConvolver, ParametricEqBank, Stage, StageSet,
-    core_workspace_len,
-};
-use aurelia_host::{AtomicCoreParams, Command, Engine, FaustBackend, FaustLiveNode, StereoIr, TimeLessFftBackend};
+#[cfg(feature = "faust")]
+use aurelia_core::{AureliaCore, DitherProfile, HybridNupcConvolver, core_workspace_len};
+use aurelia_core::{CoreParams, EqBand, ParametricEqBank, Stage, StageSet};
+#[cfg(feature = "faust")]
+use aurelia_host::{AtomicCoreParams, FaustBackend, FaustLiveNode, TimeLessFftBackend};
+use aurelia_host::{Command, Engine, StereoIr};
+#[cfg(feature = "faust")]
 use rtconv_simd::fft::Backend as SimdBackend;
 
 thread_local! {
@@ -35,6 +38,7 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+#[cfg(feature = "faust")]
 #[test]
 fn full_chain_never_touches_the_heap_while_processing() {
     const FS: f64 = 48_000.0;
@@ -120,6 +124,7 @@ fn full_chain_never_touches_the_heap_while_processing() {
 
 /// Every kind of change, including new impulse responses and Faust programs, reaches the engine
 /// without the audio side touching the heap.
+#[cfg(feature = "faust")]
 #[test]
 fn the_engine_takes_every_command_without_touching_the_heap() {
     const FS: f64 = 48_000.0;
@@ -231,7 +236,8 @@ fn the_engine_takes_every_command_without_touching_the_heap() {
 
 /// The same under real contention: the audio thread runs blocks without pause while the control
 /// thread builds responses and programs, sends bursts of every kind of change and frees what comes
-/// back. Only the audio thread's heap calls are counted.
+/// back. Only the audio thread's heap calls are counted. Without the `faust` feature it runs with
+/// no Faust programs.
 #[test]
 fn the_audio_thread_never_touches_the_heap_while_the_control_thread_works() {
     use std::sync::Arc;
@@ -261,6 +267,7 @@ fn the_audio_thread_never_touches_the_heap_while_the_control_thread_works() {
         }
     });
 
+    #[cfg(feature = "faust")]
     let program = |gain: f32| {
         let source = format!("g = hslider(\"gain\", {gain}, 0, 1, 0.01); process = *(g), *(g);");
         let node = FaustLiveNode::from_source("g", &source, FS, BLOCK, FaustBackend::Interp)
@@ -304,6 +311,7 @@ fn the_audio_thread_never_touches_the_heap_while_the_control_thread_works() {
             value: (round % 2) as f32,
         });
         send(response(500 + 1_500 * round));
+        #[cfg(feature = "faust")]
         send(program(0.08 * round as f32));
         send(Command::LiveParam {
             name: "gain".into(),

@@ -130,6 +130,10 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace -- --nocapture
+      - name: aurelia-host without Faust (--no-default-features)
+        run: |
+          cargo clippy -p aurelia-host --no-default-features --all-targets -- -D warnings
+          cargo test -p aurelia-host --no-default-features -- --nocapture
       - name: CLI verification chain
         run: cargo run --release -p aurelia-cli
 

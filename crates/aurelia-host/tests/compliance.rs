@@ -8,10 +8,9 @@
 
 use core::f64::consts::TAU;
 
-use aurelia_core::{ChainOrder, CoreParams, HybridNupcConvolver, LiveDspNode, STAGE_COUNT, StageSet};
+use aurelia_core::{ChainOrder, CoreParams, HybridNupcConvolver, STAGE_COUNT, StageSet};
 use aurelia_host::{
-    AtomicCoreParams, FaustBackend, FaustLiveNode, TimeLessFftBackend, design_minimum_phase_fir, parse_graphic_eq,
-    spectral_factorize_minphase,
+    AtomicCoreParams, TimeLessFftBackend, design_minimum_phase_fir, parse_graphic_eq, spectral_factorize_minphase,
 };
 use rtconv_simd::fft::{Backend as SimdBackend, FftEngine, FftSize};
 
@@ -236,8 +235,12 @@ fn published_parameters_survive_the_atomic_round_trip() {
     }
 }
 
+#[cfg(feature = "faust")]
 #[test]
 fn faust_node_is_independent_of_the_block_size_on_both_backends() {
+    use aurelia_core::LiveDspNode;
+    use aurelia_host::{FaustBackend, FaustLiveNode};
+
     let source = "lp = *(0.2) : + ~ *(0.8); process = lp, lp;";
     let x = noise(8192, 21);
     for backend in [FaustBackend::Interp, FaustBackend::Cranelift] {
