@@ -22,7 +22,7 @@ env:
 
 jobs:
   hygiene-and-provenance:
-    name: Format, SPDX headers, docs, #![forbid(unsafe_code)] and trademark hygiene
+    name: "Format, SPDX headers, docs, #![forbid(unsafe_code)] and trademark hygiene"
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -50,12 +50,10 @@ jobs:
             echo "unsafe code outside aurelia-owned"
             exit 1
           fi
-      - name: Verify zero third-party trademark names
+      - name: No secrets, local paths, private names or third-party trademarks
         run: |
-          if git grep -n -i -e fabfilter -e pro-q -e proq -- . ':!.github/workflows/ci.yml'; then
-            echo "Found forbidden third-party trademark reference"
-            exit 1
-          fi
+          python3 scripts/check_hygiene.py --self-test
+          python3 scripts/check_hygiene.py
       - name: Documentation builds without warnings
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
@@ -130,6 +128,10 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace -- --nocapture
+      - name: aurelia-host without Faust (--no-default-features)
+        run: |
+          cargo clippy -p aurelia-host --no-default-features --all-targets -- -D warnings
+          cargo test -p aurelia-host --no-default-features -- --nocapture
       - name: CLI verification chain
         run: cargo run --release -p aurelia-cli
 

@@ -52,14 +52,14 @@ While a stage plays, a change to one of its controls travels there over 20 ms (i
 
 Every movable stage is a `DspModule` listed once in `runtime/stages.rs`, with its controls described as data. To add an algorithm see [`docs/ADDING_A_MODULE.md`](./docs/ADDING_A_MODULE.md).
 
-For the app layer see [`docs/UI_HANDOFF.md`](./docs/UI_HANDOFF.md). The stages are checked against the literature in [`docs/LITERATURE_REVIEW.md`](./docs/LITERATURE_REVIEW.md); candidate algorithms are in [`docs/FLUIDEQ_ALGORITHMS.md`](./docs/FLUIDEQ_ALGORITHMS.md).
+For the app layer see [`docs/UI_HANDOFF.md`](./docs/UI_HANDOFF.md). The literature the stages are checked against is listed under [References](./docs/ARCHITECTURE_AND_LIMITATIONS.md#references).
 
 `AureliaCore::process_f32_planar` and `process_q31_planar` accept any block length; `process_with_spares` takes what the host lends for the block (convolvers, live node, their spares, the compressor's FFT) as one `HostSlots`.
 
 ## Architecture & Real-Time Guarantees
 
 - **`aurelia-core`**: `#![no_std]`, **zero `alloc`**, `#![forbid(unsafe_code)]`, zero mutexes or blocking calls on the audio thread. Supports both `f32` (with `DENORMAL_GUARD = 2^-63`) and saturating `i32` (Q1.31).
-- **`aurelia-host`**: Control plane (`#![forbid(unsafe_code)]`) with `Engine`/`Controller` (wait-free [`rtrb`](https://github.com/mgeier/rtrb) SPSC rings; replaced objects return to the control thread to be freed), `AtomicCoreParams`, [`timeless-fft`](https://github.com/SalatielBM22/TimeLessFFT) real FFT backend (runtime SIMD detection, for the convolver and the compressor's frequency domain), **AureliaEq** FIR synthesis (Type-I WLS QR, `f64` DHT, Arbitrary Phase, Power-Kaiser, Wilson/Orchard-Willson Spectral Factorization), and live **`faust-rs`** compilation (`Cranelift` JIT + `Interp` VM).
+- **`aurelia-host`**: Control plane (`#![forbid(unsafe_code)]`) with `Engine`/`Controller` (wait-free [`rtrb`](https://github.com/mgeier/rtrb) SPSC rings; replaced objects return to the control thread to be freed), `AtomicCoreParams`, [`timeless-fft`](https://github.com/SalatielBM22/TimeLessFFT) real FFT backend (runtime SIMD detection, for the convolver and the compressor's frequency domain), **AureliaEq** FIR synthesis (Type-I WLS QR, `f64` discrete Hilbert transform, Arbitrary Phase, Power-Kaiser, Wilson/Orchard-Willson Spectral Factorization), impulse responses from WAV files resampled to the engine's rate (Kaiser-windowed sinc in `f64`: within 0.02 dB to 20 kHz, images and aliases below -120 dB), and live **`faust-rs`** compilation (`Cranelift` JIT + `Interp` VM).
 - **`aurelia-owned`**: `no_std`, no dependencies. A block of samples together with the value that borrows it, so that an impulse response or the core can be built on one thread and moved to another.
 - **`aurelia-cli`**: Verification suite & ARM64 NEON / x86_64 real-time benchmark.
 
@@ -90,12 +90,12 @@ The DSP engines work in memory lent to them, which keeps the core `no_std` and a
 
 Every source file carries explicit SPDX headers and full license attributions are documented in [`THIRD_PARTY.md`](./THIRD_PARTY.md):
 
-- **AureliaEq Parametric & Crossover Engine** (`aurelia-core/src/dsp/eq.rs`, `aurelia-host/src/fir/eq_fir.rs`):
+- **AureliaEq Parametric & Crossover Engine** (`aurelia-core/src/dsp/eq/`, `aurelia-host/src/fir/eq_fir/`):
   - **Analog-matched bells and shelves** (`FilterFamily::Matched`, after Vicanek 2016): follow the analog curve up to 20 kHz.
   - **Zero-Latency IIR**: Full RBJ Audio EQ Cookbook (`Lowpass`, `Highpass`, `BandpassSkirt`, `BandpassPeak`, `Notch`, `Allpass`, `Allpass1`, `Peak`, `LowShelf`, `HighShelf`, `TiltShelf`), Zavalishin TPT/SVF, and multi-order **Butterworth** (up to 12th order / `72 dB/oct`), **Linkwitz-Riley** (`LR4`/`LR8`/`LR12`, `0 dB` flat crossover sum), and **Bessel** (`Order2`/`4`/`6`).
-  - **Linear-Phase FIR**: Type-I **WLS Householder QR** (from `sm-fir-compiler`) & **Power / Fractional Kaiser** windowing via Hybrid Direct+NUPC convolution.
-  - **Minimum-Phase FIR**: Analytically-sized `f64` **Discrete Hilbert Transform (DHT)** (`N_fft >= 8L`) + Power-Kaiser tail taper.
-  - **Arbitrary-Phase FIR**: Frequency-dependent **group-delay** blend of minimum-phase lows and linear-phase highs (plus optional excess phase), with zero extra runtime CPU cost. This is the Linear/Minimum subset of `sm-fir-compiler` Arbitrary Phase; the Natural reference and region profiles are not implemented. FIR modes design from magnitude only: all-pass EQ bands have no effect there.
+  - **Linear-Phase FIR**: Type-I **WLS Householder QR** & **Power / Fractional Kaiser** windowing via Hybrid Direct+NUPC convolution.
+  - **Minimum-Phase FIR**: Analytically-sized `f64` **discrete Hilbert transform (DHilbT)** of the log magnitude, Kolmogorov's minimum phase (`N_fft >= 8L`; not the Hartley transform) + Power-Kaiser tail taper.
+  - **Arbitrary-Phase FIR**: Frequency-dependent **group-delay** blend of minimum-phase lows and linear-phase highs (plus optional excess phase), with zero extra runtime CPU cost. Only the Linear/Minimum blend is implemented; a Natural reference and region profiles are not. FIR modes design from magnitude only: all-pass EQ bands have no effect there.
 - **Hybrid Direct + NUPC Convolver** (`aurelia-core/src/dsp/convolver.rs`, powered by [`SM-Acoustics/rtconv-simd`](https://github.com/SM-Acoustics/rtconv-simd) + `timeless-fft`). A response up to 64 taps runs in the time domain alone; a longer one is one non-uniform partitioned convolver whose first stage is those 64 taps in the time domain.
 - **True-Peak Lookahead Limiter** (`aurelia-core/src/dsp/limiter.rs`, ITU-R BS.1770-5 Annex 2 4× polyphase detector; the held gain requirement is released exponentially and averaged over the lookahead, 24 samples minimum; concepts from `bogware/damp` & `Signalsmith DSP`).
 - **8-Channel FDN Reverb** (`aurelia-core/src/dsp/reverb.rs`, `Signalsmith DSP` Hadamard/Householder orthogonal diffusion; damping proportional to each delay length, after Jot & Chaigne).
@@ -135,7 +135,7 @@ Measured with `block_sizing` on one ARM64 Android phone (2.5 GHz performance cor
 - With every movable stage off the chain costs 0.7 / 1.9 % (fast / slow core): the saturator's delay line and the limiter's detector, which runs whether it limits or not. On top of that, mean load at 192 frames: convolver 4096 taps 1.3 / 7.4 %, 65536 taps 2.4 / 13 %, virtual bass 1.8 / 4.7 %, saturator 1.0 / 3.9 %, 10-band EQ 0.7 / 1.3 %, reverb 0.3 / 1.4 %, compressor in the time domain 0.2 / 0.6 %, widener 0.2 / 0.6 %, dither 0.2 / 0.8 %; crossfeed, leveler and limiting under 0.2 %.
 - The compressor in the frequency domain, alone (that floor included), costs 1.5 / 5.6 % on average. Its frame falls due every 256 samples, so at 64 frames one block in four carries it: the 99.9th percentile there is 4 / 19 % of the deadline.
 - Against the `rtfft` backend of the previous commit, measured in the same session (one run each, so differences under about 5 % are noise): the 4096-tap convolver alone costs 17 / 20 % less (fast / slow core), the compressor in the frequency domain 6 / 13 % less, the 65536-tap convolver the same; the full chain with 4096 taps 6 / 10 % less on average.
-- Memory: convolver workspace 131 KiB per channel for 4096 taps and 1.28 MiB for 65536 (an impulse response in the engine holds two per channel, and each convolver its own FFT plans), core workspace 302 KiB (reverb 60 KiB and compressor 90 KiB, each twice, and the delay lines), core state 43 KiB.
+- Memory: convolver workspace 131 KiB per channel for 4096 taps and 1.28 MiB for 65536 (an impulse response in the engine holds two per channel, and each convolver its own FFT plans), core workspace 302 KiB (reverb 60 KiB and compressor 90 KiB, each twice, and the delay lines), core state 47.5 KiB.
 
 ## Verification
 
@@ -179,4 +179,4 @@ Measured limits:
 
 ## License
 
-Licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**. See [`THIRD_PARTY.md`](./THIRD_PARTY.md) for third-party license notices.
+Licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**; the text is in [`LICENSE`](./LICENSE). See [`THIRD_PARTY.md`](./THIRD_PARTY.md) for third-party license notices.

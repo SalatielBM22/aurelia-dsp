@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! `aurelia-host`: Control plane ([`Engine`] / [`Controller`]), `timeless-fft` backend, **AureliaEq** FIR synthesis
-//! (WLS QR, `f64` DHT, Arbitrary Phase, Power-Kaiser, Orchard-Willson Spectral Factorization),
+//! (WLS QR, `f64` discrete Hilbert transform, Arbitrary Phase, Power-Kaiser, Orchard-Willson Spectral Factorization),
 //! wait-free atomic parameter publishing, and `faust-rs` live DSP (`#![forbid(unsafe_code)]`).
 
 #![forbid(unsafe_code)]
 
 mod fft;
 mod fir;
+mod resample;
 mod runtime;
 
 // The modules keep the paths they had before the tree was split.
@@ -29,5 +30,6 @@ pub use eq_fir::{
 pub use faust_node::{FaustBackend, FaustError, FaustLiveNode, FaustParam};
 pub use fft_backend::TimeLessFftBackend;
 pub use parsers::{EqNode, design_minimum_phase_fir, parse_graphic_eq};
+pub use resample::{decode_wav_stereo, resample_ir, resample_lead};
 pub use state::ChainState;
 pub use swap::AtomicCoreParams;

@@ -44,10 +44,10 @@ You agree to notify the Maintainer of any facts or circumstances of which You be
 
 ## 8. How to Sign
 
-When You open a Pull Request on GitHub, the automated CLA check will ask You to confirm acceptance by posting the following comment on the Pull Request:
+You accept this Agreement for a Pull Request by checking, in its description, the box that the Pull Request template provides:
 
 ```text
-I have read the CLA Document and I hereby sign the CLA
+- [x] I have read CLA.md and I accept it for this contribution.
 ```
 
-Your GitHub username, Pull Request reference, and timestamp are recorded automatically in `signatures/version1/cla.json` upon signing.
+The automated CLA check verifies the box on every Pull Request; editing the description runs it again. The Pull Request, with its author, description and edit history, is the record of acceptance.

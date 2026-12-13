@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Gaps found by the literature check (`docs/LITERATURE_REVIEW.md`), measured on the output.
+//! Gaps found by checking the stages against the literature (References in
+//! `docs/ARCHITECTURE_AND_LIMITATIONS.md`), measured on the output.
 
 #![forbid(unsafe_code)]
 

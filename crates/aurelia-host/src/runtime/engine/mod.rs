@@ -17,37 +17,30 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use aurelia_core::{
-    AureliaCore, AureliaError, Compressor3, CoreParams, DEFAULT_HEAD_LEN, DitherProfile, HostSlots,
-    HybridNupcConvolver, LiveDspNode, ParametricEqBank, Replacement, SpareConvolvers, Stage, StereoDither,
-    build_nupc_plan, core_workspace_len,
+    AureliaCore, AureliaError, Compressor3, HostSlots, LiveDspNode, Replacement, SpareConvolvers, Stage, StereoDither,
+    core_workspace_len,
 };
 use aurelia_owned::{Borrower, Owned};
-use rtconv_simd::ConvError;
-use rtconv_simd::fft::{Backend as SimdBackend, FftSize};
 
 use crate::TimeLessFftBackend;
+
+mod command;
+mod meters;
+mod stereo_ir;
+
+pub use command::Command;
+use command::Retired;
+pub use meters::Meters;
+use meters::SharedMeters;
+pub use stereo_ir::StereoIr;
+use stereo_ir::spare_pair;
 
 /// Changes that can wait for the audio thread.
 const QUEUE: usize = 256;
 /// Block the convolver is partitioned for; longer and shorter blocks work too.
 const CONVOLVER_BLOCK: usize = 256;
 
-struct Pair<'a> {
-    left: HybridNupcConvolver<'a, TimeLessFftBackend>,
-    right: HybridNupcConvolver<'a, TimeLessFftBackend>,
-    /// The same responses again, for the convolver to be moved in the chain without dropping out.
-    spare_left: HybridNupcConvolver<'a, TimeLessFftBackend>,
-    spare_right: HybridNupcConvolver<'a, TimeLessFftBackend>,
-    scratch_l: &'a mut [f32],
-    scratch_r: &'a mut [f32],
-}
-
-/// The convolver pair and the core each live in memory they own ([`Owned`]).
-struct Convolvers;
-impl Borrower for Convolvers {
-    type At<'a> = Pair<'a>;
-}
-
+/// The core lives in memory it owns ([`Owned`]).
 struct Core;
 impl Borrower for Core {
     type At<'a> = AureliaCore<'a>;
@@ -56,211 +49,6 @@ impl Borrower for Core {
 /// The node with the bound of its type tied to the borrow, as [`HostSlots`] takes it.
 fn shorten<'a>(node: Option<&'a mut (dyn LiveDspNode + '_)>) -> Option<&'a mut dyn LiveDspNode> {
     node.map(|node| node as &mut dyn LiveDspNode)
-}
-
-/// The convolvers of a response that play as the spare: its second pair, or with `first` its first.
-fn spare_pair<'a>(pair: &'a mut Pair<'_>, first: bool) -> SpareConvolvers<'a> {
-    if first {
-        (&mut pair.left, &mut pair.right)
-    } else {
-        (&mut pair.spare_left, &mut pair.spare_right)
-    }
-}
-
-/// Where the loudest tap of either response sits: what a linear-phase filter delays by.
-fn main_delay(left: &[f32], right: &[f32]) -> usize {
-    let peak = |ir: &[f32]| {
-        ir.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
-            .map_or((0, 0.0), |(i, v)| (i, v.abs()))
-    };
-    let (a, b) = (peak(left), peak(right));
-    if a.1 >= b.1 { a.0 } else { b.0 }
-}
-
-/// A stereo impulse response, transformed and ready to play, with its own memory. Build it on any
-/// thread but the audio one (it allocates and runs FFTs) and send it to the engine. It holds two
-/// convolvers per channel, one of them in use only while the order of the chain changes.
-pub struct StereoIr {
-    pairs: Owned<Convolvers>,
-    warm_up: usize,
-}
-
-impl StereoIr {
-    /// Fails on an empty or non-finite response.
-    pub fn new(left: &[f32], right: &[f32]) -> Result<Self, ConvError> {
-        // Each convolver gets its own plans, for the transform sizes its partitions use; the
-        // sizing asks them which sizes they support.
-        let plans = |ir: &[f32]| -> Result<[TimeLessFftBackend; 2], ConvError> {
-            if let Some(index) = ir.iter().position(|c| !c.is_finite()) {
-                return Err(ConvError::NonFiniteCoefficient { index });
-            }
-            let mut sizes = Vec::new();
-            if ir.len() > DEFAULT_HEAD_LEN {
-                let plan = build_nupc_plan(ir.len(), DEFAULT_HEAD_LEN, CONVOLVER_BLOCK)?;
-                sizes.extend(
-                    plan.stages()
-                        .iter()
-                        .filter_map(|stage| FftSize::from_len(stage.fft_size).ok()),
-                );
-            }
-            Ok([
-                TimeLessFftBackend::for_sizes(&sizes),
-                TimeLessFftBackend::for_sizes(&sizes),
-            ])
-        };
-        let ([fft_left, spare_fft_left], [fft_right, spare_fft_right]) = (plans(left)?, plans(right)?);
-        let size = |ir: &[f32], fft| {
-            HybridNupcConvolver::memory_requirements(ir.len(), DEFAULT_HEAD_LEN, CONVOLVER_BLOCK, fft)
-                .map(|req| req.total_f32)
-        };
-        let (a, b) = (size(left, &fft_left)?, size(right, &fft_right)?);
-        let simd = SimdBackend::detect_or_baseline();
-        Owned::try_new(2 * (a + b + CONVOLVER_BLOCK), |memory| {
-            let (wa, rest) = memory.split_at_mut(a);
-            let (wb, rest) = rest.split_at_mut(b);
-            let (spare_a, rest) = rest.split_at_mut(a);
-            let (spare_b, rest) = rest.split_at_mut(b);
-            let (scratch_l, scratch_r) = rest.split_at_mut(CONVOLVER_BLOCK);
-            let build = |ir, workspace, fft| {
-                HybridNupcConvolver::prepare(ir, DEFAULT_HEAD_LEN, CONVOLVER_BLOCK, workspace, simd, fft)
-            };
-            Ok(Pair {
-                left: build(left, wa, fft_left)?,
-                right: build(right, wb, fft_right)?,
-                spare_left: build(left, spare_a, spare_fft_left)?,
-                spare_right: build(right, spare_b, spare_fft_right)?,
-                scratch_l,
-                scratch_r,
-            })
-        })
-        .map(|pairs| Self {
-            pairs,
-            warm_up: main_delay(left, right),
-        })
-    }
-}
-
-/// One change for the audio thread, applied before its next block. Values are checked by the stage
-/// that receives them, as by its setter: out of range is clamped, non-finite is ignored.
-#[non_exhaustive]
-pub enum Command {
-    /// Switches, post gain and stage order.
-    Params(CoreParams),
-    /// A bank designed with [`ParametricEqBank::configure_bands`] at the engine's sample rate.
-    Eq(Box<ParametricEqBank>),
-    /// A control of a stage's module: `index` into [`Stage::params`].
-    Param {
-        stage: Stage,
-        index: usize,
-        value: f32,
-    },
-    Leveler {
-        target_lufs: f32,
-        max_boost_db: f32,
-    },
-    /// Starts the loudness measurement over (a new track).
-    ResetLoudness,
-    /// Ceiling, release and lookahead can all be dragged without emptying the delay line: the
-    /// limiter's delay is fixed by the sample rate, and the lookahead only sets how fast the gain
-    /// comes down.
-    Limiter {
-        ceiling_db: f32,
-        release_ms: f32,
-        lookahead_ms: f32,
-    },
-    Dither {
-        bits: u32,
-        profile: DitherProfile,
-    },
-    /// Replaces (or removes) the convolver's response, crossfading from the old one to the new.
-    ImpulseResponse(Option<Box<StereoIr>>),
-    /// Replaces (or removes) the live node, the same way.
-    LiveNode(Option<Box<dyn LiveDspNode + Send>>),
-    /// A control of the live node, such as a Faust slider, by name. Sending it allocates the name.
-    LiveParam {
-        name: Box<str>,
-        value: f64,
-    },
-    /// A control of the live node by its index, see [`LiveDspNode::set_control_by_index`]: for
-    /// sliders being dragged, it allocates nowhere.
-    LiveParamByIndex {
-        index: usize,
-        value: f64,
-    },
-}
-
-/// What the engine is done with. Held only to be freed by the control thread.
-#[allow(dead_code)]
-enum Retired {
-    Eq(Box<ParametricEqBank>),
-    Ir(Box<StereoIr>),
-    Live(Box<dyn LiveDspNode + Send>),
-    Name(Box<str>),
-}
-
-/// Readings of the last block. New readings may be added: build one with `Meters::default()`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[non_exhaustive]
-pub struct Meters {
-    pub limiter_gain_reduction_db: f32,
-    /// Low, middle and high band, without makeup.
-    pub compressor_gain_db: [f32; 3],
-    pub leveler_gain_db: f32,
-    /// Loudness of the input, ahead of the leveler; minus infinity for silence.
-    pub momentary_lufs: f32,
-    pub short_term_lufs: f32,
-    pub integrated_lufs: f32,
-    /// Peak of the left and right output over the last block, in dBFS after the limiter and the
-    /// dither; minus infinity for silence.
-    pub peak_db: [f32; 2],
-}
-
-type SharedMeters = [AtomicU32; 10];
-
-impl Meters {
-    fn to_array(self) -> [f32; 10] {
-        let [a, b, c] = self.compressor_gain_db;
-        let [peak_left, peak_right] = self.peak_db;
-        [
-            self.limiter_gain_reduction_db,
-            a,
-            b,
-            c,
-            self.leveler_gain_db,
-            self.momentary_lufs,
-            self.short_term_lufs,
-            self.integrated_lufs,
-            peak_left,
-            peak_right,
-        ]
-    }
-
-    fn from_array(
-        [
-            gr,
-            a,
-            b,
-            c,
-            leveler,
-            momentary,
-            short_term,
-            integrated,
-            peak_left,
-            peak_right,
-        ]: [f32; 10],
-    ) -> Self {
-        Self {
-            limiter_gain_reduction_db: gr,
-            compressor_gain_db: [a, b, c],
-            leveler_gain_db: leveler,
-            momentary_lufs: momentary,
-            short_term_lufs: short_term,
-            integrated_lufs: integrated,
-            peak_db: [peak_left, peak_right],
-        }
-    }
 }
 
 /// The whole processor, owning all its memory. Move it to the audio thread and call
@@ -361,7 +149,7 @@ impl Engine {
         Self::try_new(fs).expect("sample rate outside 8 to 384 kHz")
     }
 
-    /// All stages off but the limiter, as [`CoreParams::default`]. Allocates: call it off the
+    /// All stages off but the limiter, as [`aurelia_core::CoreParams::default`]. Allocates: call it off the
     /// audio thread.
     ///
     /// # Errors

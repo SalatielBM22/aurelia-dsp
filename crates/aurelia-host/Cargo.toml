@@ -7,7 +7,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Lock-free host control plane, AureliaEq FIR synthesis (WLS QR, f64 DHT, Arbitrary Phase, Spectral Factorization), timeless-fft backend, and faust-rs live DSP."
+description = "Lock-free host control plane, AureliaEq FIR synthesis (WLS QR, f64 discrete Hilbert transform, Arbitrary Phase, Spectral Factorization), timeless-fft backend, and faust-rs live DSP."
 
 [features]
 default = ["faust"]

@@ -16,7 +16,10 @@ has its own root. What is not followed is listed, so nothing leaves the audit un
 For every function reached:
 1. zero calls to an allocator (`__rust_alloc`, `malloc`, `free`, ...), anywhere in it;
 2. zero panic edges inside a loop (`--check-hot-panics`): no instruction inside a backward
-   branch range `[target, branch]` calls a panic symbol or branches to a cold panic block;
+   branch range `[target, branch]` calls a panic symbol or branches to a cold panic block. Only a
+   genuine cycle is a loop: the target must reach the branch again in the control-flow graph,
+   where returns, unconditional jumps, traps and calls to a (noreturn) panic end a path. A jump
+   back into a block LLVM merged above, or one placed after a panic call, is not a loop;
 3. its stack frame (prologue `sub sp` / `stp ..., [sp, #-n]!` on AArch64, `sub $n, %rsp` on
    x86-64) is at most `--max-stack` bytes.
 
@@ -57,6 +60,8 @@ ALLOC_SYM_RE = re.compile(
     r"(__rust_alloc|__rust_dealloc|__rust_realloc|__rdl_alloc|alloc::raw_vec|handle_alloc_error"
     r"|alloc::alloc::|\bmalloc\b|\bcalloc\b|\brealloc\b|\bfree\b|posix_memalign)"
 )
+# No fall-through after these. The AArch64 and x86-64 mnemonics do not collide.
+TERMINATOR_RE = re.compile(r"^(?:retq?\b|b\s|br\s|brk\b|udf\b|jmpq?\s|ud2\b)")
 CONTROL_RE = re.compile(r"^(ret|b|b\.[a-z]+|bl|blr|br|cbn?z|tbn?z|jmpq?|j[a-z]+|callq?|ud2|brk|retq)\b")
 
 AARCH64_SUB_SP_RE = re.compile(r"^sub\s+sp,\s*sp,\s*#(?:0x([0-9a-fA-F]+)|(\d+))(?:,\s*lsl\s*#12)?")
@@ -101,11 +106,35 @@ def branch_target(insn: str) -> int | None:
     return int(m.group(1), 16) if m else None
 
 
+def falls_through(insn: str) -> bool:
+    # Only a call to a panic ends a path: an `adrp`/`lea` that names a panic location does not.
+    callee = call_target(insn)
+    return not TERMINATOR_RE.match(insn) and not (callee and PANIC_SYM_RE.search(callee))
+
+
 def backward_loops(insns: Insns) -> list[tuple[int, int]]:
-    loops = []
-    for addr, insn in insns:
+    """Backward branches `(target, branch)` whose target reaches the branch again: real cycles."""
+    index = {addr: i for i, (addr, _) in enumerate(insns)}
+    succ: list[list[int]] = []
+    for i, (_, insn) in enumerate(insns):
+        nxt = [i + 1] if i + 1 < len(insns) and falls_through(insn) else []
         target = branch_target(insn)
-        if target is not None and target < addr:
+        if target in index:
+            nxt.append(index[target])
+        succ.append(nxt)
+    loops = []
+    for i, (addr, insn) in enumerate(insns):
+        target = branch_target(insn)
+        if target is None or target >= addr or target not in index:
+            continue
+        seen = {index[target]}
+        stack = [index[target]]
+        while stack and i not in seen:
+            for j in succ[stack.pop()]:
+                if j not in seen:
+                    seen.add(j)
+                    stack.append(j)
+        if i in seen:
             loops.append((target, addr))
     return loops
 
@@ -273,6 +302,26 @@ def self_test() -> int:
     assert not errors and len(rows) == 1, (errors, rows)
     errors, _ = audit("", "x86_64", 2048, True)
     assert errors and "no aurelia_hotloop_" in errors[0], errors
+
+    # The jump back after the noreturn panic call closes no cycle, so the bounds check it spans is
+    # outside every loop; the real loop `[0x30008, 0x30010]` is panic-free.
+    merged = (
+        "0000000000030000 <asm_hotloops::aurelia_hotloop_gain>:\n"
+        "   30000: eb01001f     cmp x0, x1\n"
+        "   30004: 540000e2     b.hs 0x30020\n"
+        "   30008: 4e20cc00     fmla v0.4s, v1.4s, v2.4s\n"
+        "   3000c: f1000442     subs x2, x2, #0x1\n"
+        "   30010: 54ffffc1     b.ne 0x30008\n"
+        "   30014: d65f03c0     ret\n"
+        "   30020: 94000038     bl 0x30100 <core::panicking::panic_bounds_check::h0123456789abcdef>\n"
+        "   30024: 17fffff7     b 0x30000\n"
+    )
+    assert backward_loops(parse_objdump(merged)["asm_hotloops::aurelia_hotloop_gain"]) == [(0x30008, 0x30010)]
+    errors, _ = audit(merged, "aarch64", 2048, True)
+    assert not errors, errors
+    # A genuine back-edge over the same bounds check still fails.
+    errors, _ = audit(merged.replace("b.ne 0x30008", "b.ne 0x30000"), "aarch64", 2048, True)
+    assert len(errors) == 1 and "1 panic edge(s) inside a loop" in errors[0], errors
     print("check_asm: self-test PASS")
     return 0
 

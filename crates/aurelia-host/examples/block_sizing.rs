@@ -138,7 +138,10 @@ fn main() {
     );
     // Reverb and compressor twice, and the delay lines of the chain.
     println!("core workspace, all   : {:6} KiB", core_workspace_len(FS) * 4 / 1024);
-    println!("core state            : {:6} KiB", size_of::<AureliaCore>() / 1024);
+    println!(
+        "core state            : {:6.1} KiB",
+        size_of::<AureliaCore>() as f64 / 1024.0
+    );
 
     println!("\nOne stage at a time, 192 frames, mean load % of one core");
     let stages: [(&str, CoreParams, usize); 13] = [

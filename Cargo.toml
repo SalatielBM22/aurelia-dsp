@@ -18,7 +18,7 @@ authors = ["Salatiel Mangabeira Barbosa (SM Acoustics)"]
 
 [workspace.dependencies]
 fearless_simd = { version = "1.3.0", default-features = false, features = ["libm", "force_support_fallback"] }
-timeless-fft = { git = "https://github.com/SalatielBM22/TimeLessFFT", rev = "4aaecbb96f9a17e2dde1b1a0ea9e56cbd8722a23" }
+timeless-fft = { git = "https://github.com/SalatielBM22/TimeLessFFT", rev = "c469b48c01155dadc1a36c3ba58b97c7f9d5251b" }
 rtconv-simd = { git = "https://github.com/SM-Acoustics/rtconv-simd", rev = "853fc3d4514ba0d6777ad448e8f92b1080ea8ed4", default-features = false, features = ["nonuniform"] }
 libm = "0.2"
 rtrb = "0.4"

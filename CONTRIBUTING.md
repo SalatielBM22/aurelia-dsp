@@ -4,20 +4,20 @@ Thank you for considering contributing to **AureliaDSP**! Before opening a Pull 
 
 ## 1. Contributor License Agreement (CLA)
 
-All external Pull Requests require accepting the [AureliaDSP Contributor License Agreement (`CLA.md`)](./CLA.md). When you open a PR, the automated CLA check will prompt you to comment:
+All external Pull Requests require accepting the [AureliaDSP Contributor License Agreement (`CLA.md`)](./CLA.md): check this box of the Pull Request template in your PR description,
 
 ```text
-I have read the CLA Document and I hereby sign the CLA
+- [x] I have read CLA.md and I accept it for this contribution.
 ```
 
-You only need to sign once across all future Pull Requests to this repository.
+The `CLA` check (`.github/workflows/cla.yml`, read-only) fails until the box is checked, and runs again when you edit the description. The maintainer and bots are exempt.
 
 ## 2. License Hygiene
 
 AureliaDSP is licensed under **`AGPL-3.0-or-later`** (`Copyright 2026 Salatiel Mangabeira Barbosa (SM Acoustics)`).
 
 - **Compatible sources only:** do not copy, translate or adapt code whose license is incompatible with `AGPL-3.0-or-later`. Third-party work under a compatible license keeps its own `SPDX-FileCopyrightText` line and gets a row in [`THIRD_PARTY.md`](./THIRD_PARTY.md). Implementing algorithms from published papers and standards is welcome.
-- **No third-party trademarks** in code, documentation or commit messages (CI greps for them).
+- **No third-party trademarks** in code, documentation or commit messages, and no secrets, local paths, host names or private repository names (CI runs `scripts/check_hygiene.py`).
 - **Mandatory file headers:** every `.rs` and `.py` file begins with
 
 ```rust
@@ -35,7 +35,7 @@ See [`docs/ARCHITECTURE_AND_LIMITATIONS.md`](docs/ARCHITECTURE_AND_LIMITATIONS.m
 2. **`#![forbid(unsafe_code)]`** in every crate but `aurelia-owned`, the only `unsafe` code of the project (checked under Miri). The counting allocator of `aurelia-host/tests/realtime.rs` is the one other exception.
 3. **The audio thread never allocates, locks or blocks**: `AureliaCore::process_*`, `Engine::process` and every `DspModule::process`. `tests/realtime.rs` counts heap calls; `scripts/check_asm.py` audits the hot loops for allocator calls, panic edges and stack size.
 4. **Errors are values:** fallible functions of the core and the engine return `Result<_, AureliaError>` (`try_*`); the few that panic instead say so under `# Panics`.
-5. **Modularity:** no `.rs` file over 800 lines (aim for 200–550). New stages follow [`docs/ADDING_A_MODULE.md`](docs/ADDING_A_MODULE.md).
+5. **Modularity:** no `.rs` file under `src/` over 550 lines, and none anywhere over 600 (CI checks it). New stages follow [`docs/ADDING_A_MODULE.md`](docs/ADDING_A_MODULE.md).
 6. **Measured claims only:** a number in the docs comes from a test or a benchmark in the repository.
 
 ## 4. Verification Checklist Before Submitting a PR
@@ -43,6 +43,7 @@ See [`docs/ARCHITECTURE_AND_LIMITATIONS.md`](docs/ARCHITECTURE_AND_LIMITATIONS.m
 ```bash
 cargo fmt --all -- --check
 python3 scripts/check_headers.py
+python3 scripts/check_hygiene.py
 cargo clippy -p aurelia-core --no-default-features -- -D warnings
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
