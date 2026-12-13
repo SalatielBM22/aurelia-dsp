@@ -24,13 +24,22 @@ fn with_core<R>(fs: f64, f: impl FnOnce(&mut AureliaCore<'_>) -> R) -> R {
 }
 
 fn set(core: &mut AureliaCore<'_>, name: &str, value: f32) {
-    let index = Stage::Compressor.param_index(name).unwrap_or_else(|| panic!("no control {name}"));
+    let index = Stage::Compressor
+        .param_index(name)
+        .unwrap_or_else(|| panic!("no control {name}"));
     assert!(core.set_param(Stage::Compressor, index, value));
 }
 
 /// Every band at unity: only the splitting is left.
 fn neutral(core: &mut AureliaCore<'_>) {
-    for name in ["low ratio", "mid ratio", "high ratio", "low lift ratio", "mid lift ratio", "high lift ratio"] {
+    for name in [
+        "low ratio",
+        "mid ratio",
+        "high ratio",
+        "low lift ratio",
+        "mid lift ratio",
+        "high lift ratio",
+    ] {
         set(core, name, 1.0);
     }
 }
@@ -42,7 +51,9 @@ fn run(core: &mut AureliaCore<'_>, left: &mut [f32], right: &mut [f32], block: u
 }
 
 fn sine(hz: f64, amplitude: f64, len: usize) -> Vec<f32> {
-    (0..len).map(|i| (amplitude * (TAU * hz * i as f64 / FS).sin()) as f32).collect()
+    (0..len)
+        .map(|i| (amplitude * (TAU * hz * i as f64 / FS).sin()) as f32)
+        .collect()
 }
 
 /// Amplitude of the component at a whole number of hertz, over the last second.
@@ -63,12 +74,19 @@ fn db(ratio: f64) -> f64 {
 
 /// Largest second difference: where a click shows.
 fn roughness(signal: &[f32]) -> f32 {
-    signal.windows(3).fold(0.0, |m, w| m.max((w[2] - 2.0 * w[1] + w[0]).abs()))
+    signal
+        .windows(3)
+        .fold(0.0, |m, w| m.max((w[2] - 2.0 * w[1] + w[0]).abs()))
 }
 
 #[test]
 fn without_compression_the_frequency_mode_only_delays() {
-    for (fs, latency) in [(48_000.0, LATENCY), (44_100.0, LATENCY), (96_000.0, 2_560), (192_000.0, 5_120)] {
+    for (fs, latency) in [
+        (48_000.0, LATENCY),
+        (44_100.0, LATENCY),
+        (96_000.0, 2_560),
+        (192_000.0, 5_120),
+    ] {
         with_core(fs, |core| {
             neutral(core);
             set(core, "frequency domain", FREQUENCY);
@@ -87,7 +105,11 @@ fn without_compression_the_frequency_mode_only_delays() {
             let total = core.latency_samples();
             for n in 0..input.len() {
                 let expected = if n < total { 0.0 } else { input[n - total] };
-                assert!((left[n] - expected).abs() < 2e-6, "{fs}: sample {n}: {} vs {expected}", left[n]);
+                assert!(
+                    (left[n] - expected).abs() < 2e-6,
+                    "{fs}: sample {n}: {} vs {expected}",
+                    left[n]
+                );
             }
             assert_eq!(left, right);
         });
@@ -113,13 +135,28 @@ fn mid_band_gain(mode: f32, low: f32, high: f32, hz: f64) -> f64 {
 fn the_bands_change_where_the_crossovers_are_put() {
     // The frequency mode is sharp: an octave away from a crossover a band has all or nothing.
     for (low, high, expected) in [
-        (150.0, 4_000.0, [(50.0, 0.0), (300.0, 12.0), (2_000.0, 12.0), (8_000.0, 0.0)]),
-        (500.0, 2_000.0, [(50.0, 0.0), (250.0, 0.0), (1_000.0, 12.0), (4_000.0, 0.0)]),
-        (40.0, 16_000.0, [(200.0, 12.0), (1_000.0, 12.0), (8_000.0, 12.0), (22_000.0, 0.0)]),
+        (
+            150.0,
+            4_000.0,
+            [(50.0, 0.0), (300.0, 12.0), (2_000.0, 12.0), (8_000.0, 0.0)],
+        ),
+        (
+            500.0,
+            2_000.0,
+            [(50.0, 0.0), (250.0, 0.0), (1_000.0, 12.0), (4_000.0, 0.0)],
+        ),
+        (
+            40.0,
+            16_000.0,
+            [(200.0, 12.0), (1_000.0, 12.0), (8_000.0, 12.0), (22_000.0, 0.0)],
+        ),
     ] {
         for (hz, db) in expected {
             let got = mid_band_gain(FREQUENCY, low, high, hz);
-            assert!((got - db).abs() < 0.1, "frequency, {low}/{high} at {hz} Hz: {got:.2} dB");
+            assert!(
+                (got - db).abs() < 0.1,
+                "frequency, {low}/{high} at {hz} Hz: {got:.2} dB"
+            );
         }
     }
     // The time mode splits with first-order filters: soft, and exactly as they say.
@@ -136,7 +173,10 @@ fn the_bands_change_where_the_crossovers_are_put() {
             let extra = 10f64.powf(12.0 / 20.0) - 1.0;
             let wanted = db((1.0 + extra * (second.0 - first.0)).hypot(extra * (second.1 - first.1)));
             let got = mid_band_gain(TIME, low as f32, high as f32, hz);
-            assert!((got - wanted).abs() < 0.1, "time, {low}/{high} at {hz} Hz: {got:.2} against {wanted:.2} dB");
+            assert!(
+                (got - wanted).abs() < 0.1,
+                "time, {low}/{high} at {hz} Hz: {got:.2} against {wanted:.2} dB"
+            );
         }
     }
 }
@@ -163,14 +203,20 @@ fn the_frequency_detector_reads_true_levels_at_both_ends_of_the_spectrum() {
     for (band, hz) in [(0, 50.0), (1, 1_000.0), (2, 10_000.0), (2, 18_000.0)] {
         let (out, gain) = compressed(FREQUENCY, band, hz);
         // 18 dB over the threshold at 4:1 is 13.5 dB down.
-        assert!((out + 13.5).abs() < 0.5 && (gain + 13.5).abs() < 0.5, "{hz} Hz: {out:.2}, {gain:.2}");
+        assert!(
+            (out + 13.5).abs() < 0.5 && (gain + 13.5).abs() < 0.5,
+            "{hz} Hz: {out:.2}, {gain:.2}"
+        );
     }
 }
 
 #[test]
 fn both_domains_drive_the_band_alike() {
     let (time, frequency) = (compressed(TIME, 1, 1_000.0), compressed(FREQUENCY, 1, 1_000.0));
-    assert!((time.1 - frequency.1).abs() < 0.7, "time {time:?}, frequency {frequency:?}");
+    assert!(
+        (time.1 - frequency.1).abs() < 0.7,
+        "time {time:?}, frequency {frequency:?}"
+    );
     // The soft time crossovers leave part of the tone in bands that compress it less.
     assert!(time.0 > frequency.0, "time {time:?}, frequency {frequency:?}");
 }
@@ -191,7 +237,10 @@ fn moving_a_crossover_while_playing_does_not_click() {
             let before = roughness(&left[50_000..60_000]);
             let during = roughness(&left[60_000..70_000]);
             // Measured 1.22 with the ramp in the time domain, 13 with the filter moved at once.
-            assert!(during < 1.5 * before, "mode {mode}: {during} against {before} when steady");
+            assert!(
+                during < 1.5 * before,
+                "mode {mode}: {during} against {before} when steady"
+            );
             let (was, is) = (amplitude(&left[..60_000], 500.0), amplitude(&left, 500.0));
             assert!(is < 0.8 * was, "mode {mode}: {was} then {is}");
         });
@@ -205,13 +254,23 @@ fn a_domain_asked_for_during_a_change_is_taken_up_after_it() {
         let input = sine(1_000.0, 0.2, 48_000);
         let (mut left, mut right) = (input.clone(), input.clone());
         // To the frequency domain, back, and to it again before the second change is over.
-        for (from, to, mode) in [(0, 12_000, TIME), (12_000, 24_000, FREQUENCY), (24_000, 24_640, TIME), (24_640, 48_000, FREQUENCY)] {
+        for (from, to, mode) in [
+            (0, 12_000, TIME),
+            (12_000, 24_000, FREQUENCY),
+            (24_000, 24_640, TIME),
+            (24_640, 48_000, FREQUENCY),
+        ] {
             set(core, "frequency domain", mode);
             run(core, &mut left[from..to], &mut right[from..to], 64);
         }
         let late = core.latency_samples();
         for n in 36_000..input.len() {
-            assert!((left[n] - input[n - late]).abs() < 2e-6, "sample {n}: {} vs {}", left[n], input[n - late]);
+            assert!(
+                (left[n] - input[n - late]).abs() < 2e-6,
+                "sample {n}: {} vs {}",
+                left[n],
+                input[n - late]
+            );
         }
         assert_eq!(core.compressor.latency_samples(), LATENCY);
     });
@@ -283,7 +342,9 @@ fn a_jump_in_level_is_not_ducked_ahead_of_time_and_echoes_little() {
                 set(core, &format!("{name} lift ratio"), 1.0);
                 set(core, &format!("{name} ratio"), 4.0);
             }
-            let input: Vec<f32> = (0..60_000).map(|i| (if i < ONSET { 0.02 } else { 0.5 } * (TAU * hz * i as f64 / FS).sin()) as f32).collect();
+            let input: Vec<f32> = (0..60_000)
+                .map(|i| (if i < ONSET { 0.02 } else { 0.5 } * (TAU * hz * i as f64 / FS).sin()) as f32)
+                .collect();
             let (mut left, mut right) = (input.clone(), input.clone());
             run(core, &mut left, &mut right, 256);
             let late = core.latency_samples();
@@ -294,11 +355,19 @@ fn a_jump_in_level_is_not_ducked_ahead_of_time_and_echoes_little() {
                 db(f64::from(peak(&left[end - width + late..end + late])) / f64::from(peak(&input[end - width..end])))
             };
             for ahead in [1_536, 1_024, 512, 256] {
-                assert!(gain(ONSET - ahead).abs() < 0.5, "{hz} Hz, {ahead} samples ahead: {}", gain(ONSET - ahead));
+                assert!(
+                    gain(ONSET - ahead).abs() < 0.5,
+                    "{hz} Hz, {ahead} samples ahead: {}",
+                    gain(ONSET - ahead)
+                );
             }
             // Right up to the jump the frame smears some of it backwards.
             assert!((-0.5..4.0).contains(&gain(ONSET)), "{hz} Hz pre-echo: {}", gain(ONSET));
-            assert!((gain(ONSET + width + 960) + 12.0).abs() < 2.0, "{hz} Hz at 20 ms: {}", gain(ONSET + width + 960));
+            assert!(
+                (gain(ONSET + width + 960) + 12.0).abs() < 2.0,
+                "{hz} Hz at 20 ms: {}",
+                gain(ONSET + width + 960)
+            );
         });
     }
 }

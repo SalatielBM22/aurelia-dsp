@@ -7,23 +7,27 @@
 
 #![forbid(unsafe_code)]
 
-pub mod engine;
-pub mod eq_fir;
-#[cfg(feature = "faust")]
-pub mod faust_node;
-pub mod fft_backend;
-pub mod parsers;
-pub mod swap;
+mod fft;
+mod fir;
+mod runtime;
 
+// The modules keep the paths they had before the tree was split.
+pub use fft::timeless as fft_backend;
+pub use fir::{eq_fir, parsers};
+#[cfg(feature = "faust")]
+pub use runtime::faust_node;
+pub use runtime::{engine, state, swap};
+
+pub use aurelia_core::AureliaError;
 pub use engine::{Command, Controller, Engine, Meters, StereoIr};
 pub use eq_fir::{
-    ArbitraryPhaseSpec, EqPhaseMode, FirWindow, WlsError, WlsResourceEstimate, WlsSolution,
-    analytical_dht_fft_len, design_eq_arbitrary_phase_fir, design_eq_linear_phase_fir,
-    design_eq_minimum_phase_fir, design_eq_wls_fir,
+    ArbitraryPhaseSpec, EqPhaseMode, FirWindow, WlsError, WlsResourceEstimate, WlsSolution, analytical_dht_fft_len,
+    design_eq_arbitrary_phase_fir, design_eq_linear_phase_fir, design_eq_minimum_phase_fir, design_eq_wls_fir,
     estimate_wls_resources, fit_wls_type1_qr, spectral_factorize_minphase,
 };
 #[cfg(feature = "faust")]
 pub use faust_node::{FaustBackend, FaustError, FaustLiveNode, FaustParam};
 pub use fft_backend::TimeLessFftBackend;
 pub use parsers::{EqNode, design_minimum_phase_fir, parse_graphic_eq};
+pub use state::ChainState;
 pub use swap::AtomicCoreParams;

@@ -42,10 +42,19 @@ fn close(name: &str, got: f32, want: f32) {
 
 #[test]
 fn ebu_tech3341_signals_1_and_2() {
-    for (level, fs) in [(-23.0, 48_000.0), (-33.0, 48_000.0), (-23.0, 44_100.0), (-23.0, 96_000.0)] {
+    for (level, fs) in [
+        (-23.0, 48_000.0),
+        (-33.0, 48_000.0),
+        (-23.0, 44_100.0),
+        (-23.0, 96_000.0),
+    ] {
         let m = meter(fs, &[(level, 20.0)]);
         let want = level as f32;
-        close(&format!("Tech 3341 {level} dBFS at {fs} Hz, momentary"), m.momentary_lufs(), want);
+        close(
+            &format!("Tech 3341 {level} dBFS at {fs} Hz, momentary"),
+            m.momentary_lufs(),
+            want,
+        );
         close("  short-term", m.short_term_lufs(), want);
         close("  integrated", m.integrated_lufs(), want);
     }
@@ -55,7 +64,16 @@ fn ebu_tech3341_signals_1_and_2() {
 fn ebu_tech3341_signals_3_to_5_gating() {
     let case = |name, segments: &[(f64, f64)]| close(name, meter(FS, segments).integrated_lufs(), -23.0);
     case("Tech 3341 signal 3", &[(-36.0, 10.0), (-23.0, 60.0), (-36.0, 10.0)]);
-    case("Tech 3341 signal 4", &[(-72.0, 10.0), (-36.0, 10.0), (-23.0, 60.0), (-36.0, 10.0), (-72.0, 10.0)]);
+    case(
+        "Tech 3341 signal 4",
+        &[
+            (-72.0, 10.0),
+            (-36.0, 10.0),
+            (-23.0, 60.0),
+            (-36.0, 10.0),
+            (-72.0, 10.0),
+        ],
+    );
     case("Tech 3341 signal 5", &[(-26.0, 20.0), (-20.0, 20.1), (-26.0, 20.0)]);
 }
 
@@ -81,7 +99,9 @@ fn silence_reads_minus_infinity_and_reset_forgets() {
 }
 
 fn level(leveler: &mut Leveler, enabled: bool, input_db: f64, seconds: f64) -> f32 {
-    feed(FS, 1_000.0, &[(input_db, seconds)], |l, r| leveler.process_in_place(l, r, enabled));
+    feed(FS, 1_000.0, &[(input_db, seconds)], |l, r| {
+        leveler.process_in_place(l, r, enabled)
+    });
     leveler.gain_db()
 }
 
@@ -108,7 +128,10 @@ fn the_leveler_holds_its_gain_through_a_pause_and_caps_the_boost() {
     lv.set_params(-16.0, 12.0);
     let before = level(&mut lv, true, -24.0, 20.0);
     let after = level(&mut lv, true, -300.0, 10.0);
-    assert!((after - before).abs() < 0.5, "pause moved the gain from {before} to {after}");
+    assert!(
+        (after - before).abs() < 0.5,
+        "pause moved the gain from {before} to {after}"
+    );
 }
 
 #[test]

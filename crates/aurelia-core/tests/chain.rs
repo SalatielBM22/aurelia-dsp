@@ -6,8 +6,8 @@
 #![forbid(unsafe_code)]
 
 use aurelia_core::{
-    AureliaCore, ChainOrder, CoreParams, EqBand, HybridNupcConvolver, LiveDspNode, STAGE_COUNT,
-    Stage, StageSet, TruePeakLimiter, core_workspace_len,
+    AureliaCore, ChainOrder, CoreParams, EqBand, HostSlots, HybridNupcConvolver, LiveDspNode, STAGE_COUNT,
+    SpareConvolvers, Stage, StageSet, TruePeakLimiter, core_workspace_len,
 };
 use rtconv_simd::fft::{Backend as SimdBackend, MicroFft};
 
@@ -93,21 +93,11 @@ fn run_block<'w>(
     right: &mut [f32],
 ) {
     let (mut tl, mut tr) = ([0.0f32; 64], [0.0f32; 64]);
-    core.process_f32_planar(
-        left,
-        right,
-        Some((ca, cb, &mut tl[..], &mut tr[..])),
-        Some(&mut Bend),
-    );
+    core.process_f32_planar(left, right, Some((ca, cb, &mut tl[..], &mut tr[..])), Some(&mut Bend));
 }
 
 /// Left output when `order` is requested from the start and `changes` at the given frames.
-fn render(
-    block: usize,
-    order: ChainOrder,
-    changes: &[(usize, ChainOrder)],
-    tweak: fn(&mut CoreParams),
-) -> Vec<f32> {
+fn render(block: usize, order: ChainOrder, changes: &[(usize, ChainOrder)], tweak: fn(&mut CoreParams)) -> Vec<f32> {
     with_rig(|core, ca, cb| {
         let (mut left, mut right) = signal();
         let mut at = 0;
@@ -124,10 +114,7 @@ fn render(
 }
 
 fn largest_step(y: &[f32]) -> f32 {
-    y[2_000..]
-        .windows(2)
-        .map(|w| (w[1] - w[0]).abs())
-        .fold(0.0, f32::max)
+    y[2_000..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max)
 }
 
 fn reversed() -> ChainOrder {
@@ -136,11 +123,7 @@ fn reversed() -> ChainOrder {
     ChainOrder::new(stages).unwrap()
 }
 
-fn permutations(
-    stages: &mut [Stage; STAGE_COUNT],
-    k: usize,
-    out: &mut Vec<[Stage; STAGE_COUNT]>,
-) {
+fn permutations(stages: &mut [Stage; STAGE_COUNT], k: usize, out: &mut Vec<[Stage; STAGE_COUNT]>) {
     if k == stages.len() {
         out.push(*stages);
         return;
@@ -157,7 +140,17 @@ fn the_default_order_is_the_documented_one() {
     use Stage::*;
     assert_eq!(
         CoreParams::default().order.stages(),
-        &[Saturator, Eq, Convolver, Live, VirtualBass, Crossfeed, Widener, Reverb, Compressor]
+        &[
+            Saturator,
+            Eq,
+            Convolver,
+            Live,
+            VirtualBass,
+            Crossfeed,
+            Widener,
+            Reverb,
+            Compressor
+        ]
     );
 }
 
@@ -171,7 +164,12 @@ fn every_permutation_round_trips_and_duplicates_are_rejected() {
         assert_eq!(ChainOrder::from_bits(order.to_bits()), Some(order));
     }
     assert!(ChainOrder::new([Stage::Eq; STAGE_COUNT]).is_none());
-    for bad in [0, u64::MAX, 0x0888_8888, ChainOrder::default().to_bits() | (1 << (4 * STAGE_COUNT))] {
+    for bad in [
+        0,
+        u64::MAX,
+        0x0888_8888,
+        ChainOrder::default().to_bits() | (1 << (4 * STAGE_COUNT)),
+    ] {
         assert_eq!(ChainOrder::from_bits(bad), None, "{bad:#x}");
     }
 }
@@ -182,11 +180,31 @@ fn moved_drags_one_stage_and_keeps_the_others_in_order() {
     let d = ChainOrder::default();
     assert_eq!(
         d.moved(7, 0).stages(),
-        &[Reverb, Saturator, Eq, Convolver, Live, VirtualBass, Crossfeed, Widener, Compressor]
+        &[
+            Reverb,
+            Saturator,
+            Eq,
+            Convolver,
+            Live,
+            VirtualBass,
+            Crossfeed,
+            Widener,
+            Compressor
+        ]
     );
     assert_eq!(
         d.moved(0, 2).stages(),
-        &[Eq, Convolver, Saturator, Live, VirtualBass, Crossfeed, Widener, Reverb, Compressor]
+        &[
+            Eq,
+            Convolver,
+            Saturator,
+            Live,
+            VirtualBass,
+            Crossfeed,
+            Widener,
+            Reverb,
+            Compressor
+        ]
     );
     assert_eq!(d.moved(9, 0), d);
     for from in 0..STAGE_COUNT {
@@ -245,22 +263,43 @@ fn the_engine_matches_the_stages_applied_by_hand_in_that_order() {
         assert_eq!(engine[late..], by_hand[..LEN - late], "{order:?}");
         outputs.push(engine);
     }
-    assert!(outputs.windows(2).all(|w| w[0] != w[1]), "orders must be audibly different");
+    assert!(
+        outputs.windows(2).all(|w| w[0] != w[1]),
+        "orders must be audibly different"
+    );
 }
 
 /// Like [`render`], with a second pair of convolvers if `spares`, and only `stages` on.
 fn dragged(stages: &[Stage], spares: bool, at: usize, to: ChainOrder) -> Vec<f32> {
     // Twice the signal, so that a level is heard that a missing convolver would not give.
-    let ir: Vec<f32> = (0..256).map(|i| if i == 0 { 1.6 } else if i == 100 { 0.5 } else { 0.0 }).collect();
+    let ir: Vec<f32> = (0..256)
+        .map(|i| {
+            if i == 0 {
+                1.6
+            } else if i == 100 {
+                0.5
+            } else {
+                0.0
+            }
+        })
+        .collect();
     let simd = SimdBackend::detect_or_baseline();
     let req = Conv::memory_requirements(ir.len(), 64, 64, &MicroFft).unwrap();
     let mut memory: Vec<Vec<f32>> = (0..4).map(|_| vec![0.0; req.total_f32]).collect();
-    let mut convolvers: Vec<Conv<'_>> =
-        memory.iter_mut().map(|w| Conv::prepare(&ir, 64, 64, w, simd, MicroFft).unwrap()).collect();
-    let [ca, cb, sa, sb] = convolvers.as_mut_slice() else { unreachable!() };
+    let mut convolvers: Vec<Conv<'_>> = memory
+        .iter_mut()
+        .map(|w| Conv::prepare(&ir, 64, 64, w, simd, MicroFft).unwrap())
+        .collect();
+    let [ca, cb, sa, sb] = convolvers.as_mut_slice() else {
+        unreachable!()
+    };
     let mut ws = vec![0.0; core_workspace_len(FS)];
     let mut core = AureliaCore::prepare(FS, &mut ws).unwrap();
-    core.params = CoreParams { stages: StageSet::of(stages), limiter_enabled: false, ..CoreParams::default() };
+    core.params = CoreParams {
+        stages: StageSet::of(stages),
+        limiter_enabled: false,
+        ..CoreParams::default()
+    };
     core.widener.configure(FS, 1.4, 120.0);
     let (mut left, mut right) = signal();
     let (mut tl, mut tr) = ([0.0f32; 64], [0.0f32; 64]);
@@ -268,17 +307,29 @@ fn dragged(stages: &[Stage], spares: bool, at: usize, to: ChainOrder) -> Vec<f32
         if i * 64 >= at {
             core.params.order = to;
         }
-        let pair = Some((&mut *ca, &mut *cb, &mut tl[..], &mut tr[..]));
-        let spare = spares.then_some((&mut *sa, &mut *sb));
-        core.process_with_spares(l, r, pair, spare, Some(&mut Bend), None, &MicroFft);
+        let spare: SpareConvolvers = (&mut *sa, &mut *sb);
+        let slots = HostSlots {
+            convolver: Some((&mut *ca, &mut *cb, &mut tl[..], &mut tr[..])),
+            spare_convolver: spares.then_some(spare),
+            live: Some(&mut Bend),
+            ..HostSlots::with_fft(&MicroFft)
+        };
+        core.process_with_spares(l, r, slots);
     }
     left
 }
 
 /// Largest second difference past the start, and the smallest peak over a period of the tone.
 fn heard(y: &[f32]) -> (f32, f32) {
-    let rough = y[4_000..].windows(3).fold(0.0f32, |m, w| m.max((w[2] - 2.0 * w[1] + w[0]).abs()));
-    let weakest = y[4_000..].as_chunks::<240>().0.iter().map(|p| p.iter().fold(0.0f32, |m, v| m.max(v.abs()))).fold(f32::MAX, f32::min);
+    let rough = y[4_000..]
+        .windows(3)
+        .fold(0.0f32, |m, w| m.max((w[2] - 2.0 * w[1] + w[0]).abs()));
+    let weakest = y[4_000..]
+        .as_chunks::<240>()
+        .0
+        .iter()
+        .map(|p| p.iter().fold(0.0f32, |m, v| m.max(v.abs())))
+        .fold(f32::MAX, f32::min);
     (rough, weakest)
 }
 
@@ -287,22 +338,31 @@ fn the_convolver_moves_without_dropping_out_when_it_has_a_second_instance() {
     let stages = [Stage::Convolver, Stage::Widener];
     // The convolver goes past the widener, and its echo would replay a splice in its input.
     let (a, b) = (ChainOrder::default(), ChainOrder::default().moved(2, 7));
-    let steady = [heard(&dragged(&stages, true, LEN, b)), heard(&dragged(&stages, true, 0, b))];
+    let steady = [
+        heard(&dragged(&stages, true, LEN, b)),
+        heard(&dragged(&stages, true, 0, b)),
+    ];
     let (rough, weakest) = heard(&dragged(&stages, true, 4_800, b));
     let (limit, level) = (steady[0].0.max(steady[1].0), steady[0].1.min(steady[1].1));
-    assert!(rough < 1.3 * limit, "second difference {rough} against {limit} when steady");
+    assert!(
+        rough < 1.3 * limit,
+        "second difference {rough} against {limit} when steady"
+    );
     assert!(weakest > 0.9 * level, "level {weakest} against {level} when steady");
     // With a single instance it steps aside for a moment instead, still without a click.
     let alone = dragged(&stages, false, 4_800, b);
-    assert!(heard(&alone).0 < 1.3 * limit, "second difference {} when stepping aside", heard(&alone).0);
+    assert!(
+        heard(&alone).0 < 1.3 * limit,
+        "second difference {} when stepping aside",
+        heard(&alone).0
+    );
     assert!(a != b);
 }
 
 #[test]
 fn reordering_everything_while_playing_does_not_click() {
     let (a, b) = (ChainOrder::default(), reversed());
-    let steady = largest_step(&render(64, a, &[], |_| {}))
-        .max(largest_step(&render(64, b, &[], |_| {})));
+    let steady = largest_step(&render(64, a, &[], |_| {})).max(largest_step(&render(64, b, &[], |_| {})));
     let changed = render(64, a, &[(4_800, b)], |_| {});
     let step = largest_step(&changed);
     assert!(step < 1.3 * steady, "step {step} against {steady} when steady");

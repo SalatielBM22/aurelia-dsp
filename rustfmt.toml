@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Salatiel Mangabeira Barbosa (SM Acoustics)
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+edition = "2024"
+max_width = 120

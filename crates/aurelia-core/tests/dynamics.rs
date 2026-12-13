@@ -11,7 +11,9 @@ const FS: f64 = 48_000.0;
 
 fn tone(freq: f64, level_db: f64, n: usize) -> Vec<f32> {
     let amp = 10f64.powf(level_db / 20.0);
-    (0..n).map(|i| (amp * (core::f64::consts::TAU * freq * i as f64 / FS).sin()) as f32).collect()
+    (0..n)
+        .map(|i| (amp * (core::f64::consts::TAU * freq * i as f64 / FS).sin()) as f32)
+        .collect()
 }
 
 fn level_db(x: &[f32]) -> f64 {
@@ -67,13 +69,16 @@ fn loud_tones_come_down_and_quiet_ones_up_by_the_ratio() {
     let mut ws = vec![0.0; compressor_workspace_len(FS)];
     let mut c = Compressor3::prepare(FS, &mut ws).unwrap();
     every_band(&mut c, NEUTRAL);
-    c.set_band(1, CompressorBand {
-        threshold_db: -30.0,
-        ratio: 4.0,
-        lift_below_db: -45.0,
-        lift_ratio: 2.0,
-        makeup_db: 0.0,
-    });
+    c.set_band(
+        1,
+        CompressorBand {
+            threshold_db: -30.0,
+            ratio: 4.0,
+            lift_below_db: -45.0,
+            lift_ratio: 2.0,
+            makeup_db: 0.0,
+        },
+    );
     // The split leaks into the neutral bands, so the whole-signal change is smaller than the
     // middle band's gain; bounds below allow for that.
     let loud = settled(&mut c, 700.0, -6.0);
@@ -93,7 +98,14 @@ fn loud_tones_come_down_and_quiet_ones_up_by_the_ratio() {
 fn nothing_below_the_floor_is_lifted() {
     let mut ws = vec![0.0; compressor_workspace_len(FS)];
     let mut c = Compressor3::prepare(FS, &mut ws).unwrap();
-    every_band(&mut c, CompressorBand { lift_below_db: -40.0, lift_ratio: 10.0, ..NEUTRAL });
+    every_band(
+        &mut c,
+        CompressorBand {
+            lift_below_db: -40.0,
+            lift_ratio: 10.0,
+            ..NEUTRAL
+        },
+    );
     for input in [-80.0, -100.0] {
         let out = settled(&mut c, 700.0, input);
         assert!((out - input).abs() < 0.01, "{input} dB came out at {out}");
@@ -106,7 +118,14 @@ fn nothing_below_the_floor_is_lifted() {
 fn the_gain_attacks_fast_and_releases_slowly() {
     let mut ws = vec![0.0; compressor_workspace_len(FS)];
     let mut c = Compressor3::prepare(FS, &mut ws).unwrap();
-    every_band(&mut c, CompressorBand { threshold_db: -30.0, ratio: 4.0, ..NEUTRAL });
+    every_band(
+        &mut c,
+        CompressorBand {
+            threshold_db: -30.0,
+            ratio: 4.0,
+            ..NEUTRAL
+        },
+    );
     c.set_times(5.0, 200.0);
     let mut run = |level: f64, ms: f64| {
         let mut l = tone(700.0, level, (FS * ms / 1000.0) as usize);
@@ -128,5 +147,9 @@ fn the_gain_attacks_fast_and_releases_slowly() {
     let mut quiet = vec![0.0f32; 2_400];
     let mut quiet_r = quiet.clone();
     c.process_in_place(&mut quiet, &mut quiet_r);
-    assert!(c.gain_db(1) < 0.5 * early, "release must be slow: {} after 50 ms of silence", c.gain_db(1));
+    assert!(
+        c.gain_db(1) < 0.5 * early,
+        "release must be slow: {} after 50 ms of silence",
+        c.gain_db(1)
+    );
 }

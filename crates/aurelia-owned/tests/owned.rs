@@ -36,7 +36,10 @@ fn the_memory_starts_zeroed_and_keeps_what_is_written() {
         h.low[3] = 1.5;
         h.high[0] = -2.0;
     });
-    assert_eq!(owned.with(|h| (h.low[3], h.high[0], h.low.len(), h.high.len())), (1.5, -2.0, 4, 4));
+    assert_eq!(
+        owned.with(|h| (h.low[3], h.high[0], h.low.len(), h.high.len())),
+        (1.5, -2.0, 4, 4)
+    );
 }
 
 #[test]

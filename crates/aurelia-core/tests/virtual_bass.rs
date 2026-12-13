@@ -13,7 +13,12 @@ const FS: f64 = 48_000.0;
 /// Two seconds of the given tones through the module; the first second is settling.
 fn render(bass: &mut VirtualBass, tones: &[(f64, f64)]) -> Vec<f32> {
     let mut left: Vec<f32> = (0..96_000)
-        .map(|i| tones.iter().map(|&(hz, a)| a * (TAU * hz * i as f64 / FS).sin()).sum::<f64>() as f32)
+        .map(|i| {
+            tones
+                .iter()
+                .map(|&(hz, a)| a * (TAU * hz * i as f64 / FS).sin())
+                .sum::<f64>() as f32
+        })
         .collect();
     let mut right = left.clone();
     for (l, r) in left.chunks_mut(64).zip(right.chunks_mut(64)) {
@@ -60,7 +65,11 @@ fn a_bass_tone_gains_harmonics_two_to_five_at_the_asked_slope() {
     // The fundamental is untouched and nothing else is added.
     assert!(db(amplitude(&out, 100.0) / 0.25).abs() < 0.1);
     for hz in [50.0, 150.0, 700.0, 900.0] {
-        assert!(db(amplitude(&out, hz) / source) < -60.0, "{hz} Hz: {:.1} dB", db(amplitude(&out, hz) / source));
+        assert!(
+            db(amplitude(&out, hz) / source) < -60.0,
+            "{hz} Hz: {:.1} dB",
+            db(amplitude(&out, hz) / source)
+        );
     }
 }
 
@@ -83,7 +92,11 @@ fn the_original_bass_can_be_taken_away() {
     bass.set_params(120.0, 0.0, 6.0, 1.0);
     let out = render(&mut bass, &[(60.0, 0.25)]);
     // Fourth-order high pass an octave below its cutoff: -24.6 dB.
-    assert!((db(amplitude(&out, 60.0) / 0.25) + 24.6).abs() < 0.5, "{:.1} dB", db(amplitude(&out, 60.0) / 0.25));
+    assert!(
+        (db(amplitude(&out, 60.0) / 0.25) + 24.6).abs() < 0.5,
+        "{:.1} dB",
+        db(amplitude(&out, 60.0) / 0.25)
+    );
     assert!(db(amplitude(&out, 180.0) / 0.25) > -14.0);
 }
 
@@ -93,7 +106,11 @@ fn what_is_above_the_cutoff_passes() {
     assert!(db(amplitude(&out, 1_000.0) / 0.5).abs() < 0.05);
     let power: f64 = out.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / out.len() as f64;
     let residual = power - amplitude(&out, 1_000.0).powi(2) / 2.0;
-    assert!(residual / power < 1e-6, "{:.1} dB of the output is not the tone", 10.0 * (residual / power).log10());
+    assert!(
+        residual / power < 1e-6,
+        "{:.1} dB of the output is not the tone",
+        10.0 * (residual / power).log10()
+    );
 }
 
 #[test]
@@ -112,7 +129,10 @@ fn notes_far_apart_barely_intermodulate() {
             }
         }
         let ratio = 10.0 * (others / harmonics).log10();
-        assert!(ratio < limit, "{a} + {b} Hz: other tones {ratio:.1} dB against the harmonics");
+        assert!(
+            ratio < limit,
+            "{a} + {b} Hz: other tones {ratio:.1} dB against the harmonics"
+        );
     }
 }
 
@@ -139,7 +159,13 @@ fn silence_stays_silent_and_a_note_ends_when_it_ends() {
     bass.process_in_place(&mut left, &mut right);
     assert!(left.iter().chain(&right).all(|&x| x == 0.0));
     let mut left: Vec<f32> = (0..48_000)
-        .map(|i| if i < 9_600 { (0.5 * (TAU * 60.0 * i as f64 / FS).sin()) as f32 } else { 0.0 })
+        .map(|i| {
+            if i < 9_600 {
+                (0.5 * (TAU * 60.0 * i as f64 / FS).sin()) as f32
+            } else {
+                0.0
+            }
+        })
         .collect();
     let mut right = left.clone();
     bass.process_in_place(&mut left, &mut right);

@@ -4,7 +4,9 @@ For whoever builds the Android app (Kotlin and/or Slint). State: 2026-12-07, wit
 
 **If you built against the previous `main`:** the per-stage `*_enabled` booleans of `CoreParams` became `stages: StageSet`; there are nine stages instead of seven, so saved order words are rejected and have to be rebuilt; drive the audio through `Engine`/`Controller` (below) instead of `AureliaCore` and `AtomicCoreParams`.
 
-**Changed in the next one:** no change of order, switch, response or program leaves a hole any more, and the latency moves only with the compressor's domain and with the delay built into a response (below). `Engine::try_new` refuses a sample rate outside 8–384 kHz (`Engine::new` panics on it); `Meters` gained the output peaks; `RtFftBackend` became `TimeLessFftBackend`. Code on `AureliaCore` itself: size the memory with `core_workspace_len`, `dip`/`dip_remaining` gave way to `replace`/`replacing`, and `process_with_spares` takes the FFT engine for the compressor as its last argument.
+**Changed in PR #10:** errors are one enum, `AureliaError`. `Engine::try_new` returns `Result<_, AureliaError>` (it was an `Option`); `Controller::try_send` hands a command back with the reason (`QueueFull`, `EngineDisconnected`, or for a `Param` the stage does not have or a non-finite value, `UnknownStageParam` / `NonFiniteParam`), and `send` still works as before. `Command` and `Meters` are `#[non_exhaustive]`: match `Command` with a `_` arm and build `Meters` from `Meters::default()`. New: `Command::LiveParamByIndex` for Faust sliders and `ChainState` for presets and for restoring everything after a change of sample rate (below). Code on `AureliaCore` itself: `process_with_spares` takes one `HostSlots` instead of seven arguments. Module paths are unchanged.
+
+**Changed in PR #9:** no change of order, switch, response or program leaves a hole any more, and the latency moves only with the compressor's domain and with the delay built into a response (below). `Engine::try_new` refuses a sample rate outside 8–384 kHz (`Engine::new` panics on it); `Meters` gained the output peaks; `RtFftBackend` became `TimeLessFftBackend`. Code on `AureliaCore` itself: size the memory with `core_workspace_len`, `dip`/`dip_remaining` gave way to `replace`/`replacing`, and `process_with_spares` takes the FFT engine for the compressor as its last argument.
 
 ## What exists and what does not
 
@@ -18,13 +20,13 @@ For whoever builds the Android app (Kotlin and/or Slint). State: 2026-12-07, wit
 
 ## Threading
 
-`Engine::new(sample_rate)` returns two halves. Both own all their memory, so they can be stored behind a JNI handle.
+`Engine::try_new(sample_rate)` returns two halves (`Engine::new` is the same, panicking on a rate outside 8–384 kHz). Both own all their memory, so they can be stored behind a JNI handle.
 
 - `Engine`: move it to the audio thread; call `process(&mut left, &mut right)` with planar `f32` blocks of any length. It never locks or allocates.
 - `Controller`: keep it on **one** thread (the UI's, or a worker). `send(Command)` queues a change for the next block; `meters()` reads the last block.
 
 ```rust
-let (mut engine, mut control) = Engine::new(48_000.0);
+let (mut engine, mut control) = Engine::try_new(48_000.0)?;
 
 // control thread
 let params = CoreParams { stages: StageSet::of(&[Stage::Eq, Stage::Reverb]), ..CoreParams::default() };
@@ -43,7 +45,7 @@ loop {
 }
 ```
 
-- `send` returns the command when the queue (256) is full, which means the audio thread is not running. Keep the last value and send it again.
+- `send` returns the command when the queue (256) is full, which means the audio thread is not running. Keep the last value and send it again. `try_send` says why as well, an `AureliaError`.
 - Build `StereoIr::new(&left_ir, &right_ir)` and `FaustLiveNode` off the audio thread; both allocate. A Faust program compiles in milliseconds, so use a worker if the UI must not stall.
 - Replaced responses and programs are freed inside `send` (or `collect()`), never on the audio thread.
 - Replacing an impulse response or a program while its stage plays crossfades from the old one to the new, without a hole. The new one starts empty, so its tail builds up again.
@@ -56,7 +58,7 @@ loop {
 | Any other control of a stage | `Param { stage, index, value }` |
 | Leveler, loudness reset | `Leveler`, `ResetLoudness` |
 | Limiter, dither | `Limiter`, `Dither` |
-| Impulse response, live program, its sliders | `ImpulseResponse`, `LiveNode`, `LiveParam { name, value }` |
+| Impulse response, live program, its sliders | `ImpulseResponse`, `LiveNode`, `LiveParamByIndex { index, value }` (index into `FaustLiveNode::controls()`; nothing allocated, use it while dragging), `LiveParam { name, value }` |
 
 ## The strip: input on top, output at the bottom
 
@@ -64,7 +66,7 @@ loop {
 - Pinned at the top, not draggable: the leveler (`leveler_enabled`).
 - Pinned at the bottom, not draggable: post gain + limiter, then dither.
 - Drag and drop: `params.order = params.order.moved(from, to)` with positions `0..STAGE_COUNT`.
-- Presets: save the order as a list of `stage.name()` and each control by stage and parameter name; rebuild the order with `ChainOrder::new`. Positions and indices change when modules or controls are added, so do not store them (nor the `u64` of `ChainOrder::to_bits()`, which holds positions).
+- Presets: keep a `ChainState` beside the controller and change it as you send (`state.params`, `state.set_value(stage, index, value)`, `state.eq_bands`, the leveler, limiter and dither fields). `state.to_string()` is the preset text, saved by `stage.name()` and parameter name; `text.parse::<ChainState>()?` reads it back, skipping what it does not know; `state.apply_to(&mut control)?` sends all of it, for instance to a new `Engine` after the device changed the sample rate (the EQ is designed again at the new rate). Do not store positions or indices yourself (nor the `u64` of `ChainOrder::to_bits()`): they change when modules or controls are added.
 - **A drag is heard as a crossfade, never as a hole or a click.** The old order keeps playing while the new one fills up beside it, then one turns into the other: about 20 ms, or 47 ms when the dragged stretch includes the compressor. A drag made during another is taken up after it. The convolver and Faust programs move the same way (the engine keeps a second instance of each, so an impulse response takes twice its memory); their tails start again.
 - A switch crossfades that stage alone over 10 ms; the others do not notice. Switching on, the stage first fills up unheard (10 ms, plus its delay and, for a linear-phase impulse response, the delay built into it), then fades in. It starts empty, so a reverb or convolver builds its tail again.
 - Switches are `params.stages`: `params.stages.set(Stage::Reverb, true)`.

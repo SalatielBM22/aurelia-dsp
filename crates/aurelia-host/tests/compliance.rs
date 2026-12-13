@@ -8,11 +8,10 @@
 
 use core::f64::consts::TAU;
 
-use aurelia_core::{ChainOrder, CoreParams, HybridNupcConvolver, LiveDspNode, STAGE_COUNT, StageSet,
-};
+use aurelia_core::{ChainOrder, CoreParams, HybridNupcConvolver, LiveDspNode, STAGE_COUNT, StageSet};
 use aurelia_host::{
-    AtomicCoreParams, FaustBackend, FaustLiveNode, TimeLessFftBackend, design_minimum_phase_fir,
-    parse_graphic_eq, spectral_factorize_minphase,
+    AtomicCoreParams, FaustBackend, FaustLiveNode, TimeLessFftBackend, design_minimum_phase_fir, parse_graphic_eq,
+    spectral_factorize_minphase,
 };
 use rtconv_simd::fft::{Backend as SimdBackend, FftEngine, FftSize};
 
@@ -62,7 +61,10 @@ fn fft_backend_matches_an_f64_dft_at_every_size() {
         let energy: f64 = x.iter().map(|&v| f64::from(v).powi(2)).sum();
         let (forward, roundtrip) = (db(error / power), db(round / energy));
         println!("timeless-fft N={n}: forward {forward:.1} dB, roundtrip {roundtrip:.1} dB relative error");
-        assert!(forward < -130.0 && roundtrip < -125.0, "N={n}: {forward:.1}/{roundtrip:.1} dB");
+        assert!(
+            forward < -130.0 && roundtrip < -125.0,
+            "N={n}: {forward:.1}/{roundtrip:.1} dB"
+        );
     }
 }
 
@@ -76,15 +78,20 @@ fn timeless_fft_convolver_matches_f64_direct_convolution() {
             .map(|(i, v)| 0.05 * v * (-(i as f32) / (len as f32 / 4.0)).exp())
             .collect();
         let oracle: Vec<f64> = (0..x.len())
-            .map(|n| ir.iter().take(n + 1).enumerate().map(|(k, &h)| f64::from(h) * f64::from(x[n - k])).sum())
+            .map(|n| {
+                ir.iter()
+                    .take(n + 1)
+                    .enumerate()
+                    .map(|(k, &h)| f64::from(h) * f64::from(x[n - k]))
+                    .sum()
+            })
             .collect();
         for block in [1usize, 64, 480, 4096] {
             let fft = TimeLessFftBackend::new();
             let req = HybridNupcConvolver::memory_requirements(len, 64, 4096, &fft).unwrap();
             let mut ws = vec![0.0; req.total_f32];
             let mut c =
-                HybridNupcConvolver::prepare(&ir, 64, 4096, &mut ws, SimdBackend::detect_or_baseline(), fft)
-                    .unwrap();
+                HybridNupcConvolver::prepare(&ir, 64, 4096, &mut ws, SimdBackend::detect_or_baseline(), fft).unwrap();
             let mut y = vec![0.0f32; x.len()];
             for (a, b) in x.chunks(block).zip(y.chunks_mut(block)) {
                 c.process_block(a, b).unwrap();
@@ -101,7 +108,9 @@ fn timeless_fft_convolver_matches_f64_direct_convolution() {
 // ---------------------------------------------------------------- spectral factorization
 
 fn autocorrelation(h: &[f64]) -> Vec<f64> {
-    (0..h.len()).map(|k| h.iter().zip(&h[k..]).map(|(a, b)| a * b).sum()).collect()
+    (0..h.len())
+        .map(|k| h.iter().zip(&h[k..]).map(|(a, b)| a * b).sum())
+        .collect()
 }
 
 /// Multiplies out second-order factors with the zero pair `radius * exp(+-j angle)`.
@@ -119,7 +128,11 @@ fn from_zero_pairs(pairs: &[(f64, f64)]) -> Vec<f64> {
 }
 
 fn worst_residual(h: &[f64], r: &[f64]) -> f64 {
-    autocorrelation(h).iter().zip(r).fold(0.0f64, |m, (a, b)| m.max((a - b).abs())) / r[0]
+    autocorrelation(h)
+        .iter()
+        .zip(r)
+        .fold(0.0f64, |m, (a, b)| m.max((a - b).abs()))
+        / r[0]
 }
 
 /// Schur-Cohn step-down: every reflection coefficient below one means all zeros are inside.
@@ -152,7 +165,9 @@ fn spectral_factorization_recovers_random_minimum_phase_filters() {
         worst_r = worst_r.max(worst_residual(&est, &r));
         worst_h = worst_h.max(h.iter().zip(&est).fold(0.0f64, |m, (a, b)| m.max((a - b).abs())));
     }
-    println!("spectral factorization, 200 filters up to order 12: coefficient error {worst_h:.1e}, residual {worst_r:.1e}");
+    println!(
+        "spectral factorization, 200 filters up to order 12: coefficient error {worst_h:.1e}, residual {worst_r:.1e}"
+    );
     assert!(worst_r < 1e-12 && worst_h < 1e-6);
 }
 
@@ -228,8 +243,8 @@ fn faust_node_is_independent_of_the_block_size_on_both_backends() {
     for backend in [FaustBackend::Interp, FaustBackend::Cranelift] {
         let name = format!("{backend:?}");
         let run = |block: usize| {
-            let mut node = FaustLiveNode::from_source("lp", source, 48_000.0, 4096, backend)
-                .unwrap_or_else(|e| panic!("{e:?}"));
+            let mut node =
+                FaustLiveNode::from_source("lp", source, 48_000.0, 4096, backend).unwrap_or_else(|e| panic!("{e:?}"));
             let (mut l, mut r) = (x.clone(), x.clone());
             for (a, b) in l.chunks_mut(block).zip(r.chunks_mut(block)) {
                 node.process_in_place(a, b);

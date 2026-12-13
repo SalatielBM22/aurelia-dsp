@@ -99,7 +99,10 @@ impl<B: Borrower> Owned<B> {
         // before the block is freed.
         let borrow: &'static mut [f32] = unsafe { &mut *memory };
         match build(borrow) {
-            Ok(value) => Ok(Self { value: MaybeUninit::new(value), memory }),
+            Ok(value) => Ok(Self {
+                value: MaybeUninit::new(value),
+                memory,
+            }),
             Err(error) => {
                 // SAFETY: `memory` came from `Box::into_raw` above, and the borrow of it ended
                 // with `build`, which returned no value holding it.

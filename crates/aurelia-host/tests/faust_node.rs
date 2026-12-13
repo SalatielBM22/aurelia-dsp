@@ -12,8 +12,8 @@ use aurelia_host::{FaustBackend, FaustLiveNode};
 const LEN: usize = 256;
 
 fn run(source: &str) -> ([f32; LEN], [f32; LEN]) {
-    let mut node = FaustLiveNode::from_source("t", source, 48_000.0, 64, FaustBackend::Interp)
-        .unwrap_or_else(|e| panic!("{e:?}"));
+    let mut node =
+        FaustLiveNode::from_source("t", source, 48_000.0, 64, FaustBackend::Interp).unwrap_or_else(|e| panic!("{e:?}"));
     let (mut l, mut r) = ([0.5f32; LEN], [-0.25f32; LEN]);
     node.process_in_place(&mut l, &mut r);
     (l, r)
@@ -48,4 +48,26 @@ fn a_faust_node_brings_the_second_instance_a_move_needs() {
     let (mut l, mut r) = ([1.0f32; 8], [1.0f32; 8]);
     node.twin().expect("a second instance").process_in_place(&mut l, &mut r);
     assert_eq!(l, [0.25; 8]);
+}
+
+#[test]
+fn a_control_can_be_set_by_its_index_on_every_instance() {
+    let mut node = FaustLiveNode::from_source(
+        "g",
+        "g = hslider(\"gain\", 0.5, 0, 1, 0.01); process = *(g);",
+        48_000.0,
+        64,
+        FaustBackend::Interp,
+    )
+    .unwrap();
+    assert_eq!(node.controls().len(), 1);
+    assert!(node.set_control_by_index(0, 0.25));
+    assert!(!node.set_control_by_index(1, 0.25));
+    assert!(!node.set_control_by_index(0, f64::NAN));
+    // Mono: the right channel runs a second instance, and the twin has both.
+    let (mut l, mut r) = ([1.0f32; 8], [1.0f32; 8]);
+    node.process_in_place(&mut l, &mut r);
+    assert_eq!((l, r), ([0.25; 8], [0.25; 8]));
+    node.twin().expect("a second instance").process_in_place(&mut l, &mut r);
+    assert_eq!((l, r), ([0.0625; 8], [0.0625; 8]));
 }

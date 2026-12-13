@@ -9,12 +9,10 @@ use std::cell::Cell;
 use std::time::Instant;
 
 use aurelia_core::{
-    AureliaCore, CoreParams, DitherProfile, EqBand, HybridNupcConvolver, ParametricEqBank, Stage,
-    StageSet, core_workspace_len,
+    AureliaCore, CoreParams, DitherProfile, EqBand, HybridNupcConvolver, ParametricEqBank, Stage, StageSet,
+    core_workspace_len,
 };
-use aurelia_host::{
-    AtomicCoreParams, Command, Engine, FaustBackend, FaustLiveNode, TimeLessFftBackend, StereoIr,
-};
+use aurelia_host::{AtomicCoreParams, Command, Engine, FaustBackend, FaustLiveNode, StereoIr, TimeLessFftBackend};
 use rtconv_simd::fft::Backend as SimdBackend;
 
 thread_local! {
@@ -42,7 +40,13 @@ fn full_chain_never_touches_the_heap_while_processing() {
     const FS: f64 = 48_000.0;
     const BLOCK: usize = 256;
     let ir: Vec<f32> = (0..16_384)
-        .map(|i| if i == 0 { 0.8 } else { 0.01 * (-(i as f32) / 2000.0).exp() * (i as f32).sin() })
+        .map(|i| {
+            if i == 0 {
+                0.8
+            } else {
+                0.01 * (-(i as f32) / 2000.0).exp() * (i as f32).sin()
+            }
+        })
         .collect();
     for backend in [FaustBackend::Interp, FaustBackend::Cranelift] {
         let name = format!("{backend:?}");
@@ -52,14 +56,9 @@ fn full_chain_never_touches_the_heap_while_processing() {
         let simd = SimdBackend::detect_or_baseline();
         let mut ca = HybridNupcConvolver::prepare(&ir, 64, BLOCK, &mut wa, simd, fft_l).unwrap();
         let mut cb = HybridNupcConvolver::prepare(&ir, 64, BLOCK, &mut wb, simd, fft_r).unwrap();
-        let mut node = FaustLiveNode::from_source(
-            "lp",
-            "lp = *(0.2) : + ~ *(0.8); process = lp, lp;",
-            FS,
-            BLOCK,
-            backend,
-        )
-        .unwrap_or_else(|e| panic!("{e:?}"));
+        let mut node =
+            FaustLiveNode::from_source("lp", "lp = *(0.2) : + ~ *(0.8); process = lp, lp;", FS, BLOCK, backend)
+                .unwrap_or_else(|e| panic!("{e:?}"));
         let mut ws = vec![0.0; core_workspace_len(FS)];
         let mut core = AureliaCore::prepare(FS, &mut ws).unwrap();
         let published = AtomicCoreParams::new(CoreParams {
@@ -101,7 +100,11 @@ fn full_chain_never_touches_the_heap_while_processing() {
             slowest
         };
         // Unoptimized builds are ~70x slower and only the heap count means anything there.
-        let (blocks, profile) = if cfg!(debug_assertions) { (300, "debug") } else { (2000, "release") };
+        let (blocks, profile) = if cfg!(debug_assertions) {
+            (300, "debug")
+        } else {
+            (2000, "release")
+        };
         run(100);
         let before = HEAP_CALLS.with(Cell::get);
         let slowest = run(blocks);
@@ -125,16 +128,17 @@ fn the_engine_takes_every_command_without_touching_the_heap() {
         let name = format!("{backend:?}");
         let program = |gain: f32| {
             let source = format!("g = hslider(\"gain\", {gain}, 0, 1, 0.01); process = *(g), *(g);");
-            let node = FaustLiveNode::from_source("g", &source, FS, BLOCK, backend)
-                .unwrap_or_else(|e| panic!("{e:?}"));
+            let node = FaustLiveNode::from_source("g", &source, FS, BLOCK, backend).unwrap_or_else(|e| panic!("{e:?}"));
             Command::LiveNode(Some(Box::new(node)))
         };
         let response = |len: usize| {
             let ir: Vec<f32> = (0..len).map(|i| 0.5 * (-(i as f32) / 300.0).exp()).collect();
             Command::ImpulseResponse(Some(Box::new(StereoIr::new(&ir, &ir).unwrap())))
         };
-        let param = |stage: Stage, name: &str, value: f32| {
-            Command::Param { stage, index: stage.param_index(name).unwrap(), value }
+        let param = |stage: Stage, name: &str, value: f32| Command::Param {
+            stage,
+            index: stage.param_index(name).unwrap(),
+            value,
         };
         let params = CoreParams {
             stages: StageSet::of(&Stage::ALL),
@@ -143,28 +147,61 @@ fn the_engine_takes_every_command_without_touching_the_heap() {
             ..CoreParams::default()
         };
         let mut bank = ParametricEqBank::new();
-        bank.configure_bands(FS, &[EqBand { enabled: true, gain_db: 4.0, ..EqBand::default() }]);
+        bank.configure_bands(
+            FS,
+            &[EqBand {
+                enabled: true,
+                gain_db: 4.0,
+                ..EqBand::default()
+            }],
+        );
         let (mut engine, mut ctl) = Engine::new(FS);
         let mut changes = vec![
             vec![Command::Params(params), program(0.5), response(2_000)],
             vec![Command::Eq(Box::new(bank)), param(Stage::Saturator, "drive", 3.0)],
-            vec![param(Stage::Crossfeed, "cutoff", 650.0), param(Stage::Widener, "width", 1.2)],
+            vec![
+                param(Stage::Crossfeed, "cutoff", 650.0),
+                param(Stage::Widener, "width", 1.2),
+            ],
             vec![param(Stage::Reverb, "wet", 0.2), Command::ResetLoudness],
             vec![param(Stage::VirtualBass, "harmonics", -3.0)],
-            vec![param(Stage::Compressor, "high threshold", -30.0), param(Stage::Compressor, "attack", 5.0)],
-            vec![param(Stage::Compressor, "frequency domain", 1.0)],
-            vec![param(Stage::Compressor, "low crossover", 300.0), param(Stage::Compressor, "high crossover", 6_000.0)],
             vec![
-                Command::Leveler { target_lufs: -18.0, max_boost_db: 6.0 },
-                Command::Limiter { ceiling_db: -2.0, release_ms: 60.0, lookahead_ms: 3.0 },
-                Command::Dither { bits: 16, profile: DitherProfile::Gesemann48 },
+                param(Stage::Compressor, "high threshold", -30.0),
+                param(Stage::Compressor, "attack", 5.0),
+            ],
+            vec![param(Stage::Compressor, "frequency domain", 1.0)],
+            vec![
+                param(Stage::Compressor, "low crossover", 300.0),
+                param(Stage::Compressor, "high crossover", 6_000.0),
+            ],
+            vec![
+                Command::Leveler {
+                    target_lufs: -18.0,
+                    max_boost_db: 6.0,
+                },
+                Command::Limiter {
+                    ceiling_db: -2.0,
+                    release_ms: 60.0,
+                    lookahead_ms: 3.0,
+                },
+                Command::Dither {
+                    bits: 16,
+                    profile: DitherProfile::Gesemann48,
+                },
             ],
             vec![response(40_000)],
             vec![program(0.9)],
-            vec![Command::LiveParam { name: "gain".into(), value: 0.25 }],
+            vec![Command::LiveParam {
+                name: "gain".into(),
+                value: 0.25,
+            }],
+            vec![Command::LiveParamByIndex { index: 0, value: 0.5 }],
             vec![response(500), response(600), program(0.1), program(0.2)],
             vec![Command::ImpulseResponse(None), Command::LiveNode(None)],
-            vec![Command::Params(CoreParams { order: params.order.moved(0, 7), ..params })],
+            vec![Command::Params(CoreParams {
+                order: params.order.moved(0, 7),
+                ..params
+            })],
         ]
         .into_iter();
         let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
@@ -234,7 +271,10 @@ fn the_audio_thread_never_touches_the_heap_while_the_control_thread_works() {
         let ir: Vec<f32> = (0..len).map(|i| 0.5 * (-(i as f32) / 300.0).exp()).collect();
         Command::ImpulseResponse(Some(Box::new(StereoIr::new(&ir, &ir).unwrap())))
     };
-    let params = CoreParams { stages: StageSet::of(&Stage::ALL), ..CoreParams::default() };
+    let params = CoreParams {
+        stages: StageSet::of(&Stage::ALL),
+        ..CoreParams::default()
+    };
     let domain = Stage::Compressor.param_index("frequency domain").unwrap();
     let mut send = |mut command: Command| loop {
         match ctl.send(command) {
@@ -247,14 +287,29 @@ fn the_audio_thread_never_touches_the_heap_while_the_control_thread_works() {
     };
     for round in 0..12 {
         let mut bank = ParametricEqBank::new();
-        bank.configure_bands(FS, &[EqBand { enabled: true, gain_db: round as f64 - 6.0, ..EqBand::default() }]);
+        bank.configure_bands(
+            FS,
+            &[EqBand {
+                enabled: true,
+                gain_db: round as f64 - 6.0,
+                ..EqBand::default()
+            }],
+        );
         let order = params.order.moved(round % 9, (round * 4) % 9);
         send(Command::Params(CoreParams { order, ..params }));
         send(Command::Eq(Box::new(bank)));
-        send(Command::Param { stage: Stage::Compressor, index: domain, value: (round % 2) as f32 });
+        send(Command::Param {
+            stage: Stage::Compressor,
+            index: domain,
+            value: (round % 2) as f32,
+        });
         send(response(500 + 1_500 * round));
         send(program(0.08 * round as f32));
-        send(Command::LiveParam { name: "gain".into(), value: 0.5 });
+        send(Command::LiveParam {
+            name: "gain".into(),
+            value: 0.5,
+        });
+        send(Command::LiveParamByIndex { index: 0, value: 0.25 });
         std::thread::sleep(std::time::Duration::from_millis(15));
     }
     send(Command::ImpulseResponse(None));
