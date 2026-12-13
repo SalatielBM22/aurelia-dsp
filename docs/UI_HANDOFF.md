@@ -89,7 +89,7 @@ While the stage plays, a `smooth` control travels to the new value over 20 ms, t
 
 | Stage | Controls (`name`: range, default) | Notes |
 | :--- | :--- | :--- |
-| Saturator | `drive`: 0..12 dB, 0 · `warmth`: 0..1, 0.2 | Delays the signal by 39.75 samples. Hard drive on loud highs aliases (README) |
+| Saturator | `drive`: 0..12 dB, 0 · `warmth`: 0..1, 0.2 | Delays the signal by 40 samples. Hard drive on loud highs aliases (README) |
 | VirtualBass | `cutoff`: 50..250 Hz, 120 · `harmonics`: −24..12 dB, 0 · `slope`: 0..18 dB, 6 · `remove bass`: 0..1, 0 | Set `cutoff` to where the loudspeaker gives up. `remove bass` at 1 spares a small speaker |
 | Crossfeed | `cutoff`: 300..2000 Hz, 700 · `feed`: 1..15 dB, 4.5 | Presets are pairs: default 700 / 4.5, Cmoy 700 / 6, Jan Meier 650 / 9.5 |
 | Widener | `width`: 0..2, 1 · `mono below`: 40..400 Hz, 120 | |
@@ -103,11 +103,11 @@ While the stage plays, a `smooth` control travels to the new value over 20 ms, t
 | | Time (0, default) | Frequency (1) |
 | :--- | :--- | :--- |
 | Crossovers | First order: soft, bands overlap widely | Two thirds of an octave wide (wider below about 180 Hz) |
-| Delay | 1280 samples at 44.1 and 48 kHz, 2560 at 96 kHz, 5120 at 192 kHz | The same |
+| Delay | 0 | 1280 samples at 44.1 and 48 kHz, 2560 at 96 kHz, 5120 at 192 kHz |
 | Attack | From 0.5 ms | Not faster than one frame hop, about 5 ms |
 
 - The same settings sound different: the sharper split keeps a tone in one band, so it is compressed more fully.
-- Switching is a crossfade with no hole: the new split fills up unheard for about 32 ms, then takes over in 5 ms.
+- Switching has no hole: the new split fills up unheard (for its frame, 26.7 ms at 48 kHz, into the frequency domain; at once into the time domain), then takes over in a 10 ms crossfade. The two splits are 26.7 ms apart, so a sustained tone can comb-filter for that moment. The latency changes with it: read it again afterwards (see [Latency](#latency)).
 
 Everything else:
 

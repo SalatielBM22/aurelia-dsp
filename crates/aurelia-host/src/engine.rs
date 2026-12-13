@@ -124,7 +124,9 @@ pub enum Command {
     Leveler { target_lufs: f32, max_boost_db: f32 },
     /// Starts the loudness measurement over (a new track).
     ResetLoudness,
-    /// Ceiling and release can be dragged; a new lookahead empties the limiter's delay line.
+    /// Ceiling, release and lookahead can all be dragged without emptying the delay line: the
+    /// limiter's delay is fixed by the sample rate, and the lookahead only sets how fast the gain
+    /// comes down.
     Limiter { ceiling_db: f32, release_ms: f32, lookahead_ms: f32 },
     Dither { bits: u32, profile: DitherProfile },
     /// Replaces (or removes) the convolver's response, crossfading from the old one to the new.

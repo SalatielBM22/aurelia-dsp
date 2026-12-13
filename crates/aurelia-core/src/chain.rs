@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Order of the movable stages: the first one receives the input, as on a console channel.
-//! The [`kernel`](crate::kernel) runs it.
+//! The kernel (`kernel.rs`) runs it.
 
 use crate::{STAGE_COUNT, Stage};
 

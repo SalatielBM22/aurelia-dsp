@@ -9,11 +9,14 @@
 //!
 //! The bands can be split in either domain, and in both they add back up to the input:
 //! - time: first-order filters and their differences; soft crossovers;
-//! - frequency: pseudo multiresolution on an undersampled frame ([`spectral`]); crossovers two
+//! - frequency: pseudo multiresolution on an undersampled frame (`compressor/spectral.rs`); crossovers two
 //!   thirds of an octave wide.
 //!
-//! Both delay the signal by the same 1280 samples at 48 kHz, the frame's, so that one can be
-//! crossfaded into the other while audio plays.
+//! The time domain adds no delay. The frequency domain delays by its frame: 1280 samples at 44.1
+//! and 48 kHz, 2560 at 96 kHz, 5120 at 192 kHz. A change of domain is taken up by the chain, which
+//! crossfades from a copy of the compressor as it was (see [`DspModule::pending`]).
+//!
+//! [`DspModule::pending`]: crate::DspModule::pending
 
 mod controls;
 mod spectral;
