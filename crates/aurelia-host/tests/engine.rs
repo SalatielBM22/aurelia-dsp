@@ -12,7 +12,7 @@ use aurelia_core::{
     AureliaCore, Bs2bPreset, CompressorBand, CoreParams, DitherProfile, EqBand, FilterFamily, HybridNupcConvolver,
     LiveDspNode, ParametricEqBank, Stage, StageSet, StereoDither, core_workspace_len,
 };
-use aurelia_host::{Command, Controller, Engine, StereoIr, TimeLessFftBackend};
+use aurelia_host::{AureliaError, Command, Controller, Engine, StereoIr, TimeLessFftBackend};
 use rtconv_simd::fft::Backend as SimdBackend;
 
 const FS: f64 = 48_000.0;
@@ -365,6 +365,36 @@ impl LiveDspNode for Tattle {
         }
         known
     }
+    fn set_control_by_index(&mut self, index: usize, value: f64) -> bool {
+        index == 0 && self.set_control("gain", value)
+    }
+}
+
+#[test]
+fn a_live_control_can_be_set_by_index() {
+    let (mut engine, mut ctl) = Engine::new(FS);
+    let params = CoreParams {
+        stages: StageSet::of(&[Stage::Live]),
+        limiter_enabled: false,
+        ..CoreParams::default()
+    };
+    send(&mut ctl, Command::Params(params));
+    send(
+        &mut ctl,
+        Command::LiveNode(Some(Box::new(Tattle(0.5, mpsc::channel().0)))),
+    );
+    send(&mut ctl, Command::LiveParamByIndex { index: 0, value: 2.0 });
+    send(&mut ctl, Command::LiveParamByIndex { index: 1, value: 9.0 });
+    send(
+        &mut ctl,
+        Command::LiveParamByIndex {
+            index: 0,
+            value: f64::NAN,
+        },
+    );
+    let (mut l, mut r) = (vec![0.5f32; 8_192], vec![0.5f32; 8_192]);
+    run(&mut engine, &mut l, &mut r, 256);
+    assert_eq!(l[8_191], 1.0);
 }
 
 #[test]
@@ -445,9 +475,12 @@ fn a_full_queue_gives_the_command_back() {
     let (engine, mut ctl) = Engine::new(FS);
     let mut accepted = 0;
     let rejected = loop {
-        match ctl.send(param(Stage::Reverb, "wet", 0.1)) {
+        match ctl.try_send(param(Stage::Reverb, "wet", 0.1)) {
             Ok(()) => accepted += 1,
-            Err(command) => break command,
+            Err((error, command)) => {
+                assert_eq!(error, AureliaError::QueueFull);
+                break command;
+            }
         }
         assert!(accepted <= 10_000);
     };
@@ -460,7 +493,60 @@ fn a_full_queue_gives_the_command_back() {
         }
     ));
     drop(engine);
+    let (error, rejected) = ctl.try_send(rejected).err().unwrap();
+    assert_eq!(error, AureliaError::EngineDisconnected);
     assert!(ctl.send(rejected).is_err());
+}
+
+#[test]
+fn a_control_the_stage_does_not_have_never_reaches_the_queue() {
+    let (_engine, mut ctl) = Engine::new(FS);
+    let wet = Stage::Reverb.param_index("wet").unwrap();
+    let cases = [
+        (
+            Stage::Reverb,
+            99,
+            0.5,
+            AureliaError::UnknownStageParam {
+                stage: Stage::Reverb,
+                index: 99,
+            },
+        ),
+        (
+            Stage::Convolver,
+            0,
+            0.5,
+            AureliaError::UnknownStageParam {
+                stage: Stage::Convolver,
+                index: 0,
+            },
+        ),
+        (
+            Stage::Reverb,
+            wet,
+            f32::NAN,
+            AureliaError::NonFiniteParam {
+                stage: Stage::Reverb,
+                index: wet,
+            },
+        ),
+    ];
+    for (stage, index, value, expected) in cases {
+        let (error, back) = ctl.try_send(Command::Param { stage, index, value }).err().unwrap();
+        assert_eq!(error, expected);
+        assert!(matches!(back, Command::Param { index: i, .. } if i == index));
+    }
+}
+
+#[test]
+fn a_rate_the_engine_cannot_run_at_is_named() {
+    for fs in [4_000.0, 400_000.0] {
+        assert_eq!(Engine::try_new(fs).err(), Some(AureliaError::InvalidSampleRate { fs }));
+    }
+    assert!(matches!(
+        Engine::try_new(f64::NAN),
+        Err(AureliaError::InvalidSampleRate { .. })
+    ));
 }
 
 #[test]

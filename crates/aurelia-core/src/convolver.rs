@@ -197,3 +197,24 @@ impl<'a, F: FftEngine> HybridNupcConvolver<'a, F> {
         self.ir_len
     }
 }
+
+/// A convolver as the chain runs it, whatever memory it borrows. A spare taken from another
+/// response (the outgoing one of a replacement) lives in other memory than the pair of the block,
+/// so the chain takes spares through this (see [`crate::SpareConvolvers`]).
+pub trait ConvolverNode {
+    /// [`HybridNupcConvolver::process_block`].
+    fn process_block(&mut self, input: &[f32], output: &mut [f32]) -> Result<(), ConvError>;
+
+    /// [`HybridNupcConvolver::reset`].
+    fn reset(&mut self);
+}
+
+impl<F: FftEngine> ConvolverNode for HybridNupcConvolver<'_, F> {
+    fn process_block(&mut self, input: &[f32], output: &mut [f32]) -> Result<(), ConvError> {
+        HybridNupcConvolver::process_block(self, input, output)
+    }
+
+    fn reset(&mut self) {
+        HybridNupcConvolver::reset(self);
+    }
+}

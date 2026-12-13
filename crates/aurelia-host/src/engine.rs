@@ -17,8 +17,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use aurelia_core::{
-    AureliaCore, Compressor3, CoreParams, DEFAULT_HEAD_LEN, DitherProfile, HybridNupcConvolver, LiveDspNode,
-    ParametricEqBank, Replacement, Stage, StereoDither, build_nupc_plan, core_workspace_len,
+    AureliaCore, AureliaError, Compressor3, CoreParams, DEFAULT_HEAD_LEN, DitherProfile, HostSlots,
+    HybridNupcConvolver, LiveDspNode, ParametricEqBank, Replacement, SpareConvolvers, Stage, StereoDither,
+    build_nupc_plan, core_workspace_len,
 };
 use aurelia_owned::{Borrower, Owned};
 use rtconv_simd::ConvError;
@@ -50,6 +51,20 @@ impl Borrower for Convolvers {
 struct Core;
 impl Borrower for Core {
     type At<'a> = AureliaCore<'a>;
+}
+
+/// The node with the bound of its type tied to the borrow, as [`HostSlots`] takes it.
+fn shorten<'a>(node: Option<&'a mut (dyn LiveDspNode + '_)>) -> Option<&'a mut dyn LiveDspNode> {
+    node.map(|node| node as &mut dyn LiveDspNode)
+}
+
+/// The convolvers of a response that play as the spare: its second pair, or with `first` its first.
+fn spare_pair<'a>(pair: &'a mut Pair<'_>, first: bool) -> SpareConvolvers<'a> {
+    if first {
+        (&mut pair.left, &mut pair.right)
+    } else {
+        (&mut pair.spare_left, &mut pair.spare_right)
+    }
 }
 
 /// Where the loudest tap of either response sits: what a linear-phase filter delays by.
@@ -129,6 +144,7 @@ impl StereoIr {
 
 /// One change for the audio thread, applied before its next block. Values are checked by the stage
 /// that receives them, as by its setter: out of range is clamped, non-finite is ignored.
+#[non_exhaustive]
 pub enum Command {
     /// Switches, post gain and stage order.
     Params(CoreParams),
@@ -162,9 +178,15 @@ pub enum Command {
     ImpulseResponse(Option<Box<StereoIr>>),
     /// Replaces (or removes) the live node, the same way.
     LiveNode(Option<Box<dyn LiveDspNode + Send>>),
-    /// A control of the live node, such as a Faust slider.
+    /// A control of the live node, such as a Faust slider, by name. Sending it allocates the name.
     LiveParam {
         name: Box<str>,
+        value: f64,
+    },
+    /// A control of the live node by its index, see [`LiveDspNode::set_control_by_index`]: for
+    /// sliders being dragged, it allocates nowhere.
+    LiveParamByIndex {
+        index: usize,
         value: f64,
     },
 }
@@ -178,8 +200,9 @@ enum Retired {
     Name(Box<str>),
 }
 
-/// Readings of the last block.
+/// Readings of the last block. New readings may be added: build one with `Meters::default()`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Meters {
     pub limiter_gain_reduction_db: f32,
     /// Low, middle and high band, without makeup.
@@ -284,17 +307,36 @@ impl Controller {
         self.latency.load(Ordering::Relaxed) as usize
     }
 
-    /// Queues a change. Gives it back if the queue is full (the audio thread is not running; try
-    /// again later) or the engine is gone.
-    pub fn send(&mut self, command: Command) -> Result<(), Command> {
+    /// Queues a change for the next block.
+    ///
+    /// # Errors
+    /// The command comes back with the reason: [`AureliaError::QueueFull`] when the queue (256) is
+    /// full, which means the audio thread is not running (keep the last value and send it again);
+    /// [`AureliaError::EngineDisconnected`] when the engine is gone; for a [`Command::Param`],
+    /// [`AureliaError::UnknownStageParam`] or [`AureliaError::NonFiniteParam`] when the stage has
+    /// no such control or the value is NaN or infinite.
+    pub fn try_send(&mut self, command: Command) -> Result<(), (AureliaError, Command)> {
+        if let Command::Param { stage, index, value } = command {
+            if index >= stage.params().len() {
+                return Err((AureliaError::UnknownStageParam { stage, index }, command));
+            }
+            if !value.is_finite() {
+                return Err((AureliaError::NonFiniteParam { stage, index }, command));
+            }
+        }
         // Emptying the way back first guarantees the engine room to return what this replaces.
         self.collect();
         if self.commands.is_abandoned() {
-            return Err(command);
+            return Err((AureliaError::EngineDisconnected, command));
         }
         self.commands
             .push(command)
-            .map_err(|rtrb::PushError::Full(command)| command)
+            .map_err(|rtrb::PushError::Full(command)| (AureliaError::QueueFull, command))
+    }
+
+    /// [`Self::try_send`] without the reason.
+    pub fn send(&mut self, command: Command) -> Result<(), Command> {
+        self.try_send(command).map_err(|(_, command)| command)
     }
 
     /// Frees what the engine has handed back. [`Self::send`] does it too.
@@ -319,17 +361,19 @@ impl Engine {
         Self::try_new(fs).expect("sample rate outside 8 to 384 kHz")
     }
 
-    /// All stages off but the limiter, as [`CoreParams::default`]. `None` if `fs` is outside
-    /// `8_000.0..=384_000.0`. Allocates: call it off the audio thread.
-    pub fn try_new(fs: f64) -> Option<(Self, Controller)> {
+    /// All stages off but the limiter, as [`CoreParams::default`]. Allocates: call it off the
+    /// audio thread.
+    ///
+    /// # Errors
+    /// [`AureliaError::InvalidSampleRate`] if `fs` is outside `8_000.0..=384_000.0`.
+    pub fn try_new(fs: f64) -> Result<(Self, Controller), AureliaError> {
         // Checked before sizing anything by it.
         if !(8_000.0..=384_000.0).contains(&fs) {
-            return None;
+            return Err(AureliaError::InvalidSampleRate { fs });
         }
         let core = Owned::try_new(core_workspace_len(fs), |workspace| {
-            AureliaCore::prepare(fs, workspace).ok_or(())
-        })
-        .ok()?;
+            AureliaCore::try_prepare(fs, workspace)
+        })?;
         let (commands, command_rx) = RingBuffer::new(QUEUE);
         // Room for one return per queued change, plus what the engine holds.
         let (retired, retired_rx) = RingBuffer::new(QUEUE + 8);
@@ -353,7 +397,7 @@ impl Engine {
             spectral_fft: TimeLessFftBackend::for_sizes(Compressor3::spectral_fft_size(fs).as_slice()),
         };
         engine.publish(&[], &[]);
-        Some((
+        Ok((
             engine,
             Controller {
                 fs,
@@ -445,17 +489,19 @@ impl Engine {
                 }
             }
             Command::LiveParam { name, value } => {
-                // Meant for the node that was sent last, even if it is not playing yet.
-                let node = match &mut self.next_live {
-                    Some(next) => next,
-                    None => &mut self.live,
-                };
                 if value.is_finite()
-                    && let Some(node) = node
+                    && let Some(node) = self.newest_live()
                 {
                     node.set_control(&name, value);
                 }
                 self.retire(Retired::Name(name));
+            }
+            Command::LiveParamByIndex { index, value } => {
+                if value.is_finite()
+                    && let Some(node) = self.newest_live()
+                {
+                    node.set_control_by_index(index, value);
+                }
             }
             Command::Eq(bank) => {
                 self.core.with_mut(|core| core.set_eq(&bank));
@@ -486,10 +532,22 @@ impl Engine {
                     core.limiter.configure(fs, ceiling_db, release_ms, lookahead_ms);
                 }
                 Command::Dither { bits, profile } => core.dither = StereoDither::new(bits, profile),
-                Command::Eq(_) | Command::ImpulseResponse(_) | Command::LiveNode(_) | Command::LiveParam { .. } => {
+                Command::Eq(_)
+                | Command::ImpulseResponse(_)
+                | Command::LiveNode(_)
+                | Command::LiveParam { .. }
+                | Command::LiveParamByIndex { .. } => {
                     unreachable!("handled above")
                 }
             }),
+        }
+    }
+
+    /// The live node sent last, even if it is not playing yet: what its controls are meant for.
+    fn newest_live(&mut self) -> Option<&mut (dyn LiveDspNode + Send + 'static)> {
+        match &mut self.next_live {
+            Some(next) => next.as_deref_mut(),
+            None => self.live.as_deref_mut(),
         }
     }
 
@@ -517,33 +575,49 @@ impl Engine {
         let incoming_ir = self.core.with(|core| core.replacing() == Some(Stage::Convolver));
         let spectral = &self.spectral_fft;
         self.core.with_mut(|core| {
-            type Fft = TimeLessFftBackend;
+            type Slots<'a, 'w> = HostSlots<'a, 'w, TimeLessFftBackend, dyn LiveDspNode + Send>;
             match (ir, old_ir) {
                 (Some(ir), None) => ir.pairs.with_mut(|p| {
-                    let convolver = (&mut p.left, &mut p.right, &mut *p.scratch_l, &mut *p.scratch_r);
-                    let spare = (!incoming_ir).then_some((&mut p.spare_left, &mut p.spare_right));
-                    core.process_with_spares(left, right, Some(convolver), spare, live, spare_live, spectral);
+                    let spare: SpareConvolvers = (&mut p.spare_left, &mut p.spare_right);
+                    let slots = Slots {
+                        convolver: Some((&mut p.left, &mut p.right, &mut *p.scratch_l, &mut *p.scratch_r)),
+                        spare_convolver: (!incoming_ir).then_some(spare),
+                        live,
+                        spare_live: shorten(spare_live),
+                        spectral_fft: spectral,
+                    };
+                    core.process_with_spares(left, right, slots);
                 }),
                 (Some(ir), Some(old)) => ir.pairs.with_mut(|p| {
                     old.pairs.with_mut(|o| {
-                        let convolver = (&mut p.left, &mut p.right, &mut *p.scratch_l, &mut *p.scratch_r);
-                        let spare = if old_ir_spare {
-                            (&mut o.spare_left, &mut o.spare_right)
-                        } else {
-                            (&mut o.left, &mut o.right)
+                        let slots = Slots {
+                            convolver: Some((&mut p.left, &mut p.right, &mut *p.scratch_l, &mut *p.scratch_r)),
+                            spare_convolver: Some(spare_pair(o, !old_ir_spare)),
+                            live,
+                            spare_live: shorten(spare_live),
+                            spectral_fft: spectral,
                         };
-                        core.process_with_spares(left, right, Some(convolver), Some(spare), live, spare_live, spectral);
+                        core.process_with_spares(left, right, slots);
                     });
                 }),
                 (None, Some(old)) => old.pairs.with_mut(|o| {
-                    let spare = if old_ir_spare {
-                        (&mut o.spare_left, &mut o.spare_right)
-                    } else {
-                        (&mut o.left, &mut o.right)
+                    let slots = Slots {
+                        spare_convolver: Some(spare_pair(o, !old_ir_spare)),
+                        live,
+                        spare_live: shorten(spare_live),
+                        ..Slots::with_fft(spectral)
                     };
-                    core.process_with_spares::<Fft, _>(left, right, None, Some(spare), live, spare_live, spectral);
+                    core.process_with_spares(left, right, slots);
                 }),
-                (None, None) => core.process_with_spares::<Fft, _>(left, right, None, None, live, spare_live, spectral),
+                (None, None) => core.process_with_spares(
+                    left,
+                    right,
+                    Slots {
+                        live,
+                        spare_live: shorten(spare_live),
+                        ..Slots::with_fft(spectral)
+                    },
+                ),
             }
         });
     }

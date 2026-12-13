@@ -13,8 +13,8 @@
 use std::time::Instant;
 
 use aurelia_core::{
-    AureliaCore, BypassLiveNode, Compressor3, CoreParams, DEFAULT_HEAD_LEN, EqBand, HybridNupcConvolver, SplitDomain,
-    Stage, StageSet, compressor_workspace_len, core_workspace_len, fdn_workspace_len,
+    AureliaCore, Compressor3, CoreParams, DEFAULT_HEAD_LEN, EqBand, HostSlots, HybridNupcConvolver, SplitDomain, Stage,
+    StageSet, compressor_workspace_len, core_workspace_len, fdn_workspace_len,
 };
 use aurelia_host::TimeLessFftBackend;
 use rtconv_simd::fft::Backend as SimdBackend;
@@ -74,15 +74,11 @@ fn run(params: CoreParams, domain: SplitDomain, ir_len: usize, block: usize) -> 
             *x = (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
         }
         let start = Instant::now();
-        core.process_with_spares(
-            &mut l,
-            &mut r,
-            Some((&mut ca, &mut cb, &mut tl, &mut tr)),
-            None,
-            None::<&mut BypassLiveNode>,
-            None,
-            &spectral,
-        );
+        let slots: HostSlots<_> = HostSlots {
+            convolver: Some((&mut ca, &mut cb, &mut tl, &mut tr)),
+            ..HostSlots::with_fft(&spectral)
+        };
+        core.process_with_spares(&mut l, &mut r, slots);
         if b >= warmup {
             times.push(start.elapsed().as_secs_f64());
         }

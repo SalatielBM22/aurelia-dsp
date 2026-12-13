@@ -83,7 +83,7 @@ impl FilterOrder {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EqBand {
     pub enabled: bool,
     pub mode: EqMode,

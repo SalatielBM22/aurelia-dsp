@@ -13,8 +13,10 @@ pub mod eq_fir;
 pub mod faust_node;
 pub mod fft_backend;
 pub mod parsers;
+pub mod state;
 pub mod swap;
 
+pub use aurelia_core::AureliaError;
 pub use engine::{Command, Controller, Engine, Meters, StereoIr};
 pub use eq_fir::{
     ArbitraryPhaseSpec, EqPhaseMode, FirWindow, WlsError, WlsResourceEstimate, WlsSolution, analytical_dht_fft_len,
@@ -25,4 +27,5 @@ pub use eq_fir::{
 pub use faust_node::{FaustBackend, FaustError, FaustLiveNode, FaustParam};
 pub use fft_backend::TimeLessFftBackend;
 pub use parsers::{EqNode, design_minimum_phase_fir, parse_graphic_eq};
+pub use state::ChainState;
 pub use swap::AtomicCoreParams;

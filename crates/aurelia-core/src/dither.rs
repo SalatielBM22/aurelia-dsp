@@ -29,6 +29,20 @@ pub enum DitherProfile {
     Gesemann48,
 }
 
+impl DitherProfile {
+    /// The profile the core starts with at `fs`. Shapers are designed for one rate each; anywhere
+    /// else they put the noise in the wrong band, so other rates get plain TPDF.
+    pub fn for_sample_rate(fs: f64) -> Self {
+        if libm::fabs(fs - 44_100.0) < 0.5 {
+            Self::Gesemann441
+        } else if libm::fabs(fs - 48_000.0) < 0.5 {
+            Self::Gesemann48
+        } else {
+            Self::FlatTpdf
+        }
+    }
+}
+
 const LIPSHITZ_441: [f64; 5] = [2.033, -2.165, 1.959, -1.590, 0.6149];
 const FWEIGHTED_441: [f64; 9] = [2.412, -3.370, 3.937, -4.174, 3.353, -2.205, 1.281, -0.569, 0.0847];
 const GESEMANN_441: [f64; 8] = [2.2061, -0.4706, -0.2534, -0.6214, 1.0587, 0.0676, -0.6054, -0.2738];

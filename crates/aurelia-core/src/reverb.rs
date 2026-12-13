@@ -9,6 +9,7 @@
 //! denormal guards. Each line's loss in dB is proportional to its length (Jot & Chaigne, AES 90th
 //! Conv., 1991), so the lines decay at one rate.
 
+use crate::AureliaError;
 use crate::module::{DspModule, Param};
 use crate::simd::flush_denormal;
 
@@ -93,13 +94,18 @@ impl<'a> FdnReverb<'a> {
             (other.wet, other.dry, other.rt60, other.damp_hz, other.fs);
     }
 
-    /// `None` if `workspace` is too short or `fs` is outside `8_000.0..=384_000.0`.
+    /// [`Self::try_prepare`], `None` on error.
     pub fn prepare(fs: f64, workspace: &'a mut [f32]) -> Option<Self> {
-        let fs = crate::valid_sample_rate(fs)?;
+        Self::try_prepare(fs, workspace).ok()
+    }
+
+    /// # Errors
+    /// [`AureliaError::InvalidSampleRate`] for `fs` outside `8_000.0..=384_000.0`,
+    /// [`AureliaError::WorkspaceTooSmall`] for a workspace shorter than [`fdn_workspace_len`].
+    pub fn try_prepare(fs: f64, workspace: &'a mut [f32]) -> Result<Self, AureliaError> {
+        let fs = crate::error::checked_sample_rate(fs)?;
         let req = fdn_workspace_len(fs);
-        if workspace.len() < req {
-            return None;
-        }
+        crate::error::check_workspace(req, workspace.len())?;
         workspace[..req].fill(0.0);
 
         let scale = (fs / 48_000.0).max(0.5);
@@ -128,7 +134,7 @@ impl<'a> FdnReverb<'a> {
             fs,
         };
         rv.set_params(1.8, 6500.0, 0.25);
-        Some(rv)
+        Ok(rv)
     }
 
     /// A call with a non-finite argument is ignored.

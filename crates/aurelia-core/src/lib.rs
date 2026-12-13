@@ -15,6 +15,7 @@ pub mod crossfeed;
 mod delay;
 pub mod dither;
 pub mod eq;
+mod error;
 mod fade;
 mod kernel;
 pub mod limiter;
@@ -33,13 +34,14 @@ pub mod vbass;
 pub use analog::{AnalogSaturator, StereoWidener};
 pub use chain::ChainOrder;
 pub use compressor::{Compressor3, CompressorBand, SplitDomain, compressor_workspace_len};
-pub use convolver::{DEFAULT_HEAD_LEN, HybridNupcConvolver, HybridNupcMemoryReq, build_nupc_plan};
+pub use convolver::{ConvolverNode, DEFAULT_HEAD_LEN, HybridNupcConvolver, HybridNupcMemoryReq, build_nupc_plan};
 pub use crossfeed::{Bs2bCrossfeed, Bs2bPreset};
 pub use dither::{DitherProfile, StereoDither};
 pub use eq::{
     BiquadQ31, EqBand, EqMode, FilterFamily, FilterOrder, MAX_EQ_BANDS, ParametricEqBank, RbjBiquadStereo, SvfMode,
     TptSvfStereo,
 };
+pub use error::AureliaError;
 use kernel::Kernel;
 pub use limiter::{MAX_LOOKAHEAD, TruePeakLimiter};
 pub use live::{BypassLiveNode, LiveDspNode};
@@ -92,7 +94,7 @@ pub fn core_workspace_len(fs: f64) -> usize {
     2 * (fdn_workspace_len(fs) + compressor_workspace_len(fs)) + 4 * lines
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CoreParams {
     /// The movable stages that run.
     pub stages: StageSet,
@@ -134,6 +136,45 @@ fn scrub(left: &mut [f32], right: &mut [f32]) {
     }
 }
 
+/// The processors the host lends the core for one block, and the transform for the compressor's
+/// frequency domain. Start from [`Self::with_fft`] and fill in what the block has:
+///
+/// ```
+/// # use aurelia_core::{HostSlots, LiveDspNode};
+/// # use rtconv_simd::fft::MicroFft;
+/// # fn block(live: &mut dyn LiveDspNode) {
+/// let slots = HostSlots::<MicroFft, dyn LiveDspNode> { live: Some(live), ..HostSlots::with_fft(&MicroFft) };
+/// # }
+/// ```
+pub struct HostSlots<'a, 'w, F: rtconv_simd::fft::FftEngine, L: LiveDspNode + ?Sized = BypassLiveNode> {
+    /// The convolver pair, with scratch for it.
+    pub convolver: Option<StereoConvolverPair<'a, 'w, F>>,
+    /// A second pair with the same responses lets the convolver be moved in the chain without
+    /// dropping out (which pair plays is up to the core, so pass both on every call). During a
+    /// [`AureliaCore::replace`], the outgoing pair instead, absent if there was none.
+    pub spare_convolver: Option<SpareConvolvers<'a>>,
+    pub live: Option<&'a mut L>,
+    /// The outgoing node during a replacement. A node that keeps a second instance of itself
+    /// ([`LiveDspNode::twin`]) needs no spare to be moved.
+    pub spare_live: Option<&'a mut dyn LiveDspNode>,
+    /// For the compressor's frequency domain: an engine planned for
+    /// [`Compressor3::spectral_fft_size`] that needs at most `N` words of scratch.
+    pub spectral_fft: &'a dyn rtconv_simd::fft::FftEngine,
+}
+
+impl<'a, F: rtconv_simd::fft::FftEngine, L: LiveDspNode + ?Sized> HostSlots<'a, '_, F, L> {
+    /// No processor lent, only the transform.
+    pub fn with_fft(spectral_fft: &'a dyn rtconv_simd::fft::FftEngine) -> Self {
+        Self {
+            convolver: None,
+            spare_convolver: None,
+            live: None,
+            spare_live: None,
+            spectral_fft,
+        }
+    }
+}
+
 pub struct AureliaCore<'a> {
     pub params: CoreParams,
     pub leveler: Leveler,
@@ -155,26 +196,26 @@ pub struct AureliaCore<'a> {
 }
 
 impl<'a> AureliaCore<'a> {
-    /// `None` if `workspace` is shorter than [`core_workspace_len`] or `fs` is outside
-    /// `8_000.0..=384_000.0` (NaN and infinity included).
+    /// [`Self::try_prepare`], `None` on error.
     pub fn prepare(fs: f64, workspace: &'a mut [f32]) -> Option<Self> {
-        let fs = valid_sample_rate(fs)?;
-        if workspace.len() < core_workspace_len(fs) {
-            return None;
-        }
+        Self::try_prepare(fs, workspace).ok()
+    }
+
+    /// Builds the core in `workspace`, all stages off but the limiter ([`CoreParams::default`]).
+    ///
+    /// # Errors
+    /// [`AureliaError::InvalidSampleRate`] for `fs` outside `8_000.0..=384_000.0` (NaN and infinity
+    /// included), [`AureliaError::WorkspaceTooSmall`] for a workspace shorter than [`core_workspace_len`].
+    pub fn try_prepare(fs: f64, workspace: &'a mut [f32]) -> Result<Self, AureliaError> {
+        let fs = error::checked_sample_rate(fs)?;
+        let (required, provided) = (core_workspace_len(fs), workspace.len());
+        error::check_workspace(required, provided)?;
+        let too_small = AureliaError::WorkspaceTooSmall { required, provided };
         let (reverb_workspace, rest) = workspace.split_at_mut(fdn_workspace_len(fs));
         let (spare_reverb_workspace, rest) = rest.split_at_mut(fdn_workspace_len(fs));
         let (compressor_workspace, rest) = rest.split_at_mut(compressor_workspace_len(fs));
         let (spare_compressor_workspace, lines) = rest.split_at_mut(compressor_workspace_len(fs));
-        let reverb = FdnReverb::prepare(fs, reverb_workspace)?;
-        // Shapers are designed for one rate each; anywhere else they put the noise in the wrong band.
-        let dither_profile = if libm::fabs(fs - 44_100.0) < 0.5 {
-            DitherProfile::Gesemann441
-        } else if libm::fabs(fs - 48_000.0) < 0.5 {
-            DitherProfile::Gesemann48
-        } else {
-            DitherProfile::FlatTpdf
-        };
+        let reverb = FdnReverb::try_prepare(fs, reverb_workspace)?;
         let mut core = Self {
             params: CoreParams::default(),
             leveler: Leveler::new(fs),
@@ -184,26 +225,26 @@ impl<'a> AureliaCore<'a> {
             crossfeed: Bs2bCrossfeed::new(fs, Bs2bPreset::Default),
             widener: StereoWidener::new(fs),
             reverb,
-            compressor: Compressor3::prepare(fs, compressor_workspace)?,
+            compressor: Compressor3::try_prepare(fs, compressor_workspace)?,
             limiter: TruePeakLimiter::new(fs),
-            dither: StereoDither::new(24, dither_profile),
-            kernel: Kernel::new([0; STAGE_COUNT], 1, &mut [])?,
+            dither: StereoDither::new(24, DitherProfile::for_sample_rate(fs)),
+            kernel: Kernel::new([0; STAGE_COUNT], 1, &mut []).ok_or(too_small)?,
             spare: Spares {
                 analog: AnalogSaturator::new(fs),
                 eq: ParametricEqBank::new(),
                 bass: VirtualBass::new(fs),
                 crossfeed: Bs2bCrossfeed::new(fs, Bs2bPreset::Default),
                 widener: StereoWidener::new(fs),
-                reverb: FdnReverb::prepare(fs, spare_reverb_workspace)?,
-                compressor: Compressor3::prepare(fs, spare_compressor_workspace)?,
+                reverb: FdnReverb::try_prepare(fs, spare_reverb_workspace)?,
+                compressor: Compressor3::try_prepare(fs, spare_compressor_workspace)?,
             },
             flipped: 0,
             smoother: smooth::Smoother::new(fs),
         };
         let delays = Stage::ALL.map(|stage| core.module(stage).map_or(0, |module| module.latency() as usize));
         // 10 ms for every crossfade of the chain.
-        core.kernel = Kernel::new(delays, (fs * 0.010) as usize, lines)?;
-        Some(core)
+        core.kernel = Kernel::new(delays, (fs * 0.010) as usize, lines).ok_or(too_small)?;
+        Ok(core)
     }
 
     /// Samples from input to output as of the last block: the saturator's and the limiter's always,
@@ -242,7 +283,7 @@ impl<'a> AureliaCore<'a> {
     /// exchanged, the first one and its removal included, and how many samples the new one needs
     /// before its output means something (`warm_up`: the delay built into a linear-phase response,
     /// else 0). On [`Replacement::Crossfade`], pass the incoming processor as the slot's and the
-    /// outgoing one, if there was one, as its spare to [`Self::process_with_spares`] until
+    /// outgoing one, if there was one, as its spare in the [`HostSlots`] until
     /// [`Self::replacing`] turns `None`: the chain goes from one to the other without a hole.
     pub fn replace(&mut self, stage: Stage, warm_up: usize) -> Replacement {
         if !matches!(stage, Stage::Convolver | Stage::Live) {
@@ -285,26 +326,18 @@ impl<'a> AureliaCore<'a> {
         F: rtconv_simd::fft::FftEngine,
         L: LiveDspNode + ?Sized,
     {
-        self.process_with_spares(left, right, convolver_lr, None, live_node, None, &MicroFft);
+        let slots = HostSlots {
+            convolver: convolver_lr,
+            live: live_node,
+            ..HostSlots::with_fft(&MicroFft)
+        };
+        self.process_with_spares(left, right, slots);
     }
 
-    /// [`Self::process_f32_planar`] with spares for the host slots. A second pair of convolvers with
-    /// the same responses lets the convolver be moved in the chain without dropping out (which pair
-    /// plays is up to the core, so pass both on every call); a live node brings its own through
-    /// [`LiveDspNode::twin`]. During a [`Self::replace`], the spare is the outgoing processor, absent if there was none.
-    /// `spectral_fft` runs the compressor's frequency domain: an engine planned for
-    /// [`Compressor3::spectral_fft_size`] that needs at most `N` words of scratch.
-    #[allow(clippy::too_many_arguments)]
-    pub fn process_with_spares<F, L>(
-        &mut self,
-        left: &mut [f32],
-        right: &mut [f32],
-        mut convolver_lr: Option<StereoConvolverPair<'_, '_, F>>,
-        mut spare_convolvers: Option<SpareConvolvers<'_, '_, F>>,
-        mut live_node: Option<&mut L>,
-        mut spare_live: Option<&mut dyn LiveDspNode>,
-        spectral_fft: &dyn rtconv_simd::fft::FftEngine,
-    ) where
+    /// [`Self::process_f32_planar`] with everything the host lends for the block, spares included:
+    /// see [`HostSlots`].
+    pub fn process_with_spares<F, L>(&mut self, left: &mut [f32], right: &mut [f32], mut slots: HostSlots<'_, '_, F, L>)
+    where
         F: rtconv_simd::fft::FftEngine,
         L: LiveDspNode + ?Sized,
     {
@@ -336,11 +369,7 @@ impl<'a> AureliaCore<'a> {
                     spares: &mut self.spare,
                     flipped: &mut self.flipped,
                 },
-                convolver: &mut convolver_lr,
-                spare_convolver: &mut spare_convolvers,
-                live: &mut live_node,
-                spare_live: &mut spare_live,
-                spectral_fft,
+                slots: &mut slots,
             };
             self.kernel.process(&mut block, order, self.params.stages.bits(), l, r);
             let gain = self.ramp_post_gain(fresh, l, r);

@@ -195,6 +195,7 @@ fn the_engine_takes_every_command_without_touching_the_heap() {
                 name: "gain".into(),
                 value: 0.25,
             }],
+            vec![Command::LiveParamByIndex { index: 0, value: 0.5 }],
             vec![response(500), response(600), program(0.1), program(0.2)],
             vec![Command::ImpulseResponse(None), Command::LiveNode(None)],
             vec![Command::Params(CoreParams {
@@ -308,6 +309,7 @@ fn the_audio_thread_never_touches_the_heap_while_the_control_thread_works() {
             name: "gain".into(),
             value: 0.5,
         });
+        send(Command::LiveParamByIndex { index: 0, value: 0.25 });
         std::thread::sleep(std::time::Duration::from_millis(15));
     }
     send(Command::ImpulseResponse(None));

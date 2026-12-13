@@ -10,8 +10,8 @@ use rtconv_simd::fft::FftEngine;
 use crate::fade::CHUNK;
 use crate::kernel::Rack;
 use crate::{
-    AnalogSaturator, Bs2bCrossfeed, Compressor3, DspModule, FdnReverb, HybridNupcConvolver, LiveDspNode,
-    ParametricEqBank, Stage, StereoConvolverPair, StereoWidener, VirtualBass, scrub,
+    AnalogSaturator, Bs2bCrossfeed, Compressor3, ConvolverNode, DspModule, FdnReverb, HostSlots, LiveDspNode,
+    ParametricEqBank, Stage, StereoWidener, VirtualBass, scrub,
 };
 
 /// The second instances of the core's own modules, in use only while the order changes.
@@ -26,8 +26,8 @@ pub(crate) struct Spares<'a> {
 }
 
 /// A second left and right convolver with the same responses as the pair of the block, so that the
-/// convolver can be moved without dropping out.
-pub type SpareConvolvers<'a, 'b, F> = (&'a mut HybridNupcConvolver<'b, F>, &'a mut HybridNupcConvolver<'b, F>);
+/// convolver can be moved without dropping out; or, during a replacement, the outgoing pair.
+pub type SpareConvolvers<'a> = (&'a mut dyn ConvolverNode, &'a mut dyn ConvolverNode);
 
 /// The core's modules, borrowed apart from the kernel.
 pub(crate) struct Nodes<'c, 'a> {
@@ -68,9 +68,9 @@ impl Nodes<'_, '_> {
 }
 
 /// Convolves a block in place, the scratch buffers setting how much at a time.
-fn run_pair<F: FftEngine>(
-    conv_l: &mut HybridNupcConvolver<'_, F>,
-    conv_r: &mut HybridNupcConvolver<'_, F>,
+fn run_pair(
+    conv_l: &mut dyn ConvolverNode,
+    conv_r: &mut dyn ConvolverNode,
     tmp_l: &mut [f32],
     tmp_r: &mut [f32],
     left: &mut [f32],
@@ -93,18 +93,12 @@ fn run_pair<F: FftEngine>(
 }
 
 /// Everything the kernel runs during one call.
-pub(crate) struct Block<'x, 'c, 'a, 'h, 'i, 's, 't, 'n, 'o, F: FftEngine, L: LiveDspNode + ?Sized> {
+pub(crate) struct Block<'x, 'c, 'a, 'h, 'w, F: FftEngine, L: LiveDspNode + ?Sized> {
     pub(crate) nodes: Nodes<'c, 'a>,
-    pub(crate) convolver: &'x mut Option<StereoConvolverPair<'h, 'i, F>>,
-    pub(crate) spare_convolver: &'x mut Option<SpareConvolvers<'s, 't, F>>,
-    pub(crate) live: &'x mut Option<&'n mut L>,
-    /// The live node being replaced, or a second instance of `live` that it does not keep itself.
-    pub(crate) spare_live: &'x mut Option<&'o mut dyn LiveDspNode>,
-    /// For the compressor's frequency domain.
-    pub(crate) spectral_fft: &'x dyn FftEngine,
+    pub(crate) slots: &'x mut HostSlots<'h, 'w, F, L>,
 }
 
-impl<F: FftEngine, L: LiveDspNode + ?Sized> Block<'_, '_, '_, '_, '_, '_, '_, '_, '_, F, L> {
+impl<F: FftEngine, L: LiveDspNode + ?Sized> Block<'_, '_, '_, '_, '_, F, L> {
     /// Whether the second instance of a host processor is the one that plays (or, with `old`, the
     /// one that played before a move).
     fn second(&self, stage: Stage, old: bool) -> bool {
@@ -113,7 +107,7 @@ impl<F: FftEngine, L: LiveDspNode + ?Sized> Block<'_, '_, '_, '_, '_, '_, '_, '_
 
     /// A core module, the compressor with the host's transform.
     fn run_module(&mut self, stage: Stage, old: bool, left: &mut [f32], right: &mut [f32]) {
-        let fft = self.spectral_fft;
+        let fft = self.slots.spectral_fft;
         match stage {
             Stage::Compressor if old => self.nodes.spares.compressor.run(fft, left, right),
             Stage::Compressor => self.nodes.compressor.run(fft, left, right),
@@ -127,21 +121,24 @@ impl<F: FftEngine, L: LiveDspNode + ?Sized> Block<'_, '_, '_, '_, '_, '_, '_, '_
 
     fn convolve(&mut self, old: bool, left: &mut [f32], right: &mut [f32]) {
         let second = self.second(Stage::Convolver, old);
-        let spare = self.spare_convolver.as_mut().filter(|_| second);
-        match (spare, self.convolver.as_mut()) {
-            (Some((l, r)), Some((_, _, tmp_l, tmp_r))) => run_pair(l, r, tmp_l, tmp_r, left, right),
-            (None, Some((l, r, tmp_l, tmp_r))) => run_pair(l, r, tmp_l, tmp_r, left, right),
+        let slots = &mut *self.slots;
+        let spare = slots.spare_convolver.as_mut().filter(|_| second);
+        match (spare, slots.convolver.as_mut()) {
+            (Some((l, r)), Some((_, _, tmp_l, tmp_r))) => run_pair(*l, *r, tmp_l, tmp_r, left, right),
+            (None, Some((l, r, tmp_l, tmp_r))) => run_pair(*l, *r, tmp_l, tmp_r, left, right),
             (_, None) => {}
         }
     }
 
     fn live_process(&mut self, old: bool, left: &mut [f32], right: &mut [f32]) {
         let second = self.second(Stage::Live, old);
-        if second && let Some(spare) = self.spare_live.as_deref_mut() {
+        if second && let Some(spare) = self.slots.spare_live.as_deref_mut() {
             spare.process_in_place(left, right);
             return scrub(left, right);
         }
-        let Some(node) = self.live.as_deref_mut() else { return };
+        let Some(node) = self.slots.live.as_deref_mut() else {
+            return;
+        };
         // Asked twice because the borrow of a twin cannot be given back inside one `match`.
         if second && node.twin().is_some() {
             if let Some(twin) = node.twin() {
@@ -155,10 +152,12 @@ impl<F: FftEngine, L: LiveDspNode + ?Sized> Block<'_, '_, '_, '_, '_, '_, '_, '_
 
     fn live_reset(&mut self) {
         let second = self.second(Stage::Live, false);
-        if second && let Some(spare) = self.spare_live.as_deref_mut() {
+        if second && let Some(spare) = self.slots.spare_live.as_deref_mut() {
             return spare.reset();
         }
-        let Some(node) = self.live.as_deref_mut() else { return };
+        let Some(node) = self.slots.live.as_deref_mut() else {
+            return;
+        };
         if second && node.twin().is_some() {
             if let Some(twin) = node.twin() {
                 twin.reset();
@@ -169,7 +168,7 @@ impl<F: FftEngine, L: LiveDspNode + ?Sized> Block<'_, '_, '_, '_, '_, '_, '_, '_
     }
 }
 
-impl<F: FftEngine, L: LiveDspNode + ?Sized> Rack for Block<'_, '_, '_, '_, '_, '_, '_, '_, '_, F, L> {
+impl<F: FftEngine, L: LiveDspNode + ?Sized> Rack for Block<'_, '_, '_, '_, '_, F, L> {
     fn process(&mut self, node: usize, old: bool, left: &mut [f32], right: &mut [f32]) {
         match Stage::ALL[node] {
             Stage::Convolver => self.convolve(old, left, right),
@@ -181,14 +180,14 @@ impl<F: FftEngine, L: LiveDspNode + ?Sized> Rack for Block<'_, '_, '_, '_, '_, '
     fn process_outgoing(&mut self, node: usize, left: &mut [f32], right: &mut [f32]) {
         match Stage::ALL[node] {
             Stage::Convolver => {
-                if let Some((l, r)) = self.spare_convolver.as_mut() {
+                if let Some((l, r)) = self.slots.spare_convolver.as_mut() {
                     // The response being removed may have no other pair, nor its scratch, beside it.
                     let (mut tmp_l, mut tmp_r) = ([0.0; CHUNK], [0.0; CHUNK]);
-                    run_pair(l, r, &mut tmp_l, &mut tmp_r, left, right);
+                    run_pair(*l, *r, &mut tmp_l, &mut tmp_r, left, right);
                 }
             }
             Stage::Live => {
-                if let Some(spare) = self.spare_live.as_deref_mut() {
+                if let Some(spare) = self.slots.spare_live.as_deref_mut() {
                     spare.process_in_place(left, right);
                     scrub(left, right);
                 }
@@ -213,13 +212,13 @@ impl<F: FftEngine, L: LiveDspNode + ?Sized> Rack for Block<'_, '_, '_, '_, '_, '
         match Stage::ALL[node] {
             Stage::Convolver => {
                 let second = self.second(Stage::Convolver, false);
-                match self.spare_convolver.as_mut().filter(|_| second) {
+                match self.slots.spare_convolver.as_mut().filter(|_| second) {
                     Some((l, r)) => {
                         l.reset();
                         r.reset();
                     }
                     None => {
-                        if let Some((l, r, ..)) = self.convolver.as_mut() {
+                        if let Some((l, r, ..)) = self.slots.convolver.as_mut() {
                             l.reset();
                             r.reset();
                         }
@@ -237,9 +236,10 @@ impl<F: FftEngine, L: LiveDspNode + ?Sized> Rack for Block<'_, '_, '_, '_, '_, '
 
     fn can_fork(&mut self, node: usize) -> bool {
         match Stage::ALL[node] {
-            Stage::Convolver => self.spare_convolver.is_some() || self.convolver.is_none(),
+            Stage::Convolver => self.slots.spare_convolver.is_some() || self.slots.convolver.is_none(),
             Stage::Live => {
-                self.spare_live.is_some() || self.live.as_deref_mut().is_none_or(|node| node.twin().is_some())
+                self.slots.spare_live.is_some()
+                    || self.slots.live.as_deref_mut().is_none_or(|node| node.twin().is_some())
             }
             _ => true,
         }

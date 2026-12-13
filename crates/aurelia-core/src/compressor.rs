@@ -26,6 +26,7 @@ use core::f64::consts::PI;
 use rtconv_simd::fft::{FftEngine, FftSize, MicroFft};
 use spectral::Spectral;
 
+use crate::AureliaError;
 use crate::simd::flush_denormal;
 
 /// Default upper edges of the low and middle bands.
@@ -179,14 +180,23 @@ pub struct Compressor3<'a> {
 }
 
 impl<'a> Compressor3<'a> {
-    /// Starts in the time domain. `None` if the workspace is shorter than
-    /// [`compressor_workspace_len`] or `fs` is outside `8_000.0..=384_000.0`.
+    /// [`Self::try_prepare`], `None` on error.
     pub fn prepare(fs: f64, workspace: &'a mut [f32]) -> Option<Self> {
-        let fs = crate::valid_sample_rate(fs)?;
-        if workspace.len() < compressor_workspace_len(fs) {
-            return None;
-        }
-        let spectral = Spectral::prepare(fs, workspace)?;
+        Self::try_prepare(fs, workspace).ok()
+    }
+
+    /// Starts in the time domain.
+    ///
+    /// # Errors
+    /// [`AureliaError::InvalidSampleRate`] for `fs` outside `8_000.0..=384_000.0`,
+    /// [`AureliaError::WorkspaceTooSmall`] for a workspace shorter than [`compressor_workspace_len`].
+    pub fn try_prepare(fs: f64, workspace: &'a mut [f32]) -> Result<Self, AureliaError> {
+        let fs = crate::error::checked_sample_rate(fs)?;
+        let (required, provided) = (compressor_workspace_len(fs), workspace.len());
+        crate::error::check_workspace(required, provided)?;
+        // Past the checks above it has nothing left to refuse.
+        let spectral =
+            Spectral::prepare(fs, workspace).ok_or(AureliaError::WorkspaceTooSmall { required, provided })?;
         let silent = Ballistics {
             detector: 0.0,
             attack: 0.0,
@@ -211,7 +221,7 @@ impl<'a> Compressor3<'a> {
         };
         compressor.set_crossovers(CROSSOVER_HZ[0], CROSSOVER_HZ[1]);
         compressor.set_times(10.0, 150.0);
-        Some(compressor)
+        Ok(compressor)
     }
 
     /// The frequency domain delays by a frame, the time domain not at all, so a change is not

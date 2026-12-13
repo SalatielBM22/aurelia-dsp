@@ -23,6 +23,13 @@ pub trait LiveDspNode {
         false
     }
 
+    /// Sets the control the node lists at `index` (its own numbering, such as the writable
+    /// sliders of a Faust program in order); `false` if there is none. Unlike [`Self::set_control`],
+    /// no name has to travel to the audio thread.
+    fn set_control_by_index(&mut self, _index: usize, _value: f64) -> bool {
+        false
+    }
+
     /// A second instance of the same program, if the node keeps one: with it the chain moves the
     /// node without dropping it out; without, it steps aside for a moment. Controls set on the
     /// node must reach both.

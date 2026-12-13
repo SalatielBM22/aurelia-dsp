@@ -24,6 +24,8 @@ pub struct FaustLiveNode {
     out_l: Vec<f32>,
     out_r: Vec<f32>,
     max_block: usize,
+    /// Paths of the writable controls, in the program's order: what an index stands for.
+    controls: Vec<Box<str>>,
     /// The same program again, for the node to be moved in the chain without dropping out.
     twin: Option<Box<FaustLiveNode>>,
 }
@@ -55,6 +57,11 @@ impl FaustLiveNode {
             None
         };
         let cap = max_block.max(64);
+        let controls = dsp
+            .params()
+            .filter(|p| p.kind.is_writable())
+            .map(|p| p.path.as_str().into())
+            .collect();
         Ok(Self {
             dsp,
             right,
@@ -63,6 +70,7 @@ impl FaustLiveNode {
             out_l: vec![0.0; cap],
             out_r: vec![0.0; cap],
             max_block: cap,
+            controls,
             twin: None,
         })
     }
@@ -83,6 +91,13 @@ impl FaustLiveNode {
 
     pub fn params(&self) -> impl Iterator<Item = &FaustParam> {
         self.dsp.params()
+    }
+
+    /// Paths of the writable controls (sliders, buttons, entries) in the program's order: index
+    /// `i` here is index `i` of [`LiveDspNode::set_control_by_index`] and of
+    /// `Command::LiveParamByIndex`.
+    pub fn controls(&self) -> &[Box<str>] {
+        &self.controls
     }
 
     pub fn num_inputs(&self) -> usize {
@@ -119,6 +134,24 @@ impl LiveDspNode for FaustLiveNode {
         value.is_finite()
             && self.dsp.param(name).is_some_and(|p| p.kind.is_writable())
             && self.set_param(name, value).is_ok()
+    }
+
+    fn set_control_by_index(&mut self, index: usize, value: f64) -> bool {
+        // The path was stored when the program was compiled: nothing is built here.
+        let Some(path) = self.controls.get(index) else {
+            return false;
+        };
+        if !value.is_finite() {
+            return false;
+        }
+        if let Some(twin) = &mut self.twin {
+            twin.set_control_by_index(index, value);
+        }
+        let mut set = true;
+        for dsp in core::iter::once(&mut self.dsp).chain(&mut self.right) {
+            set &= dsp.set_param_value(path, value).is_ok();
+        }
+        set
     }
 
     fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32]) {

@@ -49,3 +49,25 @@ fn a_faust_node_brings_the_second_instance_a_move_needs() {
     node.twin().expect("a second instance").process_in_place(&mut l, &mut r);
     assert_eq!(l, [0.25; 8]);
 }
+
+#[test]
+fn a_control_can_be_set_by_its_index_on_every_instance() {
+    let mut node = FaustLiveNode::from_source(
+        "g",
+        "g = hslider(\"gain\", 0.5, 0, 1, 0.01); process = *(g);",
+        48_000.0,
+        64,
+        FaustBackend::Interp,
+    )
+    .unwrap();
+    assert_eq!(node.controls().len(), 1);
+    assert!(node.set_control_by_index(0, 0.25));
+    assert!(!node.set_control_by_index(1, 0.25));
+    assert!(!node.set_control_by_index(0, f64::NAN));
+    // Mono: the right channel runs a second instance, and the twin has both.
+    let (mut l, mut r) = ([1.0f32; 8], [1.0f32; 8]);
+    node.process_in_place(&mut l, &mut r);
+    assert_eq!((l, r), ([0.25; 8], [0.25; 8]));
+    node.twin().expect("a second instance").process_in_place(&mut l, &mut r);
+    assert_eq!((l, r), ([0.0625; 8], [0.0625; 8]));
+}

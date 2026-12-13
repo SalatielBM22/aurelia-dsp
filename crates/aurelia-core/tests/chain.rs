@@ -6,8 +6,8 @@
 #![forbid(unsafe_code)]
 
 use aurelia_core::{
-    AureliaCore, ChainOrder, CoreParams, EqBand, HybridNupcConvolver, LiveDspNode, STAGE_COUNT, Stage, StageSet,
-    TruePeakLimiter, core_workspace_len,
+    AureliaCore, ChainOrder, CoreParams, EqBand, HostSlots, HybridNupcConvolver, LiveDspNode, STAGE_COUNT,
+    SpareConvolvers, Stage, StageSet, TruePeakLimiter, core_workspace_len,
 };
 use rtconv_simd::fft::{Backend as SimdBackend, MicroFft};
 
@@ -307,9 +307,14 @@ fn dragged(stages: &[Stage], spares: bool, at: usize, to: ChainOrder) -> Vec<f32
         if i * 64 >= at {
             core.params.order = to;
         }
-        let pair = Some((&mut *ca, &mut *cb, &mut tl[..], &mut tr[..]));
-        let spare = spares.then_some((&mut *sa, &mut *sb));
-        core.process_with_spares(l, r, pair, spare, Some(&mut Bend), None, &MicroFft);
+        let spare: SpareConvolvers = (&mut *sa, &mut *sb);
+        let slots = HostSlots {
+            convolver: Some((&mut *ca, &mut *cb, &mut tl[..], &mut tr[..])),
+            spare_convolver: spares.then_some(spare),
+            live: Some(&mut Bend),
+            ..HostSlots::with_fft(&MicroFft)
+        };
+        core.process_with_spares(l, r, slots);
     }
     left
 }
