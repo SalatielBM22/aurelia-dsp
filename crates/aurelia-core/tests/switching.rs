@@ -109,6 +109,30 @@ fn assert_seamless(what: &str, changing: &[f32], first: &[f32], second: &[f32]) 
     );
 }
 
+/// Mute-Swap contract: click-free roughness, smooth dip to silence (`<= 1e-4` over a 3-sample
+/// window at the swap point), and full recovery to steady-state level.
+fn assert_mute_swap(what: &str, changing: &[f32], first: &[f32], second: &[f32]) {
+    let rough = roughness(first).max(roughness(second));
+    let level = weakest(first).min(weakest(second));
+    let r = roughness(changing);
+    assert!(
+        r < 1.3 * rough,
+        "{what}: second difference {r} against {rough} when steady"
+    );
+    let dip = changing[4_000..]
+        .windows(3)
+        .map(|w| w.iter().fold(0.0f32, |m, v| m.max(v.abs())))
+        .fold(f32::MAX, f32::min);
+    assert!(dip <= 1e-4, "{what}: expected smooth dip to silence, got {dip}");
+    let tail_peak = changing[changing.len() - 480..]
+        .iter()
+        .fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(
+        tail_peak > 0.9 * level,
+        "{what}: tail level {tail_peak} against {level} when steady"
+    );
+}
+
 /// Off at frame 9 600, on again at frame 19 200.
 fn away(frame: usize) -> bool {
     (9_600..19_200).contains(&frame)
@@ -160,7 +184,7 @@ fn switching_any_stage_off_and_on_is_seamless() {
 }
 
 #[test]
-fn reordering_is_seamless() {
+fn reordering_uses_click_free_mute_swap() {
     let a = params(&NATIVE);
     let mut reversed = Stage::ALL;
     reversed.reverse();
@@ -168,7 +192,7 @@ fn reordering_is_seamless() {
         order: ChainOrder::new(reversed).unwrap(),
         ..a
     };
-    assert_seamless(
+    assert_mute_swap(
         "reorder",
         &render(0.3, |f| if away(f) { b } else { a }),
         &render(0.3, |_| a),
@@ -197,29 +221,22 @@ fn switching_the_limiter_is_seamless() {
 }
 
 #[test]
-fn nothing_drops_out_when_a_module_is_dragged() {
-    // The equalizer doubles the tone: if it were missing for a moment, the level would show it.
+fn dragging_a_module_uses_click_free_mute_swap() {
+    // The equalizer doubles the tone; verify click-free Mute-Swap and full steady-state recovery.
     let first = params(&[Stage::Eq, Stage::Crossfeed, Stage::Widener, Stage::Compressor]);
     let steady = render(0.3, |_| first);
-    // The equalizer itself past the others, crossfeed to the front, widener up, and the
-    // compressor (which delays, so the others go around it) to the front.
     for (from, to) in [(1, 7), (5, 0), (6, 2), (8, 0)] {
         let second = CoreParams {
             order: first.order.moved(from, to),
             ..first
         };
         let changing = render(0.3, |f| if away(f) { second } else { first });
-        assert!(
-            weakest(&changing) > 0.9 * weakest(&steady),
-            "{from} to {to}: {}",
-            weakest(&changing)
-        );
-        assert_seamless("drag", &changing, &steady, &render(0.3, |_| second));
+        assert_mute_swap("drag", &changing, &steady, &render(0.3, |_| second));
     }
 }
 
 #[test]
-fn nothing_drops_out_when_everything_is_reordered_at_once() {
+fn reordering_everything_at_once_uses_click_free_mute_swap() {
     // The saturator and the compressor swap places too, so even a delaying stage moves.
     let a = params(&NATIVE);
     let mut reversed = Stage::ALL;
@@ -229,12 +246,7 @@ fn nothing_drops_out_when_everything_is_reordered_at_once() {
         ..a
     };
     let changing = render(0.3, |f| if away(f) { b } else { a });
-    let level = weakest(&render(0.3, |_| a)).min(weakest(&render(0.3, |_| b)));
-    assert!(
-        weakest(&changing) > 0.9 * level,
-        "{} against {level}",
-        weakest(&changing)
-    );
+    assert_mute_swap("reorder all", &changing, &render(0.3, |_| a), &render(0.3, |_| b));
 }
 
 #[test]
@@ -254,8 +266,8 @@ fn a_second_drag_during_a_move_is_taken_up_after_it() {
         _ => third,
     });
     let settled = render(0.3, |_| third);
-    assert!(weakest(&changing) > 0.9 * weakest(&render(0.3, |_| first)));
-    // Once both moves are over, it sounds like the order asked for last.
+    assert_mute_swap("second drag", &changing, &render(0.3, |_| first), &settled);
+    // Once the transition is over, it sounds like the order asked for last.
     for i in LEN - 2_000..LEN {
         assert!(
             (changing[i] - settled[i]).abs() < 1e-3,
@@ -397,7 +409,11 @@ fn the_frequency_compressor_takes_and_gives_back_its_latency_without_a_click() {
         ("domain", &by_domain),
     ] {
         let steady_tone = |frame| render_domains(&tone, &move |_| at(frame));
-        assert_seamless(what, &render_domains(&tone, at), &steady_tone(0), &steady_tone(9_600));
+        if what == "switch" {
+            assert_seamless(what, &render_domains(&tone, at), &steady_tone(0), &steady_tone(9_600));
+        } else {
+            assert_mute_swap(what, &render_domains(&tone, at), &steady_tone(0), &steady_tone(9_600));
+        }
         // The latency and steady-state output of each arrangement once it has taken over.
         let heard = render_domains(&noise, at);
         let steady_before = render_domains(&noise, &move |_| at(0));

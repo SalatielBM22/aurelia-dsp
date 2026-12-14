@@ -33,8 +33,7 @@ pub use loudness::{Leveler, LoudnessMeter};
 pub use module::{DspModule, Param};
 pub use reverb::{FDN_CHANNELS, FdnReverb, fdn_workspace_len, hadamard8_in_place, householder_in_place};
 use runtime::kernel::Kernel;
-pub use runtime::rack::SpareConvolvers;
-use runtime::rack::{Block, Nodes, Spares};
+use runtime::rack::{Block, Nodes};
 pub use runtime::stages::{STAGE_COUNT, Stage, StageSet};
 pub use simd::{
     DENORMAL_GUARD, cheap_energy_crossfade, db_to_lin, detect_level, f32_to_q31, flush_denormal, lin_to_db, q31_add,
@@ -62,20 +61,17 @@ pub(crate) fn sizing_rate(fs: f64) -> f64 {
 /// What [`AureliaCore::replace`] asks of the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Replacement {
-    /// The slot is not heard: exchange the processor.
+    /// The slot is silent or not heard: exchange the processor now and retire the old one.
     Now,
-    /// Exchange it, keeping the outgoing one, if any, as spare until [`AureliaCore::replacing`] turns `None`.
-    Crossfade,
-    /// Something else is under way: ask again after this many samples.
+    /// A Mute-Swap fade-out or another transition is under way: ask again after this many samples.
     After(usize),
 }
 
-/// `f32` words [`AureliaCore::prepare`] needs at `fs`: the reverb's and the compressor's, twice
-/// each (the second ones run while the order changes), and the stereo delay lines standing in for
-/// stages that are off, for either order.
+/// `f32` words [`AureliaCore::prepare`] needs at `fs`: the reverb's and the compressor's, plus
+/// the stereo delay lines standing in for stages that are off.
 pub fn core_workspace_len(fs: f64) -> usize {
     let lines = AnalogSaturator::LATENCY_SAMPLES as usize;
-    2 * (fdn_workspace_len(fs) + compressor_workspace_len(fs)) + 4 * lines
+    fdn_workspace_len(fs) + compressor_workspace_len(fs) + 2 * lines
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -142,14 +138,7 @@ fn scrub(left: &mut [f32], right: &mut [f32]) {
 pub struct HostSlots<'a, L: LiveDspNode + ?Sized = BypassLiveNode> {
     /// The convolver pair, with scratch for it.
     pub convolver: Option<StereoConvolverSlot<'a>>,
-    /// A second pair with the same responses lets the convolver be moved in the chain without
-    /// dropping out (which pair plays is up to the core, so pass both on every call). During a
-    /// [`AureliaCore::replace`], the outgoing pair instead, absent if there was none.
-    pub spare_convolver: Option<SpareConvolvers<'a>>,
     pub live: Option<&'a mut L>,
-    /// The outgoing node during a replacement. A node that keeps a second instance of itself
-    /// ([`LiveDspNode::twin`]) needs no spare to be moved.
-    pub spare_live: Option<&'a mut dyn LiveDspNode>,
     /// For the compressor's spectral modes: an engine planned for
     /// [`Compressor3::spectral_fft_sizes`] that needs at most `N` words of scratch.
     pub spectral_fft: &'a dyn rtconv_simd::fft::FftEngine,
@@ -160,9 +149,7 @@ impl<'a, L: LiveDspNode + ?Sized> HostSlots<'a, L> {
     pub fn with_fft(spectral_fft: &'a dyn rtconv_simd::fft::FftEngine) -> Self {
         Self {
             convolver: None,
-            spare_convolver: None,
             live: None,
-            spare_live: None,
             spectral_fft,
         }
     }
@@ -182,9 +169,6 @@ pub struct AureliaCore<'a> {
     pub dither: StereoDither,
     /// Runs the movable stages, see `runtime/kernel.rs`.
     kernel: Kernel<'a, STAGE_COUNT>,
-    spare: Spares<'a>,
-    /// Host processors whose second instance is the one in use, one bit each.
-    flipped: u16,
     smoother: runtime::smooth::Smoother,
 }
 
@@ -205,9 +189,7 @@ impl<'a> AureliaCore<'a> {
         error::check_workspace(required, provided)?;
         let too_small = AureliaError::WorkspaceTooSmall { required, provided };
         let (reverb_workspace, rest) = workspace.split_at_mut(fdn_workspace_len(fs));
-        let (spare_reverb_workspace, rest) = rest.split_at_mut(fdn_workspace_len(fs));
-        let (compressor_workspace, rest) = rest.split_at_mut(compressor_workspace_len(fs));
-        let (spare_compressor_workspace, lines) = rest.split_at_mut(compressor_workspace_len(fs));
+        let (compressor_workspace, lines) = rest.split_at_mut(compressor_workspace_len(fs));
         let reverb = FdnReverb::try_prepare(fs, reverb_workspace)?;
         let mut core = Self {
             params: CoreParams::default(),
@@ -221,22 +203,14 @@ impl<'a> AureliaCore<'a> {
             compressor: Compressor3::try_prepare(fs, compressor_workspace)?,
             limiter: TruePeakLimiter::new(fs),
             dither: StereoDither::new(24, DitherProfile::for_sample_rate(fs)),
-            kernel: Kernel::new([0; STAGE_COUNT], 1, &mut []).ok_or(too_small)?,
-            spare: Spares {
-                analog: AnalogSaturator::new(fs),
-                eq: ParametricEqBank::new(),
-                bass: VirtualBass::new(fs),
-                crossfeed: Bs2bCrossfeed::new(fs, Bs2bPreset::Default),
-                widener: StereoWidener::new(fs),
-                reverb: FdnReverb::try_prepare(fs, spare_reverb_workspace)?,
-                compressor: Compressor3::try_prepare(fs, spare_compressor_workspace)?,
-            },
-            flipped: 0,
+            kernel: Kernel::new([0; STAGE_COUNT], 1, 1, &mut []).ok_or(too_small)?,
             smoother: runtime::smooth::Smoother::new(fs),
         };
         let delays = Stage::ALL.map(|stage| core.module(stage).map_or(0, |module| module.latency() as usize));
-        // 10 ms for every crossfade of the chain.
-        core.kernel = Kernel::new(delays, (fs * 0.010) as usize, lines).ok_or(too_small)?;
+        // 10 ms for single-stage bypass crossfades, 5 ms out / 5 ms in for Mute-Swap.
+        let slot_fade = (fs * 0.010) as usize;
+        let mute_fade = libm::round(fs * 0.005).max(1.0) as usize;
+        core.kernel = Kernel::new(delays, slot_fade, mute_fade, lines).ok_or(too_small)?;
         Ok(core)
     }
 
@@ -264,7 +238,6 @@ impl<'a> AureliaCore<'a> {
         self.limiter.reset();
         self.dither.reset();
         self.kernel.reset();
-        self.flipped = 0;
     }
 
     /// Whether the stage is processing audio. Nothing is until the first block.
@@ -275,38 +248,24 @@ impl<'a> AureliaCore<'a> {
     /// Tells the chain that the processor of a host slot (convolver, live node) is about to be
     /// exchanged, the first one and its removal included, and how many samples the new one needs
     /// before its output means something (`warm_up`: the delay built into a linear-phase response,
-    /// else 0). On [`Replacement::Crossfade`], pass the incoming processor as the slot's and the
-    /// outgoing one, if there was one, as its spare in the [`HostSlots`] until
-    /// [`Self::replacing`] turns `None`: the chain goes from one to the other without a hole.
+    /// else 0).
+    ///
+    /// On [`Replacement::Now`], exchange the processor immediately and retire the old one. On
+    /// [`Replacement::After`], process that many samples (allowing the 5 ms half-cosine fade-out
+    /// or a preceding transition to reach silence) and call again.
     pub fn replace(&mut self, stage: Stage, warm_up: usize) -> Replacement {
         if !matches!(stage, Stage::Convolver | Stage::Live) {
             return Replacement::Now;
         }
         match self.kernel.replace(stage as usize, self.params.stages.bits(), warm_up) {
-            Ok(false) => Replacement::Now,
-            Ok(true) => {
-                self.flipped &= !(1 << stage as u16);
-                Replacement::Crossfade
-            }
+            Ok(()) => Replacement::Now,
             Err(wait) => Replacement::After(wait),
         }
     }
 
-    /// The host slot whose processor is being crossfaded out.
-    pub fn replacing(&self) -> Option<Stage> {
-        let stage = self.kernel.replacing().map(|node| Stage::ALL[node]);
-        stage.filter(|stage| matches!(stage, Stage::Convolver | Stage::Live))
-    }
-
-    /// Samples left of the change of order or of processor under way, if any.
+    /// Samples left of the Mute-Swap under way, if any.
     pub fn change_remaining(&self) -> Option<usize> {
         self.kernel.remaining()
-    }
-
-    /// Whether the slot is running its spare rather than the processor passed as its own: what a
-    /// host has to hand over as outgoing when it exchanges them.
-    pub fn uses_spare(&self, stage: Stage) -> bool {
-        self.flipped & (1 << stage as u16) != 0
     }
 
     pub fn process_f32_planar<F, L>(
@@ -329,8 +288,7 @@ impl<'a> AureliaCore<'a> {
         self.process_with_spares(left, right, slots);
     }
 
-    /// [`Self::process_f32_planar`] with everything the host lends for the block, spares included:
-    /// see [`HostSlots`].
+    /// [`Self::process_f32_planar`] with the host processors lent in [`HostSlots`].
     pub fn process_with_spares<L>(&mut self, left: &mut [f32], right: &mut [f32], mut slots: HostSlots<'_, L>)
     where
         L: LiveDspNode + ?Sized,
@@ -362,8 +320,6 @@ impl<'a> AureliaCore<'a> {
                     widener: &mut self.widener,
                     reverb: &mut self.reverb,
                     compressor: &mut self.compressor,
-                    spares: &mut self.spare,
-                    flipped: &mut self.flipped,
                 },
                 slots: &mut slots,
             };

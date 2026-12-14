@@ -81,14 +81,6 @@ impl<'a> DualRes<'a> {
         self.delay_pos = 0;
     }
 
-    pub(super) fn copy_from(&mut self, other: &DualRes<'_>) {
-        self.short.copy_from(&other.short);
-        self.delay_len = other.delay_len;
-        self.delay_pos = other.delay_pos;
-        let len = self.delay.len().min(other.delay.len());
-        self.delay[..len].copy_from_slice(&other.delay[..len]);
-    }
-
     /// Processes a stereo block through parallel long + delayed short WOLA frames.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn process_block(
