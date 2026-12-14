@@ -20,21 +20,12 @@ use crate::runtime::fade::{CHUNK, copy, crossfade, ramp, ramp_cosine};
 
 /// The processors behind the node numbers.
 pub(crate) trait Rack {
-    /// Runs the node in place.
     fn process(&mut self, node: usize, left: &mut [f32], right: &mut [f32]);
-
-    /// The delay beyond its line of a setting the node has waiting to be taken up.
     fn pending(&mut self, node: usize) -> Option<usize>;
-
-    /// Takes it up.
     fn adopt(&mut self, node: usize);
-
-    /// Forgets what the node has heard.
     fn reset(&mut self, node: usize);
-
-    /// Clears signal buffers while preserving gain-reduction envelopes (for Mute-Swap reorder).
+    /// Clears signal buffers while preserving gain-reduction envelopes (for Mute-Swap).
     fn reset_signal(&mut self, node: usize);
-
     /// Whether the node can emit non-zero output for zero input (e.g. a host live synth/offset).
     fn may_emit_dc(&self, node: usize) -> bool;
 }
@@ -282,9 +273,7 @@ impl<'a, const N: usize> Kernel<'a, N> {
             let mut len = n - done;
             if let Some(swap) = self.swap {
                 match swap.phase {
-                    SwapPhase::FadeOut { progress } => {
-                        len = len.min(self.mute_fade - progress);
-                    }
+                    SwapPhase::FadeOut { progress } => len = len.min(self.mute_fade - progress),
                     SwapPhase::AwaitingHost => {
                         if let (Some(l), Some(r)) = (left.get_mut(done..n), right.get_mut(done..n)) {
                             l.fill(0.0);
@@ -293,17 +282,14 @@ impl<'a, const N: usize> Kernel<'a, N> {
                         return;
                     }
                     SwapPhase::Warmup { elapsed, total } => {
-                        len = len.min(total - elapsed);
-                        if elapsed < self.mute_fade {
-                            len = len.min(self.mute_fade - elapsed);
-                        }
+                        let ramp_rem = self.mute_fade.saturating_sub(elapsed);
+                        len = len.min(total - elapsed).min(if ramp_rem > 0 { ramp_rem } else { len });
                     }
                     SwapPhase::FadeIn { progress, warmup } => {
-                        len = len.min(self.mute_fade - progress);
-                        let since_swap = warmup.saturating_add(progress);
-                        if since_swap < self.mute_fade {
-                            len = len.min(self.mute_fade - since_swap);
-                        }
+                        let ramp_rem = self.mute_fade.saturating_sub(warmup.saturating_add(progress));
+                        len = len
+                            .min(self.mute_fade - progress)
+                            .min(if ramp_rem > 0 { ramp_rem } else { len });
                     }
                 }
             } else {
@@ -410,6 +396,23 @@ impl<'a, const N: usize> Kernel<'a, N> {
         }
     }
 
+    /// Clears signal buffers of stages after `pivot` in `order` (or all stages when `pivot` is
+    /// `None`), preserving compressor gain envelopes so echo/FDN stages never ingest a step.
+    fn reset_from(&mut self, rack: &mut impl Rack, order: [u8; N], pivot: Option<usize>, frozen_on: u16) {
+        let mut past = pivot.is_none();
+        for raw in order {
+            let node = usize::from(raw) % N;
+            if past {
+                self.lines[node].reset();
+                if frozen_on & bit(node) != 0 {
+                    rack.reset_signal(node);
+                }
+            } else if pivot == Some(node) {
+                past = true;
+            }
+        }
+    }
+
     /// Runs one slice of a Mute-Swap in strict 1x WCET. Out of line so the steady path keeps its
     /// minimal frame.
     #[inline(never)]
@@ -429,12 +432,7 @@ impl<'a, const N: usize> Kernel<'a, N> {
                     match swap.action {
                         SwapAction::Reorder(new_order) => {
                             self.order = Some(new_order);
-                            for (node, line) in self.lines.iter_mut().enumerate() {
-                                line.reset();
-                                if swap.frozen_on & bit(node) != 0 {
-                                    rack.reset_signal(node);
-                                }
-                            }
+                            self.reset_from(rack, new_order, None, swap.frozen_on);
                             let warmup: usize = (0..N)
                                 .filter(|&node| swap.frozen_on & bit(node) != 0)
                                 .map(|node| self.settle[node])
@@ -445,13 +443,15 @@ impl<'a, const N: usize> Kernel<'a, N> {
                             let node = node % N;
                             let warmup = if self.take_up(rack, node) {
                                 self.slots[node] = self.full(node);
+                                self.reset_from(rack, order, Some(node), swap.frozen_on);
                                 self.settle[node]
                             } else {
                                 0
                             };
                             swap.phase = SwapPhase::after_swap(warmup);
                         }
-                        SwapAction::HostReplace { .. } => {
+                        SwapAction::HostReplace { node, .. } => {
+                            self.reset_from(rack, order, Some(node % N), swap.frozen_on);
                             swap.phase = SwapPhase::AwaitingHost;
                         }
                     }
