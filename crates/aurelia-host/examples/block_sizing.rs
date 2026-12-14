@@ -133,7 +133,7 @@ fn main() {
         "compressor workspace  : {:6} KiB",
         compressor_workspace_len(FS) * 4 / 1024
     );
-    // Reverb and compressor twice, and the delay lines of the chain.
+    // Single reverb and compressor instance, plus the delay lines of the chain.
     println!("core workspace, all   : {:6} KiB", core_workspace_len(FS) * 4 / 1024);
     println!(
         "core state            : {:6.1} KiB",

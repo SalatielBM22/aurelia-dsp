@@ -34,8 +34,8 @@ fn a_shape_the_chain_cannot_feed_keeps_the_signal() {
 }
 
 #[test]
-fn a_faust_node_brings_the_second_instance_a_move_needs() {
-    let mut node = FaustLiveNode::from_source(
+fn a_control_can_be_set_by_name_and_by_index_on_stereo_and_mono_nodes() {
+    let mut stereo = FaustLiveNode::from_source(
         "g",
         "g = hslider(\"gain\", 0.5, 0, 1, 0.01); process = *(g), *(g);",
         48_000.0,
@@ -43,16 +43,12 @@ fn a_faust_node_brings_the_second_instance_a_move_needs() {
         FaustBackend::Interp,
     )
     .unwrap();
-    // A control set on the node reaches both.
-    assert!(node.set_control("gain", 0.25));
+    assert!(stereo.set_control("gain", 0.25));
     let (mut l, mut r) = ([1.0f32; 8], [1.0f32; 8]);
-    node.twin().expect("a second instance").process_in_place(&mut l, &mut r);
-    assert_eq!(l, [0.25; 8]);
-}
+    stereo.process_in_place(&mut l, &mut r);
+    assert_eq!((l, r), ([0.25; 8], [0.25; 8]));
 
-#[test]
-fn a_control_can_be_set_by_its_index_on_every_instance() {
-    let mut node = FaustLiveNode::from_source(
+    let mut mono = FaustLiveNode::from_source(
         "g",
         "g = hslider(\"gain\", 0.5, 0, 1, 0.01); process = *(g);",
         48_000.0,
@@ -60,14 +56,12 @@ fn a_control_can_be_set_by_its_index_on_every_instance() {
         FaustBackend::Interp,
     )
     .unwrap();
-    assert_eq!(node.controls().len(), 1);
-    assert!(node.set_control_by_index(0, 0.25));
-    assert!(!node.set_control_by_index(1, 0.25));
-    assert!(!node.set_control_by_index(0, f64::NAN));
-    // Mono: the right channel runs a second instance, and the twin has both.
+    assert_eq!(mono.controls().len(), 1);
+    assert!(mono.set_control_by_index(0, 0.25));
+    assert!(!mono.set_control_by_index(1, 0.25));
+    assert!(!mono.set_control_by_index(0, f64::NAN));
+    // Mono: the right channel runs a second FaustDsp instance internally.
     let (mut l, mut r) = ([1.0f32; 8], [1.0f32; 8]);
-    node.process_in_place(&mut l, &mut r);
+    mono.process_in_place(&mut l, &mut r);
     assert_eq!((l, r), ([0.25; 8], [0.25; 8]));
-    node.twin().expect("a second instance").process_in_place(&mut l, &mut r);
-    assert_eq!((l, r), ([0.0625; 8], [0.0625; 8]));
 }

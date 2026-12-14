@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use aurelia_core::{
-    AureliaCore, AureliaError, Compressor3, HostSlots, LiveDspNode, Replacement, SpareConvolvers, Stage, StereoDither,
+    AureliaCore, AureliaError, Compressor3, HostSlots, LiveDspNode, Replacement, Stage, StereoDither,
     core_workspace_len,
 };
 use aurelia_owned::{Borrower, Owned};
@@ -33,7 +33,6 @@ use command::Retired;
 pub use meters::Meters;
 use meters::SharedMeters;
 pub use stereo_ir::StereoIr;
-use stereo_ir::spare_pair;
 
 /// Changes that can wait for the audio thread.
 const QUEUE: usize = 256;
@@ -46,11 +45,6 @@ impl Borrower for Core {
     type At<'a> = AureliaCore<'a>;
 }
 
-/// The node with the bound of its type tied to the borrow, as [`HostSlots`] takes it.
-fn shorten<'a>(node: Option<&'a mut (dyn LiveDspNode + '_)>) -> Option<&'a mut dyn LiveDspNode> {
-    node.map(|node| node as &mut dyn LiveDspNode)
-}
-
 /// The whole processor, owning all its memory. Move it to the audio thread and call
 /// [`Self::process`] there.
 pub struct Engine {
@@ -58,12 +52,7 @@ pub struct Engine {
     fs: f64,
     ir: Option<Box<StereoIr>>,
     live: Option<Box<dyn LiveDspNode + Send>>,
-    /// The processors being crossfaded out, until the chain is done with them.
-    old_ir: Option<Box<StereoIr>>,
-    old_ir_spare: bool,
-    old_live: Option<Box<dyn LiveDspNode + Send>>,
-    old_live_spare: bool,
-    /// Replacements waiting for the chain to be free.
+    /// Replacements waiting for the chain to reach silence or finish an active transition.
     next_ir: Option<Option<Box<StereoIr>>>,
     next_live: Option<Option<Box<dyn LiveDspNode + Send>>>,
     commands: Consumer<Command>,
@@ -172,10 +161,6 @@ impl Engine {
             fs,
             ir: None,
             live: None,
-            old_ir: None,
-            old_ir_spare: false,
-            old_live: None,
-            old_live_spare: false,
             next_ir: None,
             next_live: None,
             commands: command_rx,
@@ -214,53 +199,38 @@ impl Engine {
         self.publish(&left[..n], &right[..n]);
     }
 
-    /// Lets go of what has been crossfaded out and starts the replacements waiting. Returns how
-    /// many samples to run, at most, before calling again.
+    /// Starts or completes pending host processor replacements via Mute-Swap. Returns how many
+    /// samples to run, at most, before calling again so the swap lands on the exact silent sample.
     fn exchange(&mut self) -> Option<usize> {
-        if self.core.with(|core| core.replacing().is_none()) {
-            if let Some(old) = self.old_ir.take() {
-                self.retire(Retired::Ir(old));
-            }
-            if let Some(old) = self.old_live.take() {
-                self.retire(Retired::Live(old));
-            }
-        }
+        let mut wait: Option<usize> = None;
         if let Some(next) = self.next_ir.take() {
-            let spare = self.core.with(|core| core.uses_spare(Stage::Convolver));
             let warm_up = next.as_ref().map_or(0, |ir| ir.warm_up);
             match self.core.with_mut(|core| core.replace(Stage::Convolver, warm_up)) {
-                Replacement::After(wait) => {
-                    self.next_ir = Some(next);
-                    return Some(wait);
-                }
                 Replacement::Now => {
                     if let Some(old) = std::mem::replace(&mut self.ir, next) {
                         self.retire(Retired::Ir(old));
                     }
                 }
-                Replacement::Crossfade => {
-                    (self.old_ir, self.old_ir_spare) = (std::mem::replace(&mut self.ir, next), spare);
+                Replacement::After(w) => {
+                    self.next_ir = Some(next);
+                    wait = Some(wait.map_or(w, |cur| cur.min(w)));
                 }
             }
         }
         if let Some(next) = self.next_live.take() {
-            let spare = self.core.with(|core| core.uses_spare(Stage::Live));
             match self.core.with_mut(|core| core.replace(Stage::Live, 0)) {
-                Replacement::After(wait) => {
-                    self.next_live = Some(next);
-                    return Some(wait);
-                }
                 Replacement::Now => {
                     if let Some(old) = std::mem::replace(&mut self.live, next) {
                         self.retire(Retired::Live(old));
                     }
                 }
-                Replacement::Crossfade => {
-                    (self.old_live, self.old_live_spare) = (std::mem::replace(&mut self.live, next), spare);
+                Replacement::After(w) => {
+                    self.next_live = Some(next);
+                    wait = Some(wait.map_or(w, |cur| cur.min(w)));
                 }
             }
         }
-        self.core.with(|core| core.replacing().and(core.change_remaining()))
+        wait
     }
 
     fn apply(&mut self, command: Command) {
@@ -346,69 +316,25 @@ impl Engine {
     }
 
     fn run(&mut self, left: &mut [f32], right: &mut [f32]) {
-        let (ir, old_ir, old_ir_spare) = (&mut self.ir, &mut self.old_ir, self.old_ir_spare);
+        let ir = &mut self.ir;
         let live = self.live.as_deref_mut();
-        // The outgoing node's instance that was playing.
-        let spare_live: Option<&mut dyn LiveDspNode> = match &mut self.old_live {
-            Some(old) => {
-                if self.old_live_spare && old.twin().is_some() {
-                    old.twin()
-                } else {
-                    Some(&mut **old)
-                }
-            }
-            None => None,
-        };
-        // A first response has nothing to be crossfaded from, not even its own spare.
-        let incoming_ir = self.core.with(|core| core.replacing() == Some(Stage::Convolver));
         let spectral = &self.spectral_fft;
         self.core.with_mut(|core| {
-            type Slots<'a> = HostSlots<'a, dyn LiveDspNode + Send>;
-            match (ir, old_ir) {
-                (Some(ir), None) => {
-                    let p = &mut ir.pairs;
-                    let spare: SpareConvolvers = (&mut p.spare_left, &mut p.spare_right);
-                    let slots = Slots {
-                        convolver: Some((&mut p.left, &mut p.right, &mut p.scratch_l, &mut p.scratch_r)),
-                        spare_convolver: (!incoming_ir).then_some(spare),
-                        live,
-                        spare_live: shorten(spare_live),
-                        spectral_fft: spectral,
-                    };
-                    core.process_with_spares(left, right, slots);
-                }
-                (Some(ir), Some(old)) => {
-                    let p = &mut ir.pairs;
-                    let o = &mut old.pairs;
-                    let slots = Slots {
-                        convolver: Some((&mut p.left, &mut p.right, &mut p.scratch_l, &mut p.scratch_r)),
-                        spare_convolver: Some(spare_pair(o, !old_ir_spare)),
-                        live,
-                        spare_live: shorten(spare_live),
-                        spectral_fft: spectral,
-                    };
-                    core.process_with_spares(left, right, slots);
-                }
-                (None, Some(old)) => {
-                    let o = &mut old.pairs;
-                    let slots = Slots {
-                        spare_convolver: Some(spare_pair(o, !old_ir_spare)),
-                        live,
-                        spare_live: shorten(spare_live),
-                        ..Slots::with_fft(spectral)
-                    };
-                    core.process_with_spares(left, right, slots);
-                }
-                (None, None) => core.process_with_spares(
-                    left,
-                    right,
-                    Slots {
-                        live,
-                        spare_live: shorten(spare_live),
-                        ..Slots::with_fft(spectral)
-                    },
-                ),
-            }
+            let convolver = ir.as_mut().map(|ir| {
+                let p = &mut ir.pairs;
+                (
+                    &mut p.left as &mut dyn aurelia_core::ConvolverNode,
+                    &mut p.right as &mut dyn aurelia_core::ConvolverNode,
+                    p.scratch_l.as_mut_slice(),
+                    p.scratch_r.as_mut_slice(),
+                )
+            });
+            let slots: HostSlots<'_, dyn LiveDspNode + Send> = HostSlots {
+                convolver,
+                live,
+                spectral_fft: spectral,
+            };
+            core.process_with_spares(left, right, slots);
         });
     }
 
