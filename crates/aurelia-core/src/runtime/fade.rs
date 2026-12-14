@@ -6,17 +6,33 @@
 /// Longest stretch run at once while something is being crossfaded.
 pub(crate) const CHUNK: usize = 64;
 
-/// Shape of every crossfade: 0 to 1 with no slope at either end, so that it has no corners to
+/// Shape of every slot crossfade: 0 to 1 with no slope at either end, so that it has no corners to
 /// hear.
 #[inline]
 pub(crate) fn smooth_step(x: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-/// Applies `gain(i)`, 0 to 1 along the fade, to sample `i`.
+/// Half-cosine `C^1` envelope: 0 to 1 with zero derivative at both endpoints, used by Mute-Swap.
+#[inline]
+pub(crate) fn half_cosine(x: f32) -> f32 {
+    let t = x.clamp(0.0, 1.0);
+    0.5 - 0.5 * libm::cosf(core::f32::consts::PI * t)
+}
+
+/// Applies `smooth_step(gain(i))`, 0 to 1 along the fade, to sample `i`.
 pub(crate) fn ramp(left: &mut [f32], right: &mut [f32], gain: impl Fn(usize) -> f32) {
     for (i, (a, b)) in left.iter_mut().zip(right).enumerate() {
         let g = smooth_step(gain(i));
+        *a *= g;
+        *b *= g;
+    }
+}
+
+/// Applies `half_cosine(gain(i))`, 0 to 1 along the fade, to sample `i`.
+pub(crate) fn ramp_cosine(left: &mut [f32], right: &mut [f32], gain: impl Fn(usize) -> f32) {
+    for (i, (a, b)) in left.iter_mut().zip(right).enumerate() {
+        let g = half_cosine(gain(i));
         *a *= g;
         *b *= g;
     }

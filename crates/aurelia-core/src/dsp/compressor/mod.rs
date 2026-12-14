@@ -263,38 +263,23 @@ impl<'a> Compressor3<'a> {
         spectral::fft_sizes(crate::sizing_rate(fs))
     }
 
-    /// Becomes a full copy of `other` (signal state included); both must share sample rate.
-    pub(crate) fn copy_from(&mut self, other: &Compressor3<'_>) {
-        self.active_mode = other.active_mode;
-        self.wanted_mode = other.wanted_mode;
-        self.active_gran = other.active_gran;
-        self.wanted_gran = other.wanted_gran;
-        self.crossover_hz = other.crossover_hz;
-        self.lr4 = other.lr4;
-        self.long_lane.copy_from(&other.long_lane);
-        self.pseudo_mr.copy_from(&other.pseudo_mr);
-        self.dual_res.copy_from(&other.dual_res);
-        self.retune_crossovers = other.retune_crossovers;
-        self.retune_pseudo = other.retune_pseudo;
-        self.bands = other.bands;
-        self.times_ms = other.times_ms;
-        self.time_constant_ms = other.time_constant_ms;
-        self.ballistics_time = other.ballistics_time;
-        self.ballistics_long = other.ballistics_long;
-        self.ballistics_short = other.ballistics_short;
-        self.states = other.states;
-        self.applied = other.applied;
-        self.slope = other.slope;
-        self.peak_acc = other.peak_acc;
-        self.count = other.count;
-    }
-
     pub fn reset(&mut self) {
         self.lr4.reset();
         self.long_lane.reset();
         self.dual_res.reset();
         self.states = BandStates::default();
         self.applied = [1.0; 3];
+        self.slope = [0.0; 3];
+        self.peak_acc = [0.0; 3];
+        self.count = 0;
+    }
+
+    /// Clears crossover and WOLA signal buffers while preserving the gain-reduction envelope
+    /// across a Mute-Swap chain reorder.
+    pub(crate) fn reset_signal(&mut self) {
+        self.lr4.reset();
+        self.long_lane.reset();
+        self.dual_res.reset();
         self.slope = [0.0; 3];
         self.peak_acc = [0.0; 3];
         self.count = 0;

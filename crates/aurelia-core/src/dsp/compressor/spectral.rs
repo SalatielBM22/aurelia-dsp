@@ -230,27 +230,6 @@ impl<'a> WolaLane<'a> {
         self.hop_pos = 0;
     }
 
-    pub(super) fn copy_from(&mut self, other: &WolaLane<'_>) {
-        self.size = other.size;
-        self.n = other.n;
-        self.hop = other.hop;
-        self.bins = other.bins;
-        self.hist_pos = other.hist_pos;
-        self.ola_pos = other.ola_pos;
-        self.hop_pos = other.hop_pos;
-        for (dst, src) in [
-            (&mut *self.history, &*other.history),
-            (&mut *self.ola, &*other.ola),
-            (&mut *self.window, &*other.window),
-            (&mut *self.scale, &*other.scale),
-            (&mut *self.low_w, &*other.low_w),
-            (&mut *self.high_w, &*other.high_w),
-        ] {
-            let len = dst.len().min(src.len());
-            dst[..len].copy_from_slice(&src[..len]);
-        }
-    }
-
     /// Exchanges one stereo sample with the WOLA ring buffers. Returns `true` when `hop` samples
     /// have arrived and a transform frame must run before the next sample.
     #[inline]
@@ -498,16 +477,6 @@ impl<'a> PseudoMrTables<'a> {
                 *a_out = a as f32;
                 *s_out = (sides / (n as f64 * energy)) as f32;
             }
-        }
-    }
-
-    pub(super) fn copy_from(&mut self, other: &PseudoMrTables<'_>) {
-        for (dst, src) in [
-            (&mut *self.smoothing, &*other.smoothing),
-            (&mut *self.pseudo_scale, &*other.pseudo_scale),
-        ] {
-            let len = dst.len().min(src.len());
-            dst[..len].copy_from_slice(&src[..len]);
         }
     }
 }

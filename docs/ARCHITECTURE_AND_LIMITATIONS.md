@@ -18,7 +18,7 @@ Split along what is likely to change (Parnas): the DSP of a stage, how stages ar
 
 ```text
 crates/aurelia-core/src/
-├── lib.rs                 AureliaCore, CoreParams, HostSlots, core_workspace_len; public re-exports (406 LOC)
+├── lib.rs                 AureliaCore, CoreParams, HostSlots, core_workspace_len; public re-exports (379 LOC)
 ├── error.rs               AureliaError
 ├── simd.rs                fearless_simd helpers, denormal guard, dB and Q31 conversions
 ├── dsp/                   the stages and their processors; know nothing of order or switching
@@ -42,9 +42,9 @@ crates/aurelia-core/src/
     ├── stages.rs          the registry: one line per movable stage (stages! macro)
     ├── chain.rs           ChainOrder
     ├── module.rs          DspModule, Param
-    ├── kernel.rs          order, switches and replacements with crossfades (474 LOC)
+    ├── kernel.rs          order, continuous slot bypasses, and strict 1x WCET Mute-Swap (540 LOC)
     ├── rack.rs            what the kernel's node numbers stand for; the only place kernel meets DSP
-    ├── delay.rs, fade.rs  stand-in delay lines, crossfade primitives
+    ├── delay.rs, fade.rs  stand-in delay lines, smooth-step and half-cosine fade primitives
     └── smooth.rs          20 ms control ramps, post gain ramp
 
 crates/aurelia-host/src/
@@ -53,7 +53,7 @@ crates/aurelia-host/src/
 │                          plan.rs (Wefers schedule & collision-free staggers), stage.rs (unordered FDL)
 ├── runtime/
 │   ├── engine/            mod.rs (Engine on the audio thread, Controller on the control thread),
-│   │                      command.rs, meters.rs, stereo_ir.rs (Arc<PreparedIr> shared across spares)
+│   │                      command.rs, meters.rs, stereo_ir.rs (single stereo pair, shared Arc<PreparedIr> when L==R)
 │   ├── state.rs           ChainState and its preset text (tests in state/tests.rs)
 │   ├── swap.rs            AtomicCoreParams, for hosts driving AureliaCore directly
 │   └── faust_node.rs      FaustLiveNode
@@ -81,9 +81,9 @@ The modules of the flat layout are re-exported at the crate roots (`pub use dsp:
 input → scrub NaN/Inf → leveler → [kernel: movable stages in ChainOrder] → post gain → limiter → dither → output
 ```
 
-- **Kernel** (`runtime/kernel.rs`). Knows its nodes by number only. A stage that is off is replaced by a delay line of its latency, so switching never moves the audio in time. A switch crossfades that stage over 10 ms. A new order is run beside the old one on second instances that carry on from the same state, then crossfaded: about 20 ms, 47 ms when the stretch includes the compressor. A change asked for during another waits for it.
-- **Rack** (`runtime/rack.rs`). Maps node numbers to the core's modules, their spares, and the host's processors in `HostSlots`.
-- **Host slots.** The convolver pair and the live node belong to the host and are lent for each block via `HostSlots<'a, L>`. Both primary (`StereoConvolverSlot<'a>`) and spare (`SpareConvolvers<'a>`) convolvers are `&mut dyn ConvolverNode`, allowing the host to plug in either `TimeLessNupcConvolver` (100% safe, owned, native unordered `timeless-fft`) or `HybridNupcConvolver` (`no_std`) cleanly without extra lifetimes or generics on `HostSlots`. One virtual call per convolved chunk is the price.
+- **Kernel** (`runtime/kernel.rs`). Knows its nodes by number only and enforces strict **1× WCET** (no stage or chain stretch ever runs two instances in parallel on the same sample). A stage that is off is replaced by a single delay line of its latency, so switching never moves the audio in time. A single-stage bypass (`run_slot`) crossfades that stage continuously with its delay line over 10 ms (no volume dip). Structural transitions — reordering active stages (`ChainOrder`), changing `Compressor3` transform/granularity (`pending`/`adopt`), or replacing a host convolver / live node (`replace`) — run a deterministic **Mute-Swap**: 5 ms half-cosine (`C^1`) fade-out → swap at silence (clearing downstream signal buffers while preserving `Compressor3` gain reduction) → silent warm-up when `settle > 0` → 5 ms half-cosine fade-in with $C^1$ input ramping so echo/FDN stages never ingest a step discontinuity.
+- **Rack** (`runtime/rack.rs`). Maps node numbers to the core's single-instance modules and the host's processors in `HostSlots`.
+- **Host slots.** The convolver pair and the live node belong to the host and are lent for each block via `HostSlots<'a, L>`. `StereoConvolverSlot<'a>` uses `&mut dyn ConvolverNode`, allowing the host to plug in either `TimeLessNupcConvolver` (100% safe, owned, native unordered `timeless-fft`) or `HybridNupcConvolver` (`no_std`) cleanly without extra lifetimes or generics on `HostSlots`. One virtual call per convolved chunk is the price.
 - **Latency.** Fixed by the sample rate: the saturator's 40 samples and the limiter's lookahead (240 at 48 kHz) are spent whether they run or not. It grows only while the compressor runs in a spectral transform (`Tight WOLA`, `Pseudo-MR`, or `Dual-Res` — frame length `512`/`1024`/`2048` default/`4096` at 44.1/48 kHz, scaled at 96/192 kHz up to `16384`) and by the delay built into an impulse response (its loudest tap). `Controller::latency_samples` reports it one block later.
 
 | fs | 44.1 kHz | 48 kHz | 96 kHz | 192 kHz |
@@ -106,13 +106,14 @@ Measured at 48 kHz (`examples/block_sizing.rs`, README):
 
 | What | Size |
 | :--- | ---: |
-| `AureliaCore` state, with the copies a move takes (`N` stereo chunks of 64 samples, 4.5 KiB) kept there rather than on the stack | 49.5 KiB |
-| Core workspace (`core_workspace_len`): reverb 60 KiB and worst-case compressor (`G4096 + DualRes`) 276 KiB, each twice, and the delay lines | 674 KiB |
+| `AureliaCore` state (single-instance modules, no `Spares`, no `old_lines`, no `heard` buffer) | 30.9 KiB |
+| Core workspace (`core_workspace_len`): reverb 60 KiB and worst-case compressor (`G4096 + DualRes`) 276 KiB, each once, plus single delay lines | 337 KiB |
 | `TimeLessNupcConvolver` per channel (`PreparedIr` + runtime), 4096 taps / 65536 taps | 139 KiB (38 shared + 100 rt) / 1341 KiB (543 shared + 798 rt) |
-| `StereoIr` total (primary + spare stereo pairs sharing `Arc<PreparedIr>`), 4096 / 65536 taps | 482 KiB / 4282 KiB (4.18 MiB) |
+| `StereoIr` total (single stereo pair; `L==R` shared `Arc<PreparedIr>` / true stereo `L!=R`), 4096 taps | 242 KiB / 280 KiB |
+| `StereoIr` total (single stereo pair; `L==R` shared `Arc<PreparedIr>` / true stereo `L!=R`), 65536 taps | 2142 KiB (2.09 MiB) / 2685 KiB (2.62 MiB) |
 | Command queue | 256 places |
 
-Memory that depends on the sample rate is lent by the caller, sized by `*_workspace_len(fs)`. The stack frames of the audio thread are bounded by the assembly audit (section 7): at most 1744 B on AArch64, in the kernel's move path; 1152 B for a steady block of the whole chain.
+Memory that depends on the sample rate is lent by the caller, sized by `*_workspace_len(fs)`. The stack frames of the audio thread are bounded by the assembly audit (section 7): at most 960 B on AArch64 (`aurelia_hotloop_kernel`; `Compressor3::run` 912 B; `Kernel::run_slot` 672 B; `Kernel::run_swap` 256 B).
 
 ## 6. State and presets
 
@@ -135,7 +136,7 @@ Memory that depends on the sample rate is lent by the caller, sized by `*_worksp
 
 `crates/aurelia-host/examples/asm_hotloops.rs` has one outlined `aurelia_hotloop_*` function per stage the audio thread runs (EQ, limiter, reverb, compressor in either domain, saturator, virtual bass, crossfeed, widener, dither, and the whole chain in a steady block). `scripts/check_asm.py` reads `llvm-objdump -d --demangle` of its release build, follows direct calls from those roots into `aurelia_core`, and fails on any allocator call, any panic edge inside a loop (a branch from inside a backward-branch range to a panic call or its cold block) and any stack frame over 2048 B. Calls through a vtable cannot be followed; every module reached that way has a root of its own. `HybridNupcConvolver` is not followed: its loops are those of `rtconv-simd`, inlined into it, which this repository does not change; the auditor lists it as not followed.
 
-The first run found 142 panic edges in the loops of 11 functions and a 7600 B frame. Indices the compiler could not see in range (node numbers from orders read at run time, ring positions, slices at offsets) are now taken `% N`, saturated with `min`, or asked with `get`, `get_mut` and `split_at_*_checked`; the copies a reorder takes live in the kernel's state, and its move path is out of line. None of it changes a sample for a valid state: the suites and the oracle give the same numbers. Measured on an ARM64 Android phone, release build as in CI (including `aurelia_hotloop_compressor_lr4`, `_wola`, `_dual_res`, and `aurelia_hotloop_convolver_timeless` following `aurelia_host::convolver::*`): 49 functions reached, 0 allocator calls, 0 panic edges in loops, largest frame 1744 B (`TimeLessNupcConvolver::process_block` = 240 B, `StageRuntime::*` <= 192 B).
+The first run found 142 panic edges in the loops of 11 functions and a 7600 B frame. Indices the compiler could not see in range (node numbers from orders read at run time, ring positions, slices at offsets) are now taken `% N`, saturated with `min`, or asked with `get`, `get_mut` and `split_at_*_checked`; the Mute-Swap path (`run_swap`) is out of line and requires no stack copies or spare state. None of it changes a sample for a valid state: the suites and the oracle give the same numbers. Measured on an ARM64 Android phone, release build as in CI (including `aurelia_hotloop_compressor_lr4`, `_wola`, `_dual_res`, and `aurelia_hotloop_convolver_timeless` following `aurelia_host::convolver::*`): 47 functions reached, 0 allocator calls, 0 panic edges in loops, largest frame 960 B (`aurelia_hotloop_kernel` = 960 B, `Compressor3::run` = 912 B, `Kernel::run_swap` = 256 B, `TimeLessNupcConvolver::process_block` = 240 B, `StageRuntime::*` <= 192 B).
 
 ### 7.2 Metrological oracle (`oracle-mpmath`)
 
@@ -173,7 +174,7 @@ The first run found 142 panic edges in the loops of 11 functions and a 7600 B fr
 - The saturator is 4× oversampled without antiderivative antialiasing: with 15–20 kHz tones it aliases at −139 dBFS (no drive, −20 dBFS), −94 dBFS (no drive, −1 dBFS) and −64 dBFS (6 dB drive, −1 dBFS).
 - The limiter guarantees its ceiling on the BS.1770 4× meter, which under-reads: at −1 dBTP a 32× reference shows −0.76 dBTP on EBU signal 20 at +6 dB and +0.4 dBTP on full-band white noise.
 - Matched bells stay within 0.9 dB of the analog curve up to 20 kHz and shelves within 0.75 dB (RBJ: up to 6.5 dB), over centres to 20 kHz, Q 0.7 to 2 and ±12 dB.
-- Switching compressor transforms or granularities crossfades over 10 ms between two signals with different latencies (up to 42.7 ms at 48 kHz / `G2048`), so a sustained tone can comb-filter briefly during the transition. `TimeLr4` is an all-pass sum (`AP2(f2) * AP2(f1)`) with flat magnitude (`< 1e-10 dB`) and minimum-delay phase dispersion around its crossover frequencies.
+- Switching compressor transforms or granularities, reordering active stages, or replacing an impulse response / live node performs a 5 ms half-cosine fade-out → silent swap (+ silent warm-up when `settle > 0`) → 5 ms half-cosine fade-in (strict 1× WCET, zero clicks, no comb-filtering across mismatched latencies). `TimeLr4` is an all-pass sum (`AP2(f2) * AP2(f1)`) with flat magnitude (`< 1e-10 dB`) and minimum-delay phase dispersion around its crossover frequencies.
 - Virtual bass makes sum and difference tones of two bass notes in the same band.
 - On a slow phone core the 99.9th percentile of block time can pass the deadline at small blocks (README, Block size); keep the audio thread on a fast core or use 512 frames or more.
 - A Faust program with a delay of its own adds it to the latency unreported.

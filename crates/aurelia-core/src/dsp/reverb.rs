@@ -84,16 +84,6 @@ pub struct FdnReverb<'a> {
 }
 
 impl<'a> FdnReverb<'a> {
-    /// Becomes a copy of `other`, tail included; both must be for the same sample rate.
-    pub(crate) fn copy_from(&mut self, other: &FdnReverb<'_>) {
-        let len = self.workspace.len().min(other.workspace.len());
-        self.workspace[..len].copy_from_slice(&other.workspace[..len]);
-        (self.offsets, self.lengths, self.pos) = (other.offsets, other.lengths, other.pos);
-        (self.damp, self.damp_state, self.feedback) = (other.damp, other.damp_state, other.feedback);
-        (self.wet, self.dry, self.rt60, self.damp_hz, self.fs) =
-            (other.wet, other.dry, other.rt60, other.damp_hz, other.fs);
-    }
-
     /// [`Self::try_prepare`], `None` on error.
     pub fn prepare(fs: f64, workspace: &'a mut [f32]) -> Option<Self> {
         Self::try_prepare(fs, workspace).ok()

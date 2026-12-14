@@ -3,56 +3,78 @@
 
 //! The real-time kernel of the effect chain, run like the inserts of a console strip. It knows
 //! nodes only by number: what each one does to a block is the [`Rack`]'s business, and the order
-//! they run in is a list that may change at any block. It guarantees, in bounded time and without
-//! allocating:
+//! they run in is a list that may change at any block. It guarantees, in bounded time, without
+//! allocating, and with strict 1x worst-case execution time (no stage or chain stretch ever runs
+//! two instances in parallel on the same sample):
 //!
 //! - one latency: every node costs its delay whether it runs or not, a delay line standing in;
-//! - switching a node crossfades it with that delay line, the others untouched;
-//! - a new order is run beside the old one, on second instances carrying on from the same state,
-//!   over the stretch where the two differ. The old order is heard until the new one has filled
-//!   up, then one is crossfaded into the other: nothing drops out;
-//! - a node with a single instance steps aside, moves unheard and comes back;
-//! - a node whose processor is replaced is crossfaded from the outgoing one to the incoming one
-//!   the same way.
+//! - switching a node crossfades that single stage with its delay line over 10 ms, the others
+//!   untouched;
+//! - structural transitions (reordering the chain, changing the compressor's transform or
+//!   granularity, or replacing a host convolver / live node) execute a deterministic Mute-Swap:
+//!   5 ms half-cosine fade-out -> swap at silence -> silent warm-up if `settle > 0` -> 5 ms
+//!   half-cosine fade-in.
 
 use crate::runtime::delay::Delay;
-use crate::runtime::fade::{CHUNK, copy, copy_into, crossfade, ramp};
+use crate::runtime::fade::{CHUNK, copy, crossfade, ramp, ramp_cosine};
 
 /// The processors behind the node numbers.
 pub(crate) trait Rack {
-    /// Runs the node in place; with `old`, the instance left behind by [`Self::fork`].
-    fn process(&mut self, node: usize, old: bool, left: &mut [f32], right: &mut [f32]);
-
-    /// Runs what the node's processor is replacing: nothing, if there was none before.
-    fn process_outgoing(&mut self, node: usize, left: &mut [f32], right: &mut [f32]);
-
-    /// The delay beyond its line of a setting the node has waiting to be taken up.
+    fn process(&mut self, node: usize, left: &mut [f32], right: &mut [f32]);
     fn pending(&mut self, node: usize) -> Option<usize>;
-
-    /// Takes it up.
     fn adopt(&mut self, node: usize);
-
-    /// Forgets what the node has heard.
     fn reset(&mut self, node: usize);
-
-    /// Whether the node has a second instance, for [`Self::fork`].
-    fn can_fork(&mut self, node: usize) -> bool;
-
-    /// Makes `old` run an instance that carries on from where the node is. The node itself goes on
-    /// either as it was or afresh.
-    fn fork(&mut self, node: usize);
+    /// Clears signal buffers while preserving gain-reduction envelopes (for Mute-Swap).
+    fn reset_signal(&mut self, node: usize);
+    /// Whether the node can emit non-zero output for zero input (e.g. a host live synth/offset).
+    fn may_emit_dc(&self, node: usize) -> bool;
 }
 
-/// A new order being taken up, or with `from == to` a processor being replaced. The two agree
-/// outside positions `first..=last`.
+/// Structural action performed at the silent midpoint of a Mute-Swap.
 #[derive(Clone, Copy)]
-struct Move<const N: usize> {
-    from: [u8; N],
-    to: [u8; N],
-    first: usize,
-    last: usize,
-    progress: usize,
-    len: usize,
+enum SwapAction<const N: usize> {
+    Reorder([u8; N]),
+    Reconfigure(usize),
+    HostReplace { node: usize, settle: usize },
+}
+
+impl<const N: usize> SwapAction<N> {
+    fn ramp_target(&self) -> Option<usize> {
+        match *self {
+            Self::Reorder(_) => None,
+            Self::Reconfigure(node) | Self::HostReplace { node, .. } => Some(node % N),
+        }
+    }
+}
+
+/// Deterministic phase of a strict 1x WCET Mute-Swap.
+#[derive(Clone, Copy)]
+enum SwapPhase {
+    FadeOut { progress: usize },
+    AwaitingHost,
+    Warmup { elapsed: usize, total: usize },
+    FadeIn { progress: usize, warmup: usize },
+}
+
+impl SwapPhase {
+    fn after_swap(warmup: usize) -> Self {
+        if warmup > 0 {
+            Self::Warmup {
+                elapsed: 0,
+                total: warmup,
+            }
+        } else {
+            Self::FadeIn { progress: 0, warmup: 0 }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Swap<const N: usize> {
+    action: SwapAction<N>,
+    phase: SwapPhase,
+    /// Stage switches frozen for the duration of the swap so bypasses do not interleave.
+    frozen_on: u16,
 }
 
 pub(crate) struct Kernel<'a, const N: usize> {
@@ -61,19 +83,14 @@ pub(crate) struct Kernel<'a, const N: usize> {
     /// How far each node is into being heard: 0 is off. Up to `prime` it runs unheard (its delay,
     /// what `settle` asks, and the fading in of its input), then it is crossfaded in until `full`.
     slots: [usize; N],
-    /// Nodes of a single instance standing aside to change places, one bit each.
-    aside: u16,
-    /// Samples a node needs before its output means something, beyond its delay (a response with
-    /// a delay built in).
+    /// Samples a node needs before its output means something, beyond its delay (a spectral frame
+    /// or a linear-phase impulse response with a delay built in).
     settle: [usize; N],
-    moving: Option<Move<N>>,
-    fade: usize,
-    /// Stand in for the nodes that delay while they are off, for each order of a move.
+    swap: Option<Swap<N>>,
+    slot_fade: usize,
+    mute_fade: usize,
+    /// Stand in for the nodes that delay while they are off.
     lines: [Delay<'a>; N],
-    old_lines: [Delay<'a>; N],
-    /// What each node hears in the old order while the inputs of a move turn (kept here rather
-    /// than on the stack of the audio thread: `N` stereo chunks).
-    heard: [[[f32; CHUNK]; 2]; N],
 }
 
 fn bit(node: usize) -> u16 {
@@ -84,25 +101,26 @@ fn bit(node: usize) -> u16 {
 // `N`. Each method that indexes by one first takes it `% N`, which changes nothing for a real node
 // and leaves no bounds check, hence no panic, in the loops of the audio thread.
 impl<'a, const N: usize> Kernel<'a, N> {
-    /// `delays[node]` samples of delay per node; `memory` must hold four times their sum.
-    pub(crate) fn new(delays: [usize; N], fade: usize, mut memory: &'a mut [f32]) -> Option<Self> {
+    /// `delays[node]` samples of delay per node; `memory` must hold twice their sum.
+    pub(crate) fn new(
+        delays: [usize; N],
+        slot_fade: usize,
+        mute_fade: usize,
+        mut memory: &'a mut [f32],
+    ) -> Option<Self> {
         let mut kernel = Self {
             order: None,
             slots: [0; N],
-            aside: 0,
             settle: [0; N],
-            moving: None,
-            fade: fade.max(1),
+            swap: None,
+            slot_fade: slot_fade.max(1),
+            mute_fade: mute_fade.max(1),
             lines: core::array::from_fn(|_| Delay::new(&mut [])),
-            old_lines: core::array::from_fn(|_| Delay::new(&mut [])),
-            heard: [[[0.0; CHUNK]; 2]; N],
         };
         for (node, &delay) in delays.iter().enumerate() {
-            for line in [&mut kernel.lines[node], &mut kernel.old_lines[node]] {
-                let (head, rest) = core::mem::take(&mut memory).split_at_mut_checked(2 * delay)?;
-                *line = Delay::new(head);
-                memory = rest;
-            }
+            let (head, rest) = core::mem::take(&mut memory).split_at_mut_checked(2 * delay)?;
+            kernel.lines[node] = Delay::new(head);
+            memory = rest;
         }
         Some(kernel)
     }
@@ -129,78 +147,88 @@ impl<'a, const N: usize> Kernel<'a, N> {
     pub(crate) fn reset(&mut self) {
         self.order = None;
         self.slots = [0; N];
-        (self.aside, self.moving) = (0, None);
-        self.lines.iter_mut().chain(&mut self.old_lines).for_each(Delay::reset);
+        self.swap = None;
+        self.lines.iter_mut().for_each(Delay::reset);
     }
 
-    /// The node whose processor is being replaced.
-    pub(crate) fn replacing(&self) -> Option<usize> {
-        self.moving
-            .filter(|m| m.from == m.to)
-            .and_then(|m| m.from.get(m.first).map(|&node| usize::from(node)))
-    }
-
-    /// Samples left of the move or replacement under way.
+    /// Samples left of the Mute-Swap under way, if any.
     pub(crate) fn remaining(&self) -> Option<usize> {
-        self.moving.map(|m| m.len - m.progress)
+        let swap = self.swap?;
+        let warmup_after = match swap.action {
+            SwapAction::Reorder(_) | SwapAction::Reconfigure(_) => 0,
+            SwapAction::HostReplace { settle, .. } => settle,
+        };
+        let rem = match swap.phase {
+            SwapPhase::FadeOut { progress } => (self.mute_fade - progress) + warmup_after + self.mute_fade,
+            SwapPhase::AwaitingHost => warmup_after + self.mute_fade,
+            SwapPhase::Warmup { elapsed, total } => (total - elapsed) + self.mute_fade,
+            SwapPhase::FadeIn { progress, .. } => self.mute_fade - progress,
+        };
+        Some(rem)
     }
 
-    /// Starts handing `node` over to a processor that needs `settle` samples beyond its delay:
-    /// until [`Self::replacing`] turns `None` the rack runs the incoming one as the node and the
-    /// other through [`Rack::process_outgoing`]. `Ok(false)` if the node is not heard, so that the
-    /// processor can simply be exchanged. `Err(wait)` while something else is under way: ask again
-    /// after `wait` samples.
-    pub(crate) fn replace(&mut self, node: usize, on: u16, settle: usize) -> Result<bool, usize> {
+    fn start_swap(&mut self, action: SwapAction<N>, frozen_on: u16) {
+        self.swap = Some(Swap {
+            action,
+            phase: SwapPhase::FadeOut { progress: 0 },
+            frozen_on,
+        });
+    }
+
+    /// Requests handing `node` over to a new host processor needing `settle` samples beyond its
+    /// delay: `Ok(())` to swap now (silent or off), `Err(wait)` to call again after `wait` samples.
+    pub(crate) fn replace(&mut self, node: usize, on: u16, settle: usize) -> Result<(), usize> {
         let node = node % N;
-        if self.slots[node] <= self.prime(node) {
-            // The node starts over, with the incoming processor.
-            (self.slots[node], self.settle[node]) = (0, settle);
-            return Ok(false);
+        if let Some(Swap {
+            action: SwapAction::HostReplace { node: n, .. },
+            phase,
+            frozen_on,
+        }) = self.swap
+            && n == node
+        {
+            match phase {
+                SwapPhase::AwaitingHost => {
+                    self.settle[node] = settle;
+                    self.slots[node] = self.full(node);
+                    let warmup = self.lines[node].len() + settle;
+                    self.swap = Some(Swap {
+                        action: SwapAction::HostReplace { node, settle },
+                        phase: SwapPhase::after_swap(warmup),
+                        frozen_on,
+                    });
+                    return Ok(());
+                }
+                SwapPhase::FadeOut { progress } => return Err(self.mute_fade - progress),
+                _ => {}
+            }
         }
         if let Some(wait) = self.remaining() {
+            return Err(wait.max(1));
+        }
+        if self.order.is_none() || self.slots[node] <= self.prime(node) {
+            (self.slots[node], self.settle[node]) = (0, settle);
+            return Ok(());
+        }
+        if let Some(wait) = (0..N).map(|n| self.to_go(n, on)).max().filter(|&wait| wait > 0) {
             return Err(wait);
         }
-        if let Some(wait) = (0..N).map(|node| self.to_go(node, on)).max().filter(|&wait| wait > 0) {
-            return Err(wait);
-        }
-        let Some(order) = self.order else { return Ok(false) };
-        let Some(at) = order.iter().position(|&other| usize::from(other) == node) else {
-            return Ok(false);
-        };
-        self.old_lines[node].copy_from(&self.lines[node]);
-        self.settle[node] = settle;
-        // Heard before, heard still.
-        self.slots[node] = self.full(node);
-        let len = self.fade + self.lines[node].len() + settle + self.fade;
-        self.moving = Some(Move {
-            from: order,
-            to: order,
-            first: at,
-            last: at,
-            progress: 0,
-            len,
-        });
-        Ok(true)
+        self.start_swap(SwapAction::HostReplace { node, settle }, on);
+        Err(self.mute_fade)
     }
 
     fn prime(&self, node: usize) -> usize {
         let node = node % N;
-        self.lines[node].len() + self.settle[node] + self.fade
+        self.lines[node].len() + self.settle[node] + self.slot_fade
     }
 
     fn full(&self, node: usize) -> usize {
-        self.prime(node) + self.fade
-    }
-
-    /// Whether the node should be heard, `on` being the switches asked for.
-    fn wanted(&self, node: usize, on: u16) -> bool {
-        on & bit(node) != 0 && self.aside & bit(node) == 0
+        self.prime(node) + self.slot_fade
     }
 
     /// Samples until the node has finished coming in or going out.
     fn to_go(&self, node: usize, on: u16) -> usize {
         let node = node % N;
-        if self.wanted(node, on) {
+        if on & bit(node) != 0 {
             self.full(node) - self.slots[node]
         } else {
             self.slots[node].saturating_sub(self.prime(node))
@@ -220,44 +248,63 @@ impl<'a, const N: usize> Kernel<'a, N> {
             // The first block: everything as asked for, at once.
             for node in 0..N {
                 self.take_up(rack, node);
-                self.slots[node] = if self.wanted(node, on) { self.full(node) } else { 0 };
+                self.slots[node] = if on & bit(node) != 0 { self.full(node) } else { 0 };
             }
             self.order = Some(asked);
         }
         let n = left.len().min(right.len());
         let mut done = 0;
         while done < n {
-            if self.moving.is_none() {
-                self.follow(rack, asked, on);
+            if self.swap.is_none() {
+                self.follow(asked, on);
+            } else if let Some(Swap {
+                action: SwapAction::Reorder(ref mut target),
+                phase: SwapPhase::FadeOut { .. },
+                ..
+            }) = self.swap
+            {
+                // A newer order arrived before the fade-out finished: switch straight to it.
+                *target = asked;
             }
-            if self.moving.is_none() {
+            if self.swap.is_none() {
                 self.reconfigure(rack, on);
             }
+
             let mut len = n - done;
-            if let Some(m) = self.moving {
-                len = len.min(CHUNK).min(m.len - m.progress);
-                if m.progress < self.fade {
-                    len = len.min(self.fade - m.progress);
+            if let Some(swap) = self.swap {
+                match swap.phase {
+                    SwapPhase::FadeOut { progress } => len = len.min(self.mute_fade - progress),
+                    SwapPhase::AwaitingHost => {
+                        if let (Some(l), Some(r)) = (left.get_mut(done..n), right.get_mut(done..n)) {
+                            l.fill(0.0);
+                            r.fill(0.0);
+                        }
+                        return;
+                    }
+                    SwapPhase::Warmup { elapsed, total } => {
+                        let ramp_rem = self.mute_fade.saturating_sub(elapsed);
+                        len = len.min(total - elapsed).min(if ramp_rem > 0 { ramp_rem } else { len });
+                    }
+                    SwapPhase::FadeIn { progress, warmup } => {
+                        let ramp_rem = self.mute_fade.saturating_sub(warmup.saturating_add(progress));
+                        len = len
+                            .min(self.mute_fade - progress)
+                            .min(if ramp_rem > 0 { ramp_rem } else { len });
+                    }
                 }
             } else {
                 // A stretch ends where a node finishes coming in or going out: whatever waits for
-                // that (a move) then starts on the same sample whatever the block size.
+                // that (a swap) then starts on the same sample whatever the block size.
                 for to_go in (0..N).map(|node| self.to_go(node, on)).filter(|&to_go| to_go > 0) {
                     len = len.min(CHUNK).min(to_go);
                 }
             }
+
             let (Some(l), Some(r)) = (left.get_mut(done..done + len), right.get_mut(done..done + len)) else {
                 return;
             };
-            if let Some(mut m) = self.moving {
-                self.run_move(rack, &m, on, l, r);
-                m.progress += len;
-                if m.progress == m.len {
-                    self.order = Some(m.to);
-                    self.moving = None;
-                } else {
-                    self.moving = Some(m);
-                }
+            if let Some(swap) = self.swap {
+                self.run_swap(rack, swap, l, r);
             } else {
                 for node in self.order.unwrap_or(asked) {
                     self.run_slot(rack, usize::from(node), on, l, r);
@@ -267,22 +314,25 @@ impl<'a, const N: usize> Kernel<'a, N> {
         }
     }
 
-    fn take_up(&mut self, rack: &mut impl Rack, node: usize) {
+    fn take_up(&mut self, rack: &mut impl Rack, node: usize) -> bool {
         let node = node % N;
         if let Some(settle) = rack.pending(node) {
             rack.adopt(node);
             self.settle[node] = settle;
+            true
+        } else {
+            false
         }
     }
 
-    /// Takes up what a node has waiting, once nothing is under way: if it is heard, behind a
-    /// crossfade from a copy of it as it was.
+    /// Takes up what a node has waiting, once nothing is under way: if it is heard, via a
+    /// strict 1x WCET Mute-Swap.
     fn reconfigure(&mut self, rack: &mut impl Rack, on: u16) {
         let Some(order) = self.order else { return };
         if (0..N).any(|node| self.to_go(node, on) > 0) {
             return;
         }
-        for (at, node) in order.into_iter().map(|node| usize::from(node) % N).enumerate() {
+        for node in order.into_iter().map(|node| usize::from(node) % N) {
             if rack.pending(node).is_none() {
                 continue;
             }
@@ -291,25 +341,13 @@ impl<'a, const N: usize> Kernel<'a, N> {
                 self.slots[node] = 0;
                 continue;
             }
-            rack.fork(node);
-            self.old_lines[node].copy_from(&self.lines[node]);
-            self.take_up(rack, node);
-            self.slots[node] = self.full(node);
-            let len = self.fade + self.lines[node].len() + self.settle[node] + self.fade;
-            self.moving = Some(Move {
-                from: order,
-                to: order,
-                first: at,
-                last: at,
-                progress: 0,
-                len,
-            });
+            self.start_swap(SwapAction::Reconfigure(node), on);
             return;
         }
     }
 
-    /// Takes up a new order: at once if that cannot be heard, else as a move.
-    fn follow(&mut self, rack: &mut impl Rack, asked: [u8; N], on: u16) {
+    /// Takes up a new order: at once if that cannot be heard, else via Mute-Swap.
+    fn follow(&mut self, asked: [u8; N], on: u16) {
         let order = self.order.unwrap_or(asked);
         // The nodes in the signal path: running, or delaying while off.
         let in_path = |node: &&u8| {
@@ -318,120 +356,149 @@ impl<'a, const N: usize> Kernel<'a, N> {
         };
         if order.iter().filter(in_path).eq(asked.iter().filter(in_path)) {
             self.order = Some(asked);
-            self.aside = 0;
             return;
         }
-        let differs = |i: &usize| order[*i] != asked[*i];
-        let (Some(first), Some(last)) = ((0..N).find(differs), (0..N).rfind(differs)) else {
-            return;
-        };
-        let stretch = order
-            .get(first..=last)
-            .unwrap_or(&[])
-            .iter()
-            .map(|&node| usize::from(node) % N);
-        let alone = stretch
-            .clone()
-            .filter(|&node| self.slots[node] > 0 && !rack.can_fork(node))
-            .fold(0, |mask, node| mask | bit(node));
-        if alone != 0 {
-            self.aside |= alone;
-        } else if (0..N).all(|node| self.to_go(node, on) == 0) {
-            let mut delay = 0;
-            for node in stretch {
-                self.old_lines[node].copy_from(&self.lines[node]);
-                delay += self.lines[node].len();
-                if self.slots[node] > 0 {
-                    delay += self.settle[node];
-                    rack.fork(node);
+        if (0..N).all(|node| self.to_go(node, on) == 0) {
+            self.start_swap(SwapAction::Reorder(asked), on);
+        }
+    }
+
+    /// Runs `order` once with optional `half_cosine` input ramp (at the chain entry or at a
+    /// replaced host slot) so stateful echo/FDN stages never ingest a step discontinuity.
+    fn run_chain_ramped(
+        &mut self,
+        rack: &mut impl Rack,
+        order: [u8; N],
+        frozen_on: u16,
+        ramp_at: Option<(Option<usize>, usize)>,
+        l: &mut [f32],
+        r: &mut [f32],
+    ) {
+        let fade = self.mute_fade;
+        if let Some((None, progress)) = ramp_at {
+            ramp_cosine(l, r, |i| (progress + i + 1) as f32 / fade as f32);
+        }
+        for raw in order {
+            let node = usize::from(raw) % N;
+            if let Some((Some(target), progress)) = ramp_at
+                && node == target
+            {
+                ramp_cosine(l, r, |i| (progress + i + 1) as f32 / fade as f32);
+            }
+            self.run_slot(rack, node, frozen_on, l, r);
+            if let Some((target, progress)) = ramp_at
+                && target.is_none_or(|t| t == node)
+                && frozen_on & bit(node) != 0
+                && rack.may_emit_dc(node)
+            {
+                ramp_cosine(l, r, |i| (progress + i + 1) as f32 / fade as f32);
+            }
+        }
+    }
+
+    /// Clears signal buffers of stages after `pivot` in `order` (or all stages when `pivot` is
+    /// `None`), preserving compressor gain envelopes so echo/FDN stages never ingest a step.
+    fn reset_from(&mut self, rack: &mut impl Rack, order: [u8; N], pivot: Option<usize>, frozen_on: u16) {
+        let mut past = pivot.is_none();
+        for raw in order {
+            let node = usize::from(raw) % N;
+            if past {
+                self.lines[node].reset();
+                if frozen_on & bit(node) != 0 {
+                    rack.reset_signal(node);
+                }
+            } else if pivot == Some(node) {
+                past = true;
+            }
+        }
+    }
+
+    /// Runs one slice of a Mute-Swap in strict 1x WCET. Out of line so the steady path keeps its
+    /// minimal frame.
+    #[inline(never)]
+    fn run_swap(&mut self, rack: &mut impl Rack, mut swap: Swap<N>, l: &mut [f32], r: &mut [f32]) {
+        let len = l.len().min(r.len());
+        let order = self.order.unwrap_or_else(|| core::array::from_fn(|i| i as u8));
+        let fade = self.mute_fade;
+        match swap.phase {
+            SwapPhase::FadeOut { mut progress } => {
+                self.run_chain_ramped(rack, order, swap.frozen_on, None, l, r);
+                ramp_cosine(l, r, |i| 1.0 - (progress + i + 1) as f32 / fade as f32);
+                progress += len;
+                if progress < fade {
+                    swap.phase = SwapPhase::FadeOut { progress };
+                    self.swap = Some(swap);
+                } else {
+                    match swap.action {
+                        SwapAction::Reorder(new_order) => {
+                            self.order = Some(new_order);
+                            self.reset_from(rack, new_order, None, swap.frozen_on);
+                            let warmup: usize = (0..N)
+                                .filter(|&node| swap.frozen_on & bit(node) != 0)
+                                .map(|node| self.settle[node])
+                                .sum();
+                            swap.phase = SwapPhase::after_swap(warmup);
+                        }
+                        SwapAction::Reconfigure(node) => {
+                            let node = node % N;
+                            let warmup = if self.take_up(rack, node) {
+                                self.slots[node] = self.full(node);
+                                self.reset_from(rack, order, Some(node), swap.frozen_on);
+                                self.settle[node]
+                            } else {
+                                0
+                            };
+                            swap.phase = SwapPhase::after_swap(warmup);
+                        }
+                        SwapAction::HostReplace { node, .. } => {
+                            self.reset_from(rack, order, Some(node % N), swap.frozen_on);
+                            swap.phase = SwapPhase::AwaitingHost;
+                        }
+                    }
+                    self.swap = Some(swap);
                 }
             }
-            // The inputs turn to their new sources, the new order fills up, then the output turns.
-            let len = self.fade + delay + self.fade;
-            self.moving = Some(Move {
-                from: order,
-                to: asked,
-                first,
-                last,
-                progress: 0,
-                len,
-            });
-        }
-    }
-
-    /// A block while two orders run: once up to where they differ, both across that stretch, and
-    /// once again after it. Out of line: it runs only during a move, and its buffers would
-    /// otherwise sit in the stack frame of every block.
-    #[inline(never)]
-    fn run_move(&mut self, rack: &mut impl Rack, m: &Move<N>, on: u16, l: &mut [f32], r: &mut [f32]) {
-        // At most `CHUNK` samples come here.
-        let (len, fade) = (l.len().min(CHUNK), self.fade);
-        for &node in m.from.get(..m.first).unwrap_or(&[]) {
-            self.run_slot(rack, usize::from(node), on, l, r);
-        }
-        // What each node hears in the old order, for the new one to start from.
-        let turning = m.progress < fade;
-        // Zeroed only while the inputs turn: the rest of a move does not touch it.
-        if turning {
-            self.heard = [[[0.0; CHUNK]; 2]; N];
-        }
-        let mut old = copy(l, r);
-        let [old_l, old_r] = &mut old;
-        let (old_l, old_r) = (&mut old_l[..len], &mut old_r[..len]);
-        let stretch = m.first..=m.last;
-        for &node in m.from.get(stretch.clone()).unwrap_or(&[]) {
-            let node = usize::from(node) % N;
-            if turning {
-                copy_into(&mut self.heard[node], old_l, old_r);
+            SwapPhase::AwaitingHost => {
+                l.fill(0.0);
+                r.fill(0.0);
             }
-            self.run_in_move(rack, node, true, old_l, old_r);
-        }
-        for &node in m.to.get(stretch).unwrap_or(&[]) {
-            let node = usize::from(node) % N;
-            // From the old source to the new one: a jump here would be echoed by the node later.
-            if turning {
-                crossfade(l, r, &self.heard[node], |i| {
-                    (m.progress + i + 1).min(fade) as f32 / fade as f32
+            SwapPhase::Warmup { mut elapsed, total } => {
+                let input_ramp = (elapsed < fade).then_some((swap.action.ramp_target(), elapsed));
+                self.run_chain_ramped(rack, order, swap.frozen_on, input_ramp, l, r);
+                l.fill(0.0);
+                r.fill(0.0);
+                elapsed += len;
+                swap.phase = if elapsed < total {
+                    SwapPhase::Warmup { elapsed, total }
+                } else {
+                    SwapPhase::FadeIn {
+                        progress: 0,
+                        warmup: total,
+                    }
+                };
+                self.swap = Some(swap);
+            }
+            SwapPhase::FadeIn { mut progress, warmup } => {
+                let since_swap = warmup.saturating_add(progress);
+                let input_ramp = (since_swap < fade).then_some((swap.action.ramp_target(), since_swap));
+                self.run_chain_ramped(rack, order, swap.frozen_on, input_ramp, l, r);
+                if warmup > 0 {
+                    ramp_cosine(l, r, |i| (progress + i + 1) as f32 / fade as f32);
+                }
+                progress += len;
+                self.swap = (progress < fade).then_some(Swap {
+                    phase: SwapPhase::FadeIn { progress, warmup },
+                    ..swap
                 });
             }
-            self.run_in_move(rack, node, false, l, r);
-        }
-        let turn = m.len - fade;
-        crossfade(l, r, &old, |i| {
-            (m.progress + i + 1).saturating_sub(turn).min(fade) as f32 / fade as f32
-        });
-        for &node in m.to.get(m.last + 1..).unwrap_or(&[]) {
-            self.run_slot(rack, usize::from(node), on, l, r);
-        }
-    }
-
-    /// A node between the two orders: its switch holds still until the move is over.
-    fn run_in_move(&mut self, rack: &mut impl Rack, node: usize, old: bool, l: &mut [f32], r: &mut [f32]) {
-        let node = node % N;
-        let on = self.slots[node] == self.full(node);
-        let outgoing = old && self.replacing().is_some();
-        let line = if old {
-            &mut self.old_lines[node]
-        } else {
-            &mut self.lines[node]
-        };
-        if on {
-            line.feed(l, r);
-            if outgoing {
-                rack.process_outgoing(node, l, r);
-            } else {
-                rack.process(node, old, l, r);
-            }
-        } else {
-            line.process(l, r);
         }
     }
 
     /// A node that stays in its place: running, standing by as a delay, or crossfading between.
     fn run_slot(&mut self, rack: &mut impl Rack, node: usize, on: u16, l: &mut [f32], r: &mut [f32]) {
         let node = node % N;
-        let (wanted, from) = (self.wanted(node, on), self.slots[node]);
-        let (prime, full, fade) = (self.prime(node), self.full(node), self.fade);
+        let (wanted, from) = (on & bit(node) != 0, self.slots[node]);
+        let (prime, full, fade) = (self.prime(node), self.full(node), self.slot_fade);
         if !wanted && from <= prime {
             self.slots[node] = 0;
             self.lines[node].process(l, r);
@@ -443,7 +510,7 @@ impl<'a, const N: usize> Kernel<'a, N> {
         }
         if wanted && from == full {
             self.lines[node].feed(l, r);
-            rack.process(node, false, l, r);
+            rack.process(node, l, r);
             return;
         }
         // Crossfading: at most `CHUNK` samples come here.
@@ -455,7 +522,7 @@ impl<'a, const N: usize> Kernel<'a, N> {
         if from < fade {
             ramp(l, r, |i| (from + i + 1).min(fade) as f32 / fade as f32);
         }
-        rack.process(node, false, l, r);
+        rack.process(node, l, r);
         crossfade(l, r, &dry, |i| {
             let slot = if wanted {
                 (from + i + 1).min(full)

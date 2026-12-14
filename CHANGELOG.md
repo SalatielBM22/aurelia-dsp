@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripts/check_hygiene.py`: CI refuses secrets, local paths and host names, internal agent documents, private repository names, third-party trademarks and Rust files over the size budget (550 lines under `src/`, 600 anywhere).
 
 ### Changed
+- **Strict 1× WCET Mute-Swap for structural transitions (`aurelia-core` + `aurelia-host`):**
+  - Reordering active stages (`ChainOrder`), changing `Compressor3` `transform`/`granularity`, and replacing host processors (`Command::ImpulseResponse`, `Command::LiveNode`) now run a deterministic 5 ms half-cosine (`C^1`) fade-out → swap at silence (clearing downstream signal buffers while preserving `Compressor3` gain reduction) → silent warm-up when `settle > 0` → 5 ms half-cosine fade-in with $C^1$ input ramping, guaranteeing **strict 1× worst-case CPU** (no stage ever executes twice on the same sample).
+  - Parameter ramps (20 ms), EQ glide, and single-stage bypass toggles (`StageSet` in `run_slot`, 10 ms smooth-step crossfade against its own delay line) remain 100% continuous without any volume dip.
+  - Pre-1.0 core API cleanup: removed `SpareConvolvers`, `HostSlots::{spare_convolver, spare_live}`, `Replacement::Crossfade`, `AureliaCore::{uses_spare, replacing}`, `LiveDspNode::twin`, `StereoIr` spare convolvers, `Engine::{old_ir, old_live}`, and `FaustLiveNode::twin`. `docs/FFI_CONTRACT.md` and `aurelia-jni` C/JNI ABI are unchanged.
+  - Memory & stack reductions at 48 kHz: `size_of::<AureliaCore>()` `49.5 -> 30.9 KiB` (`-37.6%`), `core_workspace_len` `674 -> 337 KiB` (`-50.0%`), `StereoIr` 65536 taps `4282 -> 2142 KiB` (`L==R` shared `Arc<PreparedIr>`, `-50.0%`) / `2685 KiB` (true stereo, `-37.3%`), max AArch64 stack frame in `check_asm.py` `1744 -> 960 B` (`-45.0%`; `run_swap` = `256 B`).
 - `timeless-fft` pinned to `c469b48` (formal audit fixes).
 - The assembly audit counts only real cycles of the control-flow graph as loops.
 - The CLA check is a read-only `pull_request` workflow: the maintainer and bots pass, anyone else checks the CLA box of the pull request template. It replaces a `pull_request_target` workflow built on an archived action, which GitHub no longer starts on public repositories by default.

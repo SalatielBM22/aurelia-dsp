@@ -214,8 +214,13 @@ fn replacing_the_impulse_response_while_playing_does_not_click() {
             swapped[i]
         );
     }
-    // Never silent on the way: from one response straight into the other.
-    for period in swapped[late + 240..].as_chunks::<240>().0 {
+    // Mute-Swap dips smoothly to silence at the swap point and settles to the new response.
+    let dip = swapped[9_600..11_000]
+        .windows(3)
+        .map(|w| w.iter().fold(0.0f32, |m, v| m.max(v.abs())))
+        .fold(f32::MAX, f32::min);
+    assert!(dip <= 1e-4, "expected smooth dip to silence during IR swap, got {dip}");
+    for period in swapped[12_500..].as_chunks::<240>().0 {
         let peak = period.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         assert!((0.36..0.42).contains(&peak), "{peak}");
     }
@@ -225,8 +230,8 @@ fn replacing_the_impulse_response_while_playing_does_not_click() {
 }
 
 #[test]
-fn dragging_the_convolver_in_the_engine_leaves_no_hole() {
-    // Twice the signal, so that the level would show the convolver missing.
+fn dragging_the_convolver_in_the_engine_uses_click_free_mute_swap() {
+    // Twice the signal, so steady level confirms the convolver stays active after moving.
     let params = CoreParams {
         stages: StageSet::of(&[Stage::Convolver, Stage::Widener]),
         limiter_enabled: false,
@@ -252,8 +257,17 @@ fn dragging_the_convolver_in_the_engine_leaves_no_hole() {
     run(&mut engine, &mut l[9_600..], &mut r[9_600..], 192);
     let late = ctl.latency_samples();
     assert_eq!(late, 280);
-    // Past the start-up of the widener's filter.
-    for (i, period) in l[late + 960..].as_chunks::<240>().0.iter().enumerate() {
+    let step = l[late + 960..]
+        .windows(2)
+        .fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+    assert!(step < 0.018, "step {step}");
+    let dip = l[9_600..11_000]
+        .windows(3)
+        .map(|w| w.iter().fold(0.0f32, |m, v| m.max(v.abs())))
+        .fold(f32::MAX, f32::min);
+    assert!(dip <= 1e-4, "expected smooth dip to silence during reorder, got {dip}");
+    // Steady level restored after Mute-Swap completes.
+    for (i, period) in l[11_500..].as_chunks::<240>().0.iter().enumerate() {
         let peak = period.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         assert!((peak - 0.6).abs() < 0.01, "period {i}: {peak}");
     }
@@ -314,21 +328,35 @@ fn assert_comes_in_smoothly(heard: &[f32], ends_at: f32) {
     assert!((last - ends_at).abs() < 0.01, "ends at {last}");
 }
 
+/// Mute-Swap host replacement: click-free step, smooth dip to silence (`<= 1e-4`), and full
+/// recovery to `ends_at`.
+fn assert_mute_swaps_smoothly(heard: &[f32], ends_at: f32) {
+    let step = heard.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+    assert!(step < 0.018, "step {step}");
+    let dip = heard
+        .windows(3)
+        .map(|w| w.iter().fold(0.0f32, |m, v| m.max(v.abs())))
+        .fold(f32::MAX, f32::min);
+    assert!(dip <= 1e-4, "expected smooth dip to silence, got {dip}");
+    let last = heard[heard.len() - 240..].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!((last - ends_at).abs() < 0.01, "ends at {last}");
+}
+
 fn impulse_response(ir: &[f32]) -> Command {
     Command::ImpulseResponse(Some(Box::new(StereoIr::new(ir, ir).unwrap())))
 }
 
 #[test]
-fn the_first_impulse_response_is_crossfaded_in() {
+fn the_first_impulse_response_is_mute_swapped_in() {
     let heard = changed_at_a_crest(&[Stage::Convolver], vec![], impulse_response(&tap(0, 2.0)));
-    assert_comes_in_smoothly(&heard, 0.6);
+    assert_mute_swaps_smoothly(&heard, 0.6);
 }
 
 #[test]
-fn the_first_program_is_crossfaded_in() {
+fn the_first_program_is_mute_swapped_in() {
     let node = Tattle(2.0, mpsc::channel().0);
     let heard = changed_at_a_crest(&[Stage::Live], vec![], Command::LiveNode(Some(Box::new(node))));
-    assert_comes_in_smoothly(&heard, 0.6);
+    assert_mute_swaps_smoothly(&heard, 0.6);
 }
 
 #[test]

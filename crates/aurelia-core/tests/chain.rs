@@ -6,8 +6,8 @@
 #![forbid(unsafe_code)]
 
 use aurelia_core::{
-    AureliaCore, ChainOrder, CoreParams, EqBand, HostSlots, HybridNupcConvolver, LiveDspNode, STAGE_COUNT,
-    SpareConvolvers, Stage, StageSet, TruePeakLimiter, core_workspace_len,
+    AureliaCore, ChainOrder, CoreParams, EqBand, HostSlots, HybridNupcConvolver, LiveDspNode, STAGE_COUNT, Stage,
+    StageSet, TruePeakLimiter, core_workspace_len,
 };
 use rtconv_simd::fft::{Backend as SimdBackend, MicroFft};
 
@@ -20,10 +20,6 @@ type Conv<'a> = HybridNupcConvolver<'a, MicroFft>;
 struct Bend;
 
 impl LiveDspNode for Bend {
-    // Stateless: it is its own second instance, and so can be moved without dropping out.
-    fn twin(&mut self) -> Option<&mut dyn LiveDspNode> {
-        Some(self)
-    }
     fn set_sample_rate(&mut self, _fs: f64) {}
     fn reset(&mut self) {}
     fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32]) {
@@ -275,8 +271,8 @@ fn the_engine_matches_the_stages_applied_by_hand_in_that_order() {
     );
 }
 
-/// Like [`render`], with a second pair of convolvers if `spares`, and only `stages` on.
-fn dragged(stages: &[Stage], spares: bool, at: usize, to: ChainOrder) -> Vec<f32> {
+/// Like [`render`], with only `stages` on (single convolver pair, no spares).
+fn dragged(stages: &[Stage], at: usize, to: ChainOrder) -> Vec<f32> {
     // Twice the signal, so that a level is heard that a missing convolver would not give.
     let ir: Vec<f32> = (0..256)
         .map(|i| {
@@ -291,14 +287,9 @@ fn dragged(stages: &[Stage], spares: bool, at: usize, to: ChainOrder) -> Vec<f32
         .collect();
     let simd = SimdBackend::detect_or_baseline();
     let req = Conv::memory_requirements(ir.len(), 64, 64, &MicroFft).unwrap();
-    let mut memory: Vec<Vec<f32>> = (0..4).map(|_| vec![0.0; req.total_f32]).collect();
-    let mut convolvers: Vec<Conv<'_>> = memory
-        .iter_mut()
-        .map(|w| Conv::prepare(&ir, 64, 64, w, simd, MicroFft).unwrap())
-        .collect();
-    let [ca, cb, sa, sb] = convolvers.as_mut_slice() else {
-        unreachable!()
-    };
+    let (mut wa, mut wb) = (vec![0.0; req.total_f32], vec![0.0; req.total_f32]);
+    let mut ca = Conv::prepare(&ir, 64, 64, &mut wa, simd, MicroFft).unwrap();
+    let mut cb = Conv::prepare(&ir, 64, 64, &mut wb, simd, MicroFft).unwrap();
     let mut ws = vec![0.0; core_workspace_len(FS)];
     let mut core = AureliaCore::prepare(FS, &mut ws).unwrap();
     core.params = CoreParams {
@@ -313,10 +304,8 @@ fn dragged(stages: &[Stage], spares: bool, at: usize, to: ChainOrder) -> Vec<f32
         if i * 64 >= at {
             core.params.order = to;
         }
-        let spare: SpareConvolvers = (&mut *sa, &mut *sb);
         let slots = HostSlots {
-            convolver: Some((&mut *ca, &mut *cb, &mut tl[..], &mut tr[..])),
-            spare_convolver: spares.then_some(spare),
+            convolver: Some((&mut ca, &mut cb, &mut tl[..], &mut tr[..])),
             live: Some(&mut Bend),
             ..HostSlots::with_fft(&MicroFft)
         };
@@ -340,28 +329,25 @@ fn heard(y: &[f32]) -> (f32, f32) {
 }
 
 #[test]
-fn the_convolver_moves_without_dropping_out_when_it_has_a_second_instance() {
+fn the_convolver_moves_click_free_via_mute_swap_without_spares() {
     let stages = [Stage::Convolver, Stage::Widener];
-    // The convolver goes past the widener, and its echo would replay a splice in its input.
+    // The convolver goes past the widener via strict 1x WCET Mute-Swap.
     let (a, b) = (ChainOrder::default(), ChainOrder::default().moved(2, 7));
-    let steady = [
-        heard(&dragged(&stages, true, LEN, b)),
-        heard(&dragged(&stages, true, 0, b)),
-    ];
-    let (rough, weakest) = heard(&dragged(&stages, true, 4_800, b));
+    let steady = [heard(&dragged(&stages, LEN, b)), heard(&dragged(&stages, 0, b))];
+    let moved = dragged(&stages, 4_800, b);
+    let (rough, _) = heard(&moved);
     let (limit, level) = (steady[0].0.max(steady[1].0), steady[0].1.min(steady[1].1));
     assert!(
         rough < 1.3 * limit,
         "second difference {rough} against {limit} when steady"
     );
-    assert!(weakest > 0.9 * level, "level {weakest} against {level} when steady");
-    // With a single instance it steps aside for a moment instead, still without a click.
-    let alone = dragged(&stages, false, 4_800, b);
-    assert!(
-        heard(&alone).0 < 1.3 * limit,
-        "second difference {} when stepping aside",
-        heard(&alone).0
-    );
+    let dip = moved[4_800..6_000]
+        .windows(3)
+        .map(|w| w.iter().fold(0.0f32, |m, v| m.max(v.abs())))
+        .fold(f32::MAX, f32::min);
+    assert!(dip <= 1e-4, "expected smooth dip to silence at swap point, got {dip}");
+    let tail_peak = moved[LEN - 480..].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(tail_peak > 0.9 * level, "tail level {tail_peak} against {level}");
     assert!(a != b);
 }
 

@@ -44,7 +44,7 @@ loop {
 - `send` returns the command when the queue (256) is full, which means the audio thread is not running. Keep the last value and send it again. `try_send` says why as well, an `AureliaError`.
 - Build `StereoIr::new(&left_ir, &right_ir)` (or `StereoIr::from_wav_bytes(&bytes, control.sample_rate())`, which reads the file and resamples it to the engine's rate) and `FaustLiveNode` off the audio thread; both allocate. A Faust program compiles in milliseconds, so use a worker if the UI must not stall.
 - Replaced responses and programs are freed inside `send` (or `collect()`), never on the audio thread.
-- Replacing an impulse response or a program while its stage plays crossfades from the old one to the new, without a hole. The new one starts empty, so its tail builds up again.
+- Replacing an impulse response or a program while its stage plays uses a strict 1× WCET Mute-Swap (5 ms half-cosine fade-out → silent swap + silent warm-up if linear-phase → 5 ms half-cosine fade-in), with zero clicks and no spare memory duplication. The new processor starts empty, so its tail builds up again.
 - `AtomicCoreParams` still exists for code that drives `AureliaCore` directly; with `Engine` you do not need it.
 
 | Change | Command |
@@ -63,7 +63,7 @@ loop {
 - Pinned at the bottom, not draggable: post gain + limiter, then dither.
 - Drag and drop: `params.order = params.order.moved(from, to)` with positions `0..STAGE_COUNT`.
 - Presets: keep a `ChainState` beside the controller and change it as you send (`state.params`, `state.set_value(stage, index, value)`, `state.eq_bands`, the leveler, limiter and dither fields). `state.to_string()` is the preset text, saved by `stage.name()` and parameter name; `text.parse::<ChainState>()?` reads it back, skipping what it does not know; `state.apply_to(&mut control)?` sends all of it, for instance to a new `Engine` after the device changed the sample rate (the EQ is designed again at the new rate). Do not store positions or indices yourself (nor the `u64` of `ChainOrder::to_bits()`): they change when modules or controls are added.
-- **A drag is heard as a crossfade, never as a hole or a click.** The old order keeps playing while the new one fills up beside it, then one turns into the other: about 20 ms, or 47 ms when the dragged stretch includes the compressor. A drag made during another is taken up after it. The convolver and Faust programs move the same way (the engine keeps a second instance of each, so an impulse response takes twice its memory); their tails start again.
+- **A drag uses a strict 1× WCET Mute-Swap (never a click, never 2× CPU).** When dragging changes the relative order of active stages, the chain performs a smooth 5 ms half-cosine fade-out, swaps the order at exact silence (preserving `Compressor3` gain reduction), warms up silently if a spectral frame / linear-phase IR requires it, and fades back in over 5 ms. A drag arriving during the fade-out switches straight to the latest order; a drag arriving after the midpoint is taken up next. No spare convolver or Faust twin is allocated.
 - A switch crossfades that stage alone over 10 ms; the others do not notice. Switching on, the stage first fills up unheard (10 ms, plus its delay and, for a linear-phase impulse response, the delay built into it), then fades in. It starts empty, so a reverb or convolver builds its tail again.
 - Switches are `params.stages`: `params.stages.set(Stage::Reverb, true)`.
 - The limiter's switch is crossfaded too, over 5 ms. The dither's acts at once.
@@ -77,7 +77,7 @@ It does not change with switches, the order or the limiter. It grows while the c
 | Samples, compressor off or `TimeLr4` | 261 | 280 | 296 | 296 |
 | Samples, spectral compressor (`Granularity::G2048` default) | 2309 | 2328 | 4392 | 8488 |
 
-Switching between `TimeLr4` and a spectral transform (or changing `granularity`) crossfades click-free over 10 ms and updates `Controller::latency_samples()` automatically. A Faust program with a delay of its own adds that on top, unreported.
+Switching between `TimeLr4` and a spectral transform (or changing `granularity`) uses a click-free Mute-Swap (5 ms out, silent warm-up, 5 ms in) in strict 1× WCET and updates `Controller::latency_samples()` automatically. A Faust program with a delay of its own adds that on top, unreported.
 
 ## Parameters
 
@@ -105,7 +105,7 @@ While the stage plays, a `smooth` control travels to the new value over 20 ms, t
 | `2`: `SpectralPseudoMr` | Bidirectional spectral sidechain over Tight WOLA | 2048 | Effective window calibrated by `granularity` and `time constant` |
 | `3`: `SpectralDualRes` | Parallel `N` (low/mid) + `N/4` (high) WOLA | 2048 | 4× finer temporal resolution on HF transients, `> 139 dB` SNR |
 
-- Switching `transform` or `granularity` warms up the new split unheard and crossfades click-free over 10 ms with zero real-time allocations. Read `Controller::latency_samples()` afterwards.
+- Switching `transform` or `granularity` performs a strict 1× WCET Mute-Swap (5 ms half-cosine fade-out, silent warm-up of the new split, 5 ms half-cosine fade-in) with zero real-time allocations and no comb-filtering. Read `Controller::latency_samples()` afterwards.
 
 Everything else:
 
